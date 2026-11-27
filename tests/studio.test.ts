@@ -1,0 +1,291 @@
+import test, { type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import sharp from 'sharp';
+import { Store } from '../src/server/store.js';
+import { Studio } from '../src/server/studio.js';
+import { NovelAIError } from '../src/server/novelai.js';
+import type { Asset, Job, Project } from '../src/shared/types.js';
+import { mechanicalPlan } from './helpers.js';
+
+const png = await sharp({ create: { width: 8, height: 8, channels: 4, background: '#ff9dc8' } }).png().toBuffer();
+const editedPng = await sharp({ create: { width: 8, height: 8, channels: 4, background: '#704455' } }).png().toBuffer();
+const ready = { active: true, tier: 3, quota: 20, unavailable: false, anlas: 100 };
+type Dependencies = NonNullable<ConstructorParameters<typeof Studio>[1]>;
+async function harness(t: TestContext, dependencies: Dependencies = {}) {
+  const parent = path.resolve(tmpdir());
+  const dir = await mkdtemp(path.join(parent, 'nai-studio-test-'));
+  const key = randomBytes(32);
+  const store = new Store(dir, key);
+  const options: Dependencies = {
+    generate: async () => ({ buffer: png, mime: 'image/png' }),
+    subscription: async () => ({ ...ready }),
+    ...dependencies, startWorker: false,
+  };
+  const fixture = { dir, key, store, studio: new Studio(store, options), options };
+  t.after(async () => {
+    await fixture.studio.close();
+    fixture.store.close();
+    const resolved = path.resolve(fixture.dir), relative = path.relative(parent, resolved);
+    // Native Node cleanup, constrained to the exact temporary directory made above.
+    assert.ok(relative && !relative.startsWith('..') && !path.isAbsolute(relative));
+    assert.ok(path.basename(resolved).startsWith('nai-studio-test-'));
+    await rm(resolved, { recursive: true, force: true });
+  });
+  return fixture;
+}
+function project(studio: Studio, name = '미나'): Project {
+  const p=studio.createProject({ name, sheet: '분홍 머리와 녹색 눈. 차분한 성격.', characterTags: 'pink hair, green eyes' });
+  // Queue and race tests explicitly seed manually authored presets; creation alone is unplanned.
+  for(const preset of p.presets)studio.updatePreset(p.id,preset.id,{prompt:'closed mouth, relaxed'});
+  return studio.project(p.id);
+}
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(res => { resolve = res; });
+  return { promise, resolve };
+}
+
+test('100 manually authored characters produce 1600 ordered jobs and repeated enqueue never duplicates pending work', async t => {
+  const { store, studio } = await harness(t);
+  const characters = Array.from({ length: 100 }, (_, i) => project(studio, `캐릭터 ${i + 1}`));
+  const first = studio.enqueue({ projectIds: characters.map(p => p.id) });
+  assert.equal(first.queued, 1600);
+  const jobs = store.list<Job>('jobs');
+  assert.equal(jobs.length, 1600);
+  for (let i = 0; i < 100; i++) {
+    const group = jobs.slice(i * 16, i * 16 + 16);
+    assert.ok(group.every(job => job.projectId === characters[i]!.id));
+    assert.deepEqual(group.map(job => job.presetId), characters[i]!.presets.map(p => p.id));
+  }
+  assert.equal(new Set(jobs.map(job => `${job.projectId}/${job.presetId}`)).size, 1600);
+  assert.equal(studio.enqueue({}).queued, 0);
+  assert.equal(studio.enqueue({ force: true }).queued, 0);
+  assert.equal(store.list<Job>('jobs').length, 1600);
+});
+
+test('repeated character IDs within a single request cannot duplicate generated work', async t => {
+  const { store, studio } = await harness(t);
+  const p = project(studio);
+  const result = studio.enqueue({ projectIds: [p.id, p.id] });
+  assert.equal(result.queued, 16);
+  assert.equal(store.list<Job>('jobs').length, 16);
+});
+
+test('an agent plan preserves global style verbatim and rejects extra fields or style injection atomically', async t => {
+  const { store, studio } = await harness(t);
+  studio.saveSettings({
+    stylePrompt: '0.8::artist:example::,  deliberate  spacing',
+    qualityPrompt: 'my exact quality text', suffixPrompt: 'last, literal suffix', negativePrompt: 'my negative style',
+  });
+  const beforeSettings = store.settings;
+  const p = project(studio);
+  const plan = mechanicalPlan(p, store.settings);
+  const applied = studio.saveAgentPlan(plan);
+  assert.match(applied.characterTags, /pink hair/u);
+  assert.match(applied.characterTags, /black jacket, white shirt/u);
+  assert.ok(applied.presets.every(preset=>preset.interpretation));
+  assert.deepEqual(store.settings, beforeSettings);
+  const beforeProject = studio.project(p.id);
+  const currentPlan=mechanicalPlan(beforeProject, store.settings);
+  assert.throws(() => studio.saveAgentPlan({ ...currentPlan, stylePrompt: 'replace globally' }));
+  assert.throws(() => studio.saveAgentPlan({ ...currentPlan, settings: { model: 'v5-full' } }));
+  const injected=structuredClone(currentPlan);injected.design.identity.hair.tags='pink hair, artist:injected';
+  assert.throws(() => studio.saveAgentPlan(injected));
+  assert.throws(() => studio.saveAgentPlan({ ...currentPlan, presets: currentPlan.presets.map((p,i)=>i===0?{...p,prompt:'smile, watercolor style'}:p) }));
+  assert.throws(() => studio.saveAgentPlan({ ...currentPlan, presets: currentPlan.presets.map((p,i)=>i===0?{...p,negativePrompt:'low quality'}:p) }));
+  assert.deepEqual(store.settings, beforeSettings);
+  assert.deepEqual(studio.project(p.id), beforeProject);
+});
+
+test('completed presets are skipped by subsequent batches while unfinished presets remain selectable', async t => {
+  const { store, studio } = await harness(t);
+  store.addAccount('계정 A', 'unit-test-account-A');
+  const p = project(studio), preset = p.presets[0]!;
+  studio.enqueue({ projectIds: [p.id], presetIds: [preset.id] });
+  await studio.tick();
+  const completed = store.list<Job>('jobs')[0]!;
+  assert.equal(completed.status, 'completed');
+  assert.ok(studio.project(p.id).presets[0]!.resultAssetId);
+  assert.equal(studio.enqueue({ projectIds: [p.id], presetIds: [preset.id] }).queued, 0);
+  assert.equal(studio.enqueue({ projectIds: [p.id] }).queued, 15);
+  assert.equal(store.list<Job>('jobs').filter(j => j.presetId === preset.id).length, 1);
+});
+
+test('deleting a selected image suppresses that preset and queued regeneration cannot resurrect it', async t => {
+  let calls = 0;
+  const { store, studio } = await harness(t, { generate: async () => { calls++; return { buffer: png, mime: 'image/png' }; } });
+  store.addAccount('계정 A', 'unit-test-account-A');
+  const p = project(studio), preset = p.presets[0]!;
+  const asset = await studio.saveAsset(p.id, preset.id, png, 'imported', 'portrait.png');
+  studio.enqueue({ projectIds: [p.id], presetIds: [preset.id], force: true });
+  await studio.deleteAsset(asset.id);
+  studio.resume();
+  await studio.tick();
+  assert.equal(calls, 0);
+  assert.equal(store.list<Job>('jobs')[0]!.status, 'cancelled');
+  const current = studio.project(p.id).presets[0]!;
+  assert.equal(current.resultAssetId, null);
+  assert.equal(current.suppressed, true);
+  assert.equal(studio.enqueue({ projectIds: [p.id], presetIds: [preset.id] }).queued, 0);
+  assert.equal(store.get<Asset>('assets', asset.id), undefined);
+  assert.equal(studio.enqueue({ projectIds: [p.id], presetIds: [preset.id], force: true }).queued, 1);
+  assert.equal(studio.project(p.id).presets[0]!.suppressed, false);
+});
+
+test('a manual edit during generation stays selected and the arriving older result becomes stale history', async t => {
+  const entered = deferred<void>(), response = deferred<{ buffer: Buffer; mime: string }>();
+  const { store, studio } = await harness(t, { generate: async () => { entered.resolve(); return response.promise; } });
+  store.addAccount('계정 A', 'unit-test-account-A');
+  const p = project(studio), preset = p.presets[0]!;
+  studio.enqueue({ projectIds: [p.id], presetIds: [preset.id] });
+  const tick = studio.tick();
+  await entered.promise;
+  let manual!: Asset;
+  try { manual = await studio.saveAsset(p.id, preset.id, editedPng, 'edited', 'edited.png'); }
+  finally { response.resolve({ buffer: png, mime: 'image/png' }); await tick; }
+  assert.equal(studio.project(p.id).presets[0]!.resultAssetId, manual.id);
+  const result = store.list<Asset>('assets').find(a => a.kind === 'generated');
+  assert.ok(result);
+  assert.equal(result.stale, true);
+  assert.equal(store.list<Job>('jobs')[0]!.status, 'completed');
+  assert.equal(store.list<Job>('jobs')[0]!.assetId, result.id);
+});
+
+test('a manual edit during the final generated-asset save is also protected from overwrite', async t => {
+  const saving = deferred<void>(), continueSave = deferred<void>();
+  const { store, studio } = await harness(t);
+  store.addAccount('계정 A', 'unit-test-account-A');
+  const p = project(studio), preset = p.presets[0]!;
+  const originalSave = studio.saveAsset.bind(studio);
+  t.mock.method(studio, 'saveAsset', async (...args: Parameters<Studio['saveAsset']>) => {
+    if (args[3] === 'generated') { saving.resolve(); await continueSave.promise; }
+    return originalSave(...args);
+  });
+  studio.enqueue({ projectIds: [p.id], presetIds: [preset.id] });
+  const tick = studio.tick();
+  await saving.promise;
+  let manual!: Asset;
+  try { manual = await originalSave(p.id, preset.id, editedPng, 'edited', 'latest-edit.png'); }
+  finally { continueSave.resolve(); await tick; }
+  assert.equal(studio.project(p.id).presets[0]!.resultAssetId, manual.id);
+  assert.equal(store.list<Asset>('assets').find(a => a.kind === 'generated')?.stale, true);
+});
+
+test('reopening the database pauses the queue and marks in-flight work uncertain without retrying', async t => {
+  let calls = 0;
+  const f = await harness(t, { generate: async () => { calls++; return { buffer: png, mime: 'image/png' }; } });
+  const p = project(f.studio);
+  f.studio.enqueue({ projectIds: [p.id], presetIds: p.presets.slice(0, 2).map(x => x.id) });
+  const [running, queued] = f.store.list<Job>('jobs');
+  f.store.put('jobs', { ...running!, status: 'running', startedAt: new Date().toISOString() });
+  f.store.paused = false;
+  await f.studio.close(); f.store.close();
+  f.store = new Store(f.dir, f.key);
+  f.studio = new Studio(f.store, f.options);
+  assert.equal(f.store.paused, true);
+  assert.equal(f.store.get<Job>('jobs', running!.id)?.status, 'uncertain');
+  assert.equal(f.store.get<Job>('jobs', queued!.id)?.status, 'queued');
+  await f.studio.tick();
+  assert.equal(calls, 0);
+});
+
+test('known exhausted V5 allocation selects a separate ready account before sending the image', async t => {
+  const sent: string[] = [];
+  const { store, studio } = await harness(t, {
+    subscription: async token => token.endsWith('-A') ? { ...ready, quota: 0, unavailable: true } : { ...ready },
+    generate: async request => { sent.push(request.token); return { buffer: png, mime: 'image/png' }; },
+  });
+  store.addAccount('계정 A', 'unit-test-account-A');
+  const b = store.addAccount('계정 B', 'unit-test-account-B');
+  studio.saveSettings({ model: 'v5-full', autoSwitchAccounts: true });
+  const p = project(studio);
+  studio.enqueue({ projectIds: [p.id], presetIds: [p.presets[0]!.id] });
+  await studio.tick();
+  assert.deepEqual(sent, ['unit-test-account-B']);
+  assert.equal(store.meta('activeAccountId'), b.id);
+  assert.equal(store.list<Job>('jobs')[0]!.status, 'completed');
+});
+
+test('definite generation quota failure rotates on the next dispatch without creating another job', async t => {
+  const sent: string[] = [];
+  const { store, studio } = await harness(t, { generate: async request => {
+    sent.push(request.token);
+    if (request.token.endsWith('-A')) throw new NovelAIError('quota', '할당량 소진');
+    return { buffer: png, mime: 'image/png' };
+  } });
+  store.addAccount('계정 A', 'unit-test-account-A');
+  const b = store.addAccount('계정 B', 'unit-test-account-B');
+  studio.saveSettings({ model: 'v5-full', autoSwitchAccounts: true });
+  const p = project(studio);
+  studio.enqueue({ projectIds: [p.id], presetIds: [p.presets[0]!.id] });
+  await studio.tick();
+  assert.equal(store.list<Job>('jobs')[0]!.status, 'queued');
+  assert.equal(store.meta('activeAccountId'), b.id);
+  studio.resume(); await studio.tick();
+  assert.deepEqual(sent, ['unit-test-account-A', 'unit-test-account-B']);
+  assert.equal(store.list<Job>('jobs').length, 1);
+  assert.equal(store.list<Job>('jobs')[0]!.status, 'completed');
+});
+
+for (const errorKind of ['rate_limit', 'uncertain'] as const) {
+  test(`${errorKind} stops dispatch and never automatically repeats on another account`, async t => {
+    const sent: string[] = [];
+    const { store, studio } = await harness(t, { generate: async request => {
+      sent.push(request.token); throw new NovelAIError(errorKind, '검증용 오류');
+    } });
+    const a = store.addAccount('계정 A', 'unit-test-account-A');
+    store.addAccount('계정 B', 'unit-test-account-B');
+    studio.saveSettings({ model: 'v5-full', autoSwitchAccounts: true });
+    const p = project(studio);
+    studio.enqueue({ projectIds: [p.id], presetIds: [p.presets[0]!.id] });
+    await studio.tick();
+    await studio.tick(); await studio.tick();
+    assert.deepEqual(sent, ['unit-test-account-A']);
+    assert.equal(store.meta('activeAccountId'), a.id);
+    assert.equal(store.paused, true);
+    assert.equal(store.list<Job>('jobs')[0]!.status, errorKind === 'uncertain' ? 'uncertain' : 'waiting');
+    if (errorKind === 'uncertain') {
+      studio.resume(); await studio.tick();
+      assert.deepEqual(sent, ['unit-test-account-A']);
+    }
+  });
+}
+
+test('all exhausted accounts leave one resumable waiting job and no generation attempt', async t => {
+  let calls = 0;
+  const { store, studio } = await harness(t, {
+    subscription: async () => ({ ...ready, quota: 0, unavailable: true }),
+    generate: async () => { calls++; return { buffer: png, mime: 'image/png' }; },
+  });
+  store.addAccount('계정 A', 'unit-test-account-A'); store.addAccount('계정 B', 'unit-test-account-B');
+  studio.saveSettings({ model: 'v5-full' });
+  const p = project(studio);
+  studio.enqueue({ projectIds: [p.id], presetIds: [p.presets[0]!.id] });
+  await studio.tick();
+  assert.equal(calls, 0);
+  assert.equal(store.paused, true);
+  assert.equal(store.list<Job>('jobs')[0]!.status, 'waiting');
+  assert.equal(store.list<Job>('jobs').length, 1);
+});
+
+test('API tokens are encrypted at rest and omitted from all public state', async t => {
+  const { store, dir } = await harness(t);
+  const token = `private-secret-token-${randomUUID()}`;
+  const account = store.addAccount('암호화 테스트', token);
+  assert.equal(store.token(account.id), token);
+  assert.equal(JSON.stringify(account).includes(token), false);
+  assert.equal(JSON.stringify(store.state()).includes(token), false);
+  assert.equal(JSON.stringify(store.state()).includes('encryptedToken'), false);
+  const raw = store.db.prepare('SELECT value FROM accounts WHERE id=?').get(account.id) as { value: string };
+  assert.equal(raw.value.includes(token), false);
+  assert.ok(JSON.parse(raw.value).encryptedToken);
+  store.db.exec('PRAGMA wal_checkpoint(FULL)');
+  for (const filename of (await readdir(dir)).filter(name => name.startsWith('studio.sqlite'))) {
+    assert.equal((await readFile(path.join(dir, filename))).includes(Buffer.from(token)), false, `${filename} contains plaintext token`);
+  }
+  assert.throws(() => store.addAccount('중복', token));
+});

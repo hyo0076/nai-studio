@@ -1,0 +1,47 @@
+import { createHash } from 'node:crypto';
+import type { CharacterDesignInput, Model, Project, Settings } from '../shared/types.js';
+
+export const IDENTITY_PARTS = ['body', 'face', 'hair', 'eyes', 'skin', 'outfit', 'accessories'] as const;
+
+/** Exact sheet bytes, including whitespace, determine which text was designed. */
+export function sourceSheetHash(sheet: string): string {
+  return createHash('sha256').update(sheet, 'utf8').digest('hex');
+}
+
+export function compileCharacterTags(design: CharacterDesignInput): string {
+  return IDENTITY_PARTS.map(key => design.identity[key].tags).filter(tags => tags.trim().length > 0).join(', ');
+}
+
+/** Saved design metadata is provenance, not a score of creative or image quality. */
+export function designStatus(project: Project, model?: Model): 'missing' | 'outdated' | 'ready' {
+  if (!project.design || project.design.version !== 1) return 'missing';
+  if (project.design.promptPolicyVersion !== 1 || !project.design.promptModel || (model && project.design.promptModel !== model)) return 'outdated';
+  if (project.design.sourceSheetHash !== sourceSheetHash(project.sheet)) return 'outdated';
+  if (project.design.promptModel.startsWith('v5') && (!project.characterNaturalLanguage?.trim() || project.presets.some(preset => preset.enabled && !preset.naturalLanguage?.trim()))) return 'outdated';
+  return project.presets.filter(preset => preset.enabled).every(preset => preset.prompt.trim() && preset.interpretation?.trim()) ? 'ready' : 'outdated';
+}
+
+/** Generation context that changes how the agent must write the prompt. */
+export function promptContextFingerprint(settings: Settings): string {
+  return sourceSheetHash(JSON.stringify({
+    model: settings.model, background: settings.background,
+    stylePrompt: settings.stylePrompt, qualityPrompt: settings.qualityPrompt,
+    suffixPrompt: settings.suffixPrompt, negativePrompt: settings.negativePrompt,
+    addQualityTags: settings.addQualityTags, width: settings.width, height: settings.height,
+  }));
+}
+
+/** Catch user edits made while an AI is reading and designing, including preset edits. */
+export function designSourceFingerprint(project: Project): string {
+  return sourceSheetHash(JSON.stringify({
+    id: project.id, name: project.name, exportName: project.exportName, revision: project.revision,
+    sheet: project.sheet, characterTags: project.characterTags, characterNaturalLanguage: project.characterNaturalLanguage ?? '', negativeTags: project.negativeTags,
+    references: project.references.map(ref => ({ assetId: ref.assetId, enabled: ref.enabled, strength: ref.strength, fidelity: ref.fidelity, mode: ref.mode })),
+    presets: project.presets.map(preset => ({
+      id: preset.id, key: preset.key, label: preset.label, prompt: preset.prompt,
+      framing: preset.framing ?? '', width: preset.width ?? null, height: preset.height ?? null,
+      negativePrompt: preset.negativePrompt, naturalLanguage: preset.naturalLanguage ?? '', enabled: preset.enabled, revision: preset.revision,
+      interpretation: preset.interpretation ?? '', suppressed: preset.suppressed,
+    })),
+  }));
+}

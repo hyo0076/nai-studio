@@ -1,0 +1,176 @@
+{
+  "date": "2026-11-26",
+  "version": "0.3.0",
+  "build": "npm run build: passed",
+  "automatedTests": {
+    "passed": 133,
+    "failed": 0,
+    "command": "npm test",
+    "scope": "Protocol, persistence, folder CRUD/atomic moves/import targets/legacy migration, model-specific prompt rules, tag lookup, selected-image requests and native-edit stale/deletion guards; not a creative-quality score; authenticated Streamable HTTP MCP, Risu handshake, SDK client, origin/Host/CSRF boundaries, payload limits and image content"
+  },
+  "mcp": {
+    "toolCount": 18,
+    "isolatedStdioTest": "passed: node scripts/check-mcp.mjs",
+    "productionConnection": "v0.3.0 passed 2026-11-22: fresh STDIO enumeration of 18 tools, list_folders and list_characters(folderId) confirm 혈귀강호 has 61 characters and unfiled has zero; read-only, no provider calls",
+    "codexRegistration": "nai-studio enabled via codex mcp add",
+    "antigravityAppConnection": "not tested",
+    "geminiCanvas": "not implemented"
+  },
+  "browser": {
+    "projectAndPresetEditing": "passed",
+    "manualImageImport": "passed with synthetic transparent PNG",
+    "brushRotateUndoRedoSave": "passed; original and edited images retained",
+    "webpExport": "passed; Gwak Mijeong_neutral.webp, 384x256, alpha preserved",
+    "userStyleSave": "passed; text and spacing preserved",
+    "mouseSelection": "passed: real mouse drag selected three tiles; Shift+F10 retained the group; Ctrl+A selected all 16",
+    "contextMenu": "passed: contextmenu event on a selected tile retained the group; unselected tile became a single selection; menu remained within viewport",
+    "bulkImageDelete": "passed on isolated server with no accounts: three selected images deleted, one unselected image and all 16 presets retained; no jobs created",
+    "selectedExportScope": "passed: quick-menu WebP dialog targeted exactly the three selected images",
+    "incompleteSelection": "passed: generation disabled when selection included unprepared slots",
+    "emptyFilterSelection": "passed after fix: deleting the last visible completed image unmounted the board and cleared parent export selection",
+    "responsiveViewports": [
+      320,
+      375,
+      414,
+      768,
+      1280
+    ],
+    "runtimeErrors": 0
+  },
+  "windowsLauncher": "passed: start, existing-server reuse, browser open, stop; CMD files use CRLF",
+  "queue": "mock tests: 100 characters x 16 presets, deduplication, restart recovery, account rotation, manual-edit protection",
+  "designReview": {
+    "baseline": "Observed mi-young sheet reduced to four appearance tags; existing generated examples changed hair color, eyes and outfit between emotions",
+    "fix": "Explicit/inferred facts, seven consistent identity blocks, personality and all enabled emotion interpretations; blank new slots, full-plan requirement and stale-edit protection",
+    "actualProject": "mi-young design and 16 expressions rewritten and saved through MCP",
+    "preservation": "All 16 selected images, original style/settings and job/asset counts unchanged",
+    "newImagesGenerated": 0,
+    "creativeQuality": "Manually reviewed against the brief; improved rendered identity consistency has not yet been verified"
+  },
+  "liveNovelAIGeneration": false,
+  "listRefinements": {
+    "date": "2026-11-20",
+    "build": "npm run build passed; final copy-only menu wording change rebuilt with vite",
+    "preview": "Browser verified: 80x100 image was not upscaled; 800x200 and 200x1000 images retained full borders and proportions using scale-down",
+    "characterContextDelete": "Isolated browser verified: right-click and Shift+F10 opened the intended character menu; deletion removed that project while preserving the different selected project and its three images",
+    "smallViewport": "375x812: character menu stayed inside viewport, no horizontal overflow",
+    "eyes": "Live design brief, copied request, plan example and integration instructions include eye proportions, shape, iris/pupil and separation of identity from expression",
+    "productionPreservation": "Six projects, 111 images, 127 job records and global settings unchanged; zero generation calls during verification"
+  },
+  "liveProviderAccountChecks": false,
+  "sidebarScrollFix": {
+    "date": "2026-11-20",
+    "baseline": "1280x650 with 20 projects: sidebar expanded to 1836px, list scrollTop stayed 0 and last character was outside viewport",
+    "fix": "Constrain sidebar to 100dvh with min-height:0; allow outer scrolling when controls exceed a short viewport",
+    "browserChecks": "1280x650, 1280x400 and 375x400: list scrolled to last character and account controls remained reachable",
+    "build": "npx vite build passed; frontend served without server restart or data changes"
+  },
+  "paidRequests": 0,
+  "characterFolders": {
+    "date": "2026-11-22",
+    "tests": "121/121 automated tests; npm run build passed; 18-tool real STDIO MCP smoke passed; latest UI typecheck and Vite build passed",
+    "browser": "15 isolated Chromium checks passed: 61-character folder, collapse/scroll, folder-only generate/export, empty folder, create/default destination, import, rename, selected-character move, search, folder dissolve, reload persistence, stale export/create targets, 375px layout",
+    "runtimeErrors": 0,
+    "production": "Moved exactly the 61 captured character IDs into 혈귀강호. 3070 asset records and 2743 job records retained. Full character content excluding folderId/updatedAt, settings, assets, jobs, styles and accounts compared equal",
+    "backup": "data/backups/studio-before-folders-2026-11-22-1795275587939.sqlite",
+    "paused": "Preserved true",
+    "providerCalls": 0,
+    "screenshots": [
+      "docs/qa/folders-desktop.png",
+      "docs/qa/folders-mobile.png"
+    ]
+  },
+  "codexSelectedImageRepair": {
+    "date": "2026-11-20",
+    "ui": "Isolated headless Chrome passed: empty-selection disabled, exact two-image clipboard request, success notice, unselected-item context menu targeting, clipboard-denial manual-copy dialog, 375px viewport without horizontal overflow",
+    "clipboard": "Browser writeText stubbed only inside isolated QA page; user's actual clipboard untouched",
+    "protocol": "15-tool STDIO smoke: actual image content block, source context/path, synthetic edited result returned to same preset with original bytes intact",
+    "guards": "Tests cover changed project/preset/settings/selection, source deletion during IO, image validation, bounded input and authentication",
+    "automatedTests": "112/112 passed; npm run build and npm run check:mcp passed",
+    "production": "Idle server updated and prior paused:false restored. 61 projects, 1757 images, 1788 job records; project/asset/job/settings hashes unchanged",
+    "actualGptImageEditing": "Not invoked; native image-edit output quality and end-to-end host-tool handoff remain unverified",
+    "providerCalls": 0
+  },
+  "modelPromptPolicy": {
+    "date": "2026-11-20",
+    "v45": "NAI/Danbooru tag-only AI plans; prose remains in design explanations",
+    "v5": "Tag fields plus separate shared and per-emotion naturalLanguage; composed as separate paragraphs",
+    "modelGuards": "Target model and prompt context fingerprint prevent stale saves; legacy/different-model plans require renewed automated design",
+    "tagLookup": "Live public metadata confirmed tareme, irritated -> annoyed alias, deprecated small pupils, unverified averted gaze and official tachi-e -> character image",
+    "verification": "npm run build passed; npm test 97/97; actual MCP STDIO 13 tools",
+    "ui": "New editable prose fields typechecked and built; browser connection timed out, visual QA not completed",
+    "preservation": "All 61 project records matched their pre-update hash; 1703 images and 1734 job records retained; global settings hash unchanged",
+    "newGenerationRequests": 0
+  },
+  "httpMcp": {
+    "date": "2026-11-22",
+    "transport": "stateless Streamable HTTP with JSON responses",
+    "toolCount": 18,
+    "tests": "8/8 focused HTTP MCP tests; 129/129 full suite; existing 18-tool STDIO smoke passed",
+    "auth": "Separate persistent capability URL; exposed only through CSRF-protected POST; exact Risu/local/Tauri CORS only on MCP route",
+    "risuClient": {
+      "source": "Local Haejeok-performance-b7711/src/ts/process/mcp/mcplib.ts",
+      "sourceSha256": "20b00f2c3cd255b574a21c4e4847e6f26ccd020a72c270ba3b5e6d943b318e71",
+      "result": "Passed actual source replay with dependency adapters: initialize 200, initialized 202, 18 tools and folder/character/brief reads; no protocol header required",
+      "installedUiOrModel": false
+    },
+    "browser": "10 isolated Chrome checks passed; copy exact URL, denial selection fallback, HTTP initialize, independent retry, existing config copies, 375px without overflow",
+    "runtimeErrors": 0,
+    "providerCalls": 0,
+    "screenshots": [
+      "docs/qa/risu-integration-desktop.png",
+      "docs/qa/risu-integration-mobile.png"
+    ],
+    "production": {
+      "result": "Idle rollout completed after existing generation finished; fresh HTTP SDK client listed18 tools and read64 characters",
+      "projects": 64,
+      "folders": 1,
+      "assets": 3184,
+      "jobs": 2857,
+      "paused": false,
+      "preservation": "Full settings/projects/folders/assets/jobs/accounts/styles/activeAccountId hashes matched across restart",
+      "audit": "data/backups/http-mcp-rollout-2026-11-22.json",
+      "generationRequestsByVerification": 0
+    },
+    "build": "npm run build passed"
+  },
+  "risuSchemaCompatibility": {
+    "date": "2026-11-26",
+    "baseline": {
+      "allCharacters": 69,
+      "responseBytes": 212731,
+      "wireSchema": "folderId used anyOf; shared design and preset fields used $ref",
+      "reproduction": "Two HTTP regression tests failed; actual Haejeok simplifySchema replay also lost referenced field types"
+    },
+    "fix": {
+      "folderSelector": "Advertised string UUID or unfiled; legacy null inputs retained; internal/UI schemas unchanged",
+      "schemas": "Discovery uses inlined JSON Schema; original strict Zod validation handles tools/call",
+      "list": "Compact character array with preset counts; optional offset/limit; error with pagination guidance above40KB, never silent truncation"
+    },
+    "checks": {
+      "automated": 133,
+      "httpMcp": 12,
+      "stdioTools": 18,
+      "build": "npm run build passed",
+      "actualRisuSourceReplay": "Passed MCP client and extracted simplifySchema function against real HTTP tool declarations",
+      "converterSha256": "b706daed07694500d9a73cbc190003c48e6045416eda131ee3290f6efb7ce4bf",
+      "v5CompletePlan": "Passed with all naturalLanguage/prompt/interpretation fields and global settings preserved",
+      "installedRisuUiAndModel": false,
+      "providerCalls": 0
+    },
+    "production": {
+      "preserved": true,
+      "paused": false,
+      "projects": 69,
+      "assets": 3369,
+      "jobs": 3042,
+      "toolCount": 18,
+      "connectionUrlUnchanged": true,
+      "allListBytes": 21749,
+      "folderListBytes": 2646,
+      "folderCharacters": 8,
+      "generationRequestsByVerification": 0,
+      "audit": "data/backups/mcp-schema-rollout-2026-11-26.json"
+    }
+  }
+}

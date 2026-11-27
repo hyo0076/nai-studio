@@ -1,0 +1,61 @@
+/* Hallmark · macrostructure: Workbench · tone: technical atelier · anchor hue: cyan
+ * Theme: custom · dark / grotesk sans / cool · Nav: N3 Side rail · Footer: Ft2 Inline
+ * Pre-emit critique: philosophy 4, hierarchy 5, execution 4, specificity 5, restraint 5, variety 4
+ */
+:root {
+  color-scheme: dark;
+  --color-paper: oklch(17% 0.008 245);
+  --color-sidebar: oklch(14.8% 0.007 245);
+  --color-surface: oklch(20.5% 0.009 245);
+  --color-raised: oklch(24.5% 0.011 245);
+  --color-hover: oklch(28% 0.013 245);
+  --color-ink: oklch(92% 0.006 240);
+  --color-muted: oklch(72% 0.016 240);
+  --color-dim: oklch(65.5% 0.019 240);
+  --color-rule: oklch(30% 0.012 245);
+  --color-rule-strong: oklch(39% 0.017 245);
+  --color-accent: oklch(80% 0.109 182);
+  --color-accent-ink: oklch(18% 0.025 182);
+  --color-accent-muted: oklch(26% 0.036 182);
+  --color-coral: oklch(77% 0.106 34);
+  --color-error: oklch(78% 0.12 25);
+  --color-error-bg: oklch(24% 0.039 25);
+  --color-success: oklch(80% 0.109 158);
+  --color-focus: oklch(89% 0.035 75);
+  --color-overlay: oklch(7% 0.004 245 / 0.76);
+  --color-image-bg: oklch(21% 0.008 245);
+  --color-checker: oklch(27% 0.009 245);
+  --color-clear: oklch(0% 0 0 / 0);
+  --font-display: 'Bahnschrift', 'Segoe UI', 'Malgun Gothic', sans-serif;
+  --font-body: 'Segoe UI', 'Malgun Gothic', system-ui, sans-serif;
+  --font-mono: 'Cascadia Code', 'Consolas', monospace;
+  --space-xs: 4px;
+  --space-sm: 8px;
+  --space-md: 12px;
+  --space-lg: 16px;
+  --space-xl: 24px;
+  --space-2xl: 32px;
+  --space-3xl: 48px;
+  --space-4xl: 64px;
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-body: 13px;
+  --text-lg: 15px;
+  --text-title: 24px;
+  --text-display: clamp(29px, 3.1vw, 46px);
+  --radius-sm: 5px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --rule-width: 1px;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in: cubic-bezier(0.7, 0, 0.84, 0);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --dur-micro: 120ms;
+  --dur-short: 220ms;
+  --dur-long: 300ms;
+  --z-base: 1;
+  --z-raised: 10;
+  --z-sticky: 100;
+  --z-overlay: 200;
+  --z-modal: 400;
+}

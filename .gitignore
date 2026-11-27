@@ -1,0 +1,16 @@
+node_modules/
+dist/
+data/
+exports/
+*.log
+.env*
+! .env.example
+.test-data/
+.qa-data/
+test-results/
+release/
+.hallmark/
+plans/
+*.sqlite*
+*.dpapi
+*-token

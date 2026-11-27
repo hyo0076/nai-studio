@@ -1,0 +1,359 @@
+import { randomInt } from 'node:crypto';
+import { readFile, writeFile, unlink } from 'node:fs/promises';
+import path from 'node:path';
+import sharp from 'sharp';
+import { Store, id, now } from './store.js';
+import { EMOTIONS, type Project, type ProjectFolder, type Preset, type Settings, type Asset, type Job, type Reference, type ExportOptions, type Account, type StylePreset } from '../shared/types.js';
+import { settingsSchema, projectCreateSchema, projectPatchSchema, presetSchema, batchSchema, exportSchema, agentPlanSchema, setPresetSeedSchema, validateAgentTags, folderSchema, folderIdSchema, moveProjectsSchema } from './validation.js';
+import { fetchSubscription, generateImage, NovelAIError, isFreeEligible } from './novelai.js';
+import { parseImport } from './imports.js';
+import { createExport } from './exports.js';
+import { compileCharacterTags, designSourceFingerprint, designStatus, IDENTITY_PARTS, promptContextFingerprint, sourceSheetHash } from './design.js';
+import { validatePromptPlan } from './prompt-policy.js';
+
+export class StudioError extends Error { constructor(message: string, readonly status = 400) { super(message); } }
+export const joinPrompt = (...parts: string[]) => parts.filter(p => p.length > 0).join(', ');
+export function composePrompt(settings: Settings, project: Project, preset: Preset) {
+  const framing = preset.framing?.trim() ?? '';
+  const tags = joinPrompt(settings.stylePrompt, settings.qualityPrompt, settings.addQualityTags ? 'best quality, amazing quality, very aesthetic' : '', project.characterTags, preset.prompt, framing, settings.background === 'transparent' ? 'transparent background' : 'white background');
+  const descriptions = settings.model.startsWith('v5') ? [project.characterNaturalLanguage ?? '', preset.naturalLanguage ?? ''].filter(part => part.trim().length > 0) : [];
+  const prompt = descriptions.length ? [tags, ...descriptions, settings.suffixPrompt].filter(part => part.length > 0).join('\n\n') : joinPrompt(tags, settings.suffixPrompt);
+  return { prompt, negativePrompt: joinPrompt(settings.negativePrompt, project.negativeTags, preset.negativePrompt) };
+}
+function makePreset(key: string, label: string, prompt: string): Preset { return { id: id(), key, label, prompt, negativePrompt: '', enabled: true, resultAssetId: null, revision: 1, suppressed: false }; }
+type Dependencies = { generate?: typeof generateImage; subscription?: typeof fetchSubscription; startWorker?: boolean };
+
+export class Studio {
+  private busy = false;
+  private timer?: NodeJS.Timeout;
+  private abort?: AbortController;
+  private nextRun = 0;
+  private closed = false;
+  private readonly generate: typeof generateImage;
+  private readonly subscription: typeof fetchSubscription;
+  constructor(readonly store: Store, options: Dependencies = {}) {
+    this.generate = options.generate ?? generateImage; this.subscription = options.subscription ?? fetchSubscription;
+    if (options.startWorker !== false) { this.timer = setInterval(() => { void this.tick().catch(() => { this.store.paused = true; }); }, 500); this.timer.unref(); }
+  }
+  project(projectId: string) { const p = this.store.get<Project>('projects', projectId); if (!p) throw new StudioError('캐릭터를 찾을 수 없습니다.', 404); return p; }
+  folder(folderId: string) { const folder = this.store.get<ProjectFolder>('folders', folderId); if (!folder) throw new StudioError('폴더를 찾을 수 없습니다.', 404); return folder; }
+  listFolders() {
+    const counts = new Map<string, number>();
+    for (const project of this.store.list<Project>('projects')) if (project.folderId) counts.set(project.folderId, (counts.get(project.folderId) ?? 0) + 1);
+    return this.store.list<ProjectFolder>('folders').map(folder => ({ ...folder, projectCount: counts.get(folder.id) ?? 0 }));
+  }
+  private checkFolderName(name: string, exceptId?: string) {
+    const normalized = name.normalize('NFC').toLocaleLowerCase('en-US');
+    if (this.store.list<ProjectFolder>('folders').some(folder => folder.id !== exceptId && folder.name.normalize('NFC').toLocaleLowerCase('en-US') === normalized)) throw new StudioError('같은 이름의 폴더가 이미 있습니다.', 409);
+  }
+  createFolder(input: unknown): ProjectFolder {
+    const { name } = folderSchema.parse(input); this.checkFolderName(name);
+    const timestamp = now(); return this.store.put('folders', { id: id(), name, createdAt: timestamp, updatedAt: timestamp });
+  }
+  updateFolder(folderId: string, input: unknown): ProjectFolder {
+    const { name } = folderSchema.parse(input), folder = this.folder(folderId); this.checkFolderName(name, folderId);
+    return this.store.put('folders', { ...folder, name, updatedAt: now() });
+  }
+  deleteFolder(folderId: string) {
+    return this.store.transaction(() => {
+      this.folder(folderId); let moved = 0;
+      for (const project of this.store.list<Project>('projects')) if (project.folderId === folderId) {
+        this.store.put('projects', { ...project, folderId: null, updatedAt: now() }); moved++;
+      }
+      this.store.remove('folders', folderId); return { ok: true as const, moved };
+    });
+  }
+  moveProjects(input: unknown) {
+    const { projectIds, folderId } = moveProjectsSchema.parse(input);
+    return this.store.transaction(() => {
+      if (folderId !== null) this.folder(folderId);
+      const projects = [...new Set(projectIds)].map(projectId => this.project(projectId));
+      const updatedAt = now();
+      const moved = projects.map(project => (project.folderId ?? null) === folderId ? project : this.store.put('projects', { ...project, folderId, updatedAt }));
+      return { projects: moved, count: moved.length, folderId };
+    });
+  }
+  preset(project: Project, presetId: string) { const p = project.presets.find(p => p.id === presetId); if (!p) throw new StudioError('프리셋을 찾을 수 없습니다.', 404); return p; }
+  createProject(input: unknown): Project {
+    const data = projectCreateSchema.parse(input);
+    if (data.folderId) this.folder(data.folderId);
+    const p: Project = { id: id(), name: data.name, exportName: data.exportName ?? data.name, folderId: data.folderId ?? null, sheet: data.sheet ?? '', characterTags: data.characterTags ?? '', characterNaturalLanguage: data.characterNaturalLanguage ?? '', negativeTags: data.negativeTags ?? '', presets: EMOTIONS.map(([key,label]) => makePreset(key,label,'')), references: [], revision: 1, createdAt: now(), updatedAt: now() };
+    return this.store.put('projects', p);
+  }
+  updateProject(projectId: string, input: unknown) {
+    const data = projectPatchSchema.parse(input), p = this.project(projectId);
+    if (data.references) for (const ref of data.references) { const a = this.store.get<Asset>('assets', ref.assetId); if (!a || a.projectId !== projectId) throw new StudioError('이 캐릭터에 등록한 이미지로 레퍼런스를 선택하세요.'); }
+    return this.store.put('projects', { ...p, ...data, revision: p.revision + 1, updatedAt: now() });
+  }
+  deleteProject(projectId: string) {
+    this.project(projectId);
+    for (const j of this.store.list<Job>('jobs')) if (j.projectId === projectId && ['queued','waiting','running'].includes(j.status)) this.cancelJob(j.id);
+    this.store.remove('projects', projectId);
+  }
+  addPreset(projectId: string, input: unknown) {
+    const data = presetSchema.parse(input), p = this.project(projectId);
+    if (p.presets.some(x => x.key === data.key)) throw new StudioError('이미 존재하는 감정 키입니다.');
+    const preset = { ...makePreset(data.key,data.label,data.prompt), ...data };
+    p.presets.push(preset); p.updatedAt = now(); this.store.put('projects', p); return preset;
+  }
+  updatePreset(projectId: string, presetId: string, input: unknown) {
+    const data = presetSchema.partial().parse(input), p = this.project(projectId), preset = this.preset(p, presetId);
+    if (data.key && p.presets.some(x => x.id !== presetId && x.key === data.key)) throw new StudioError('이미 존재하는 감정 키입니다.');
+    Object.assign(preset, data, { revision: preset.revision + 1 }); p.updatedAt = now(); this.store.put('projects', p); return preset;
+  }
+  deletePreset(projectId: string, presetId: string) {
+    const p = this.project(projectId); this.preset(p,presetId);
+    for (const j of this.store.list<Job>('jobs')) if (j.presetId === presetId && ['queued','waiting','running'].includes(j.status)) this.cancelJob(j.id);
+    p.presets = p.presets.filter(x => x.id !== presetId); p.updatedAt = now(); this.store.put('projects', p);
+  }
+  saveSettings(input: unknown) { const settings = settingsSchema.parse({ ...this.store.settings, ...settingsSchema.partial().parse(input) }); if (settings.width * settings.height > 4194304) throw new StudioError('이미지 크기는 최대 4 메가픽셀입니다.'); this.store.setMeta('settings', settings); return settings; }
+  applyStyle(styleId: string) { const s = this.store.get<StylePreset>('styles',styleId); if (!s) throw new StudioError('그림체 프리셋을 찾을 수 없습니다.',404); return this.saveSettings({ ...(s.generation ?? {}), stylePrompt: s.stylePrompt, qualityPrompt: s.qualityPrompt, suffixPrompt: s.suffixPrompt, negativePrompt: s.negativePrompt }); }
+  saveAgentPlan(input: unknown) {
+    const plan = agentPlanSchema.parse(input);
+    const settings = this.store.settings;
+    if (plan.targetModel !== settings.model || plan.promptContextFingerprint !== promptContextFingerprint(settings)) throw new StudioError('설계 중 모델 또는 생성 설정이 수정되었습니다. 최신 모델별 설계 자료를 다시 읽고 반영하세요.',409);
+    validatePromptPlan(plan, settings);
+    if (plan.negativeTags !== undefined) validateAgentTags(plan.negativeTags);
+    validateAgentTags(plan.design.naturalLanguage ?? '');
+    for (const part of IDENTITY_PARTS) validateAgentTags(plan.design.identity[part].tags);
+    const characterTags = compileCharacterTags(plan.design);
+    projectPatchSchema.parse({ characterTags });
+    const keys = new Set<string>();
+    for (const preset of plan.presets) {
+      if (keys.has(preset.key)) throw new StudioError('계획에 감정 키가 중복되어 있습니다.');
+      keys.add(preset.key); validateAgentTags(preset.prompt); validateAgentTags(preset.framing ?? ''); validateAgentTags(preset.negativePrompt ?? ''); validateAgentTags(preset.naturalLanguage ?? '');
+      if (preset.width !== undefined || preset.height !== undefined) {
+        const w = preset.width ?? settings.width, h = preset.height ?? settings.height;
+        if (w * h > 4194304) throw new StudioError(`${preset.key}: 이미지 크기는 최대 4 메가픽셀입니다.`);
+        if (!settings.allowAnlas && w * h > 1024 * 1024) throw new StudioError(`${preset.key}: 무료 할당량 범위(최대 1,048,576 픽셀, 예: 832×1216, 1216×832, 1024×1024)를 초과했습니다. 더 큰 크기를 허용하려면 설정에서 ‘무료 범위 초과 생성 허용(Anlas 사용)’을 켜 주세요.`);
+      }
+    }
+    return this.store.transaction(() => {
+      const project = this.project(plan.projectId);
+      if (project.revision !== plan.sourceRevision || designSourceFingerprint(project) !== plan.sourceFingerprint) throw new StudioError('설계 중 시트나 프리셋이 수정되었습니다. 최신 캐릭터 설계 자료를 다시 읽고 반영하세요.',409);
+      const missing = project.presets.filter(preset => preset.enabled && !keys.has(preset.key));
+      if (missing.length) throw new StudioError(`활성 감정 프리셋 전체를 설계하세요. 빠진 감정: ${missing.map(preset => preset.key).join(', ')}`);
+      for (const spec of plan.presets) {
+        const existing = project.presets.find(preset => preset.key === spec.key);
+        if (existing?.enabled && spec.enabled === false) throw new StudioError(`${existing.label}: 활성 감정을 끄는 방식으로 설계를 건너뛸 수 없습니다.`);
+      }
+      const timestamp = now();
+      project.characterTags = characterTags;
+      project.characterNaturalLanguage = plan.design.naturalLanguage ?? '';
+      if (plan.negativeTags !== undefined) project.negativeTags = plan.negativeTags;
+      if (plan.exportName !== undefined) project.exportName = plan.exportName;
+      project.design = { ...plan.design, naturalLanguage: plan.design.naturalLanguage ?? '', version: 1, sourceSheetHash: sourceSheetHash(project.sheet), createdAt: timestamp, promptModel: plan.targetModel, promptPolicyVersion: 1 };
+      for (const spec of plan.presets) {
+        const existing = project.presets.find(preset => preset.key === spec.key);
+        if (existing) Object.assign(existing, spec, { seed: existing.seed ?? null, naturalLanguage: spec.naturalLanguage ?? '', revision: existing.revision + 1 });
+        else project.presets.push({ ...makePreset(spec.key,spec.label,spec.prompt), ...spec, naturalLanguage: spec.naturalLanguage ?? '' });
+      }
+      project.revision++; project.updatedAt = timestamp;
+      return this.store.put('projects', project);
+    });
+  }
+  setPresetSeed(input: unknown) {
+    const { projectId, presetKey, seed } = setPresetSeedSchema.parse(input);
+    return this.store.transaction(() => {
+      const project = this.project(projectId);
+      const preset = project.presets.find(item => item.key === presetKey);
+      if (!preset) throw new StudioError('프리셋을 찾을 수 없습니다.', 404);
+      preset.seed = seed ?? null;
+      preset.revision++;
+      project.updatedAt = now();
+      this.store.put('projects', project);
+      return preset;
+    });
+  }
+  enqueueAgent(input: unknown) {
+    const data = batchSchema.parse(input);
+    const projects = data.projectIds ? [...new Set(data.projectIds)].map(projectId => this.project(projectId)) : this.store.list<Project>('projects');
+    for (const project of projects) {
+      const status = designStatus(project, this.store.settings.model);
+      if (status === 'missing') throw new StudioError(`${project.name}: 시트를 읽고 캐릭터 디자인과 모든 활성 감정 프리셋을 설계한 뒤 생성하세요.`);
+      if (status === 'outdated') throw new StudioError(`${project.name}: 시트가 바뀌었거나 아직 해석하지 않은 감정, 모델·프롬프트 작성 기준 변경이 있습니다. 최신 자료로 디자인을 보완한 뒤 생성하세요.`);
+      for (const preset of project.presets.filter(preset => preset.enabled && (!data.presetIds || data.presetIds.includes(preset.id)))) {
+        if (!preset.interpretation?.trim() || !preset.prompt.trim()) throw new StudioError(`${project.name} · ${preset.label}: 성격에 맞는 감정 해석과 프롬프트를 먼저 작성하세요.`);
+      }
+    }
+    return this.enqueue(data);
+  }
+  enqueue(input: unknown) {
+    const data = batchSchema.parse(input), settings = this.store.settings;
+    if (settings.background === 'transparent' && !settings.model.startsWith('v5')) throw new StudioError('투명 생성은 V5에서 지원됩니다. 모델 또는 배경 설정을 바꿔 주세요.');
+    if (settings.model.startsWith('v5') && (settings.guidance>10||settings.sampler==='ddim_v3')) throw new StudioError('V5는 Guidance 0~10을 사용하며 ddim_v3 샘플러는 지원하지 않습니다. 생성 설정을 수정해 주세요.');
+    const projects = data.projectIds ? [...new Set(data.projectIds)].map(pid => this.project(pid)) : this.store.list<Project>('projects');
+    if (!projects.length) throw new StudioError('먼저 캐릭터를 추가하세요.');
+    const active = this.store.list<Job>('jobs').filter(j => ['queued','running','waiting'].includes(j.status));
+    const candidates: { p: Project; preset: Preset; refs: Reference[] }[] = [];
+    for (const p of projects) {
+      const refs = p.references.filter(x => x.enabled);
+      if(refs.length>8)throw new StudioError(`${p.name}: 동시에 사용할 수 있는 참고 이미지는 최대 8개입니다.`);
+      if (refs.length && settings.model.startsWith('v5')) throw new StudioError(`${p.name}: V5는 현재 레퍼런스 생성을 지원하지 않습니다. 레퍼런스 사용을 끄거나 V4.5를 선택하세요.`);
+      for (const preset of p.presets) {
+        if (!preset.enabled || (data.presetIds && !data.presetIds.includes(preset.id))) continue;
+        if (!data.force && (preset.resultAssetId || preset.suppressed)) continue;
+        if (active.some(j => j.projectId === p.id && j.presetId === preset.id)) continue;
+        if (!p.characterTags.trim()) throw new StudioError(`${p.name}: 캐릭터 외형 태그가 비어 있습니다. 시트로 디자인을 설계하거나 외형 태그를 직접 작성하세요.`);
+        if (!preset.prompt.trim()) throw new StudioError(`${p.name} · ${preset.label}: 감정 프리셋이 아직 비어 있습니다. 캐릭터에 맞는 표정·행동을 설계하거나 직접 작성하세요.`);
+        candidates.push({ p,preset,refs });
+      }
+    }
+    if (!candidates.length) return { batchId: null, queued: 0, message: '추가할 작업이 없습니다. 기존 이미지는 직접 재생성할 수 있습니다.' };
+    const resolveSettings = (preset: Preset): Settings => ({ ...settings, width: preset.width ?? settings.width, height: preset.height ?? settings.height });
+    for (const { preset } of candidates) { const s = resolveSettings(preset); if (s.width * s.height > 4194304) throw new StudioError(`${preset.label}: 이미지 크기는 최대 4 메가픽셀입니다.`); }
+    if (candidates.some(x => !isFreeEligible(resolveSettings(x.preset), x.refs.length > 0)) && !settings.allowAnlas) throw new StudioError('현재 해상도·스텝·레퍼런스 설정은 Anlas를 사용할 수 있습니다. 무료 조건으로 바꾸거나 설정에서 Anlas 사용을 켜 주세요.');
+    const batchId = id();
+    this.store.transaction(() => { for (const { p,preset,refs } of candidates) {
+      if (data.force && preset.suppressed) { preset.suppressed = false; this.store.put('projects',p); }
+      const jobSettings = resolveSettings(preset);
+      this.store.put<Job>('jobs',{ id: id(), batchId, projectId:p.id,presetId:preset.id,projectName:p.name,presetLabel:preset.label,status:'queued',createdAt:now(),projectRevision:p.revision,presetRevision:preset.revision,settings:jobSettings,...composePrompt(jobSettings,p,preset),references:refs.map(r=>({...r})),seed:preset.seed ?? settings.seed ?? randomInt(0,4294967296) });
+    } this.store.paused = false; });
+    return { batchId, queued: candidates.length };
+  }
+  pause() { this.store.paused = true; return { paused: true }; }
+  resume() { for (const j of this.store.list<Job>('jobs')) if (j.status === 'waiting') this.store.put('jobs',{...j,status:'queued',error:undefined}); this.nextRun = 0; this.store.paused = false; return { paused: false }; }
+  cancelJob(jobId: string) { const j = this.store.get<Job>('jobs',jobId); if (!j) throw new StudioError('작업을 찾을 수 없습니다.',404); if (['completed','cancelled'].includes(j.status)) return j; this.store.put('jobs',{...j,status:'cancelled',completedAt:now()}); if (j.status === 'running') this.abort?.abort(); return this.store.get<Job>('jobs',jobId); }
+  retryJob(jobId: string) { const j = this.store.get<Job>('jobs',jobId); if (!j) throw new StudioError('작업을 찾을 수 없습니다.',404); if (['running','queued','waiting'].includes(j.status)) throw new StudioError('이미 대기 중이거나 실행 중입니다.'); return this.enqueue({projectIds:[j.projectId],presetIds:[j.presetId],force:true}); }
+  async checkAccount(accountId: string) {
+    try { const s = await this.subscription(this.store.token(accountId)); this.store.updateAccount(accountId,{active:s.active,tier:s.tier,quota:s.quota,unavailable:s.unavailable,anlas:s.anlas,status:!s.active ? 'invalid' : s.unavailable ? 'exhausted' : 'ready',checkedAt:now(),error:undefined}); }
+    catch (e) { this.store.updateAccount(accountId,{status:e instanceof NovelAIError && e.kind === 'auth' ? 'invalid' : 'error',checkedAt:now(),error:e instanceof Error ? e.message : '사용량 조회 실패'}); }
+    return this.store.accounts().find(x=>x.id===accountId)!;
+  }
+  private async chooseAccount(job: Job): Promise<Account | null> {
+    const current = this.store.meta<string>('activeAccountId');
+    const enabled = this.store.accounts().filter(a=>a.enabled).sort((a,b) => a.id===current ? -1 : b.id===current ? 1 : a.priority-b.priority);
+    const candidates = job.settings.autoSwitchAccounts ? enabled : enabled.filter(a=>a.id===current).slice(0,1);
+    for (let account of candidates) {
+      account = await this.checkAccount(account.id);
+      if (account.status === 'error') throw new StudioError(`${account.name}: 할당량을 확인하지 못했습니다. 계정 상태를 확인한 뒤 재개하세요.`);
+      if (!account.active || account.tier !== 3 || account.status === 'invalid') continue;
+      if (job.settings.model.startsWith('v5') && !job.settings.allowAnlas) {
+        if (account.quota === null) throw new StudioError(`${account.name}: V5 잔량을 확인하지 못했습니다.`);
+        if (account.unavailable || account.quota < Math.max(1,job.settings.minQuotaPercent)) continue;
+      }
+      this.store.setMeta('activeAccountId',account.id); return account;
+    }
+    return null;
+  }
+  async tick() {
+    if (this.closed || this.busy || this.store.paused || Date.now() < this.nextRun) return;
+    const job = this.store.list<Job>('jobs').find(j=>j.status==='queued'); if (!job) return;
+    this.busy=true;
+    try {
+      const project = this.store.get<Project>('projects',job.projectId), preset = project?.presets.find(p=>p.id===job.presetId);
+      if (!project || !preset || !preset.enabled || preset.suppressed) { this.store.put('jobs',{...job,status:'cancelled',completedAt:now()}); return; }
+      // Each queued request keeps its start-of-batch settings; manual changes are never silently overwritten.
+      if (project.revision!==job.projectRevision || preset.revision!==job.presetRevision) { this.store.put('jobs',{...job,status:'failed',error:'예약 후 설정이 수정되었습니다. 최신 설정으로 직접 재생성하세요.',completedAt:now()}); return; }
+      const account = await this.chooseAccount(job);
+      if (this.store.get<Job>('jobs',job.id)?.status !== 'queued') return;
+      if (!account) { this.store.put('jobs',{...job,status:'waiting',error:'사용 가능한 Opus 계정 또는 할당량이 없습니다. 계정을 확인한 뒤 재개하세요.'}); this.store.paused=true; return; }
+      const refs = await Promise.all(job.references.map(async r=>({data:await readFile(this.assetPath(r.assetId)),strength:r.strength,fidelity:r.fidelity,mode:r.mode})));
+      if (this.store.paused || this.store.get<Job>('jobs',job.id)?.status !== 'queued') return;
+      this.abort=new AbortController();
+      this.store.put('jobs',{...job,status:'running',startedAt:now(),accountId:account.id});
+      const result=await this.generate({token:this.store.token(account.id),settings:job.settings,prompt:job.prompt,negativePrompt:job.negativePrompt,seed:job.seed,references:refs,signal:this.abort.signal});
+      if (this.closed || this.store.get<Job>('jobs',job.id)?.status==='cancelled') return;
+      const latest = this.store.get<Project>('projects',job.projectId), latestPreset=latest?.presets.find(x=>x.id===job.presetId);
+      if (!latest || !latestPreset) return;
+      const stale=latest.revision!==job.projectRevision || latestPreset.revision!==job.presetRevision || latestPreset.suppressed;
+      const asset=await this.saveAsset(job.projectId,job.presetId,result.buffer,'generated',`${job.presetLabel}.png`,!stale,{prompt:job.prompt,negativePrompt:job.negativePrompt,seed:job.seed,settings:job.settings,accountId:account.id},stale,{projectRevision:job.projectRevision,presetRevision:job.presetRevision,jobId:job.id});
+      if(this.store.get<Job>('jobs',job.id)?.status==='cancelled')return;
+      this.store.put('jobs',{...this.store.get<Job>('jobs',job.id)!,status:'completed',assetId:asset.id,completedAt:now(),...(asset.stale?{error:'생성 중 수동 수정이 있어 이전 결과를 기록에만 보관했습니다.'}:{})});
+    } catch(e) {
+      if (!this.closed && this.store.get<Job>('jobs',job.id)?.status!=='cancelled') {
+        const kind=e instanceof NovelAIError?e.kind:'invalid';
+        let status: Job['status'] = kind==='uncertain'?'uncertain':kind==='rate_limit'||kind==='quota'||kind==='server'||e instanceof StudioError?'waiting':'failed';
+        this.store.put('jobs',{...this.store.get<Job>('jobs',job.id)!,status,error:e instanceof Error?e.message:'생성에 실패했습니다.',completedAt:status==='waiting'?undefined:now()});
+        // Definite quota failures may rotate on the next dispatch; unknown outcomes never auto-retry.
+        if (kind==='quota' && job.settings.autoSwitchAccounts) {
+          const activeId=this.store.meta<string>('activeAccountId'); if(activeId)this.store.updateAccount(activeId,{unavailable:true,status:'exhausted',quota:0});
+          const next=this.store.accounts().filter(a=>a.enabled&&a.id!==activeId&&a.status!=='invalid'&&a.status!=='exhausted').sort((a,b)=>a.priority-b.priority)[0];
+          if(next){this.store.setMeta('activeAccountId',next.id);this.store.put('jobs',{...this.store.get<Job>('jobs',job.id)!,status:'queued'});}else this.store.paused=true;
+        } else if (['waiting','uncertain'].includes(status)) this.store.paused=true;
+      }
+    } finally { this.abort=undefined; this.busy=false; this.nextRun=Date.now()+job.settings.delayMs; }
+  }
+  assetPath(assetId: string) { const a=this.store.get<Asset>('assets',assetId); if(!a)throw new StudioError('이미지를 찾을 수 없습니다.',404); return path.join(this.store.assetsDir,a.id+path.extname(a.url)); }
+  async saveAsset(projectId:string,presetId:string|null,buffer:Buffer,kind:Asset['kind'],filename:string,attach=true,generation?:Asset['generation'],stale=false,guard?:{projectRevision:number;presetRevision:number;jobId:string}):Promise<Asset> {
+    const p=this.project(projectId); if(presetId)this.preset(p,presetId);
+    const meta=await sharp(buffer,{limitInputPixels:40000000}).metadata(); if(!['png','webp','jpeg'].includes(meta.format??''))throw new StudioError('PNG, WebP, JPEG 이미지만 사용할 수 있습니다.');
+    const assetId=id(),ext=meta.format==='jpeg'?'.jpg':'.'+meta.format;
+    const a:Asset={id:assetId,projectId,presetId,filename,mime:`image/${meta.format}`,width:meta.width!,height:meta.height!,size:buffer.length,createdAt:now(),kind,url:`/assets-store/${assetId}${ext}`,generation,stale};
+    await writeFile(path.join(this.store.assetsDir,assetId+ext),buffer,{flag:'wx'});
+    try{this.store.transaction(()=>{
+      const current=this.project(projectId),preset=presetId?current.presets.find(x=>x.id===presetId):undefined;
+      if(guard&&(!preset||preset.suppressed||current.revision!==guard.projectRevision||preset.revision!==guard.presetRevision||this.store.get<Job>('jobs',guard.jobId)?.status!=='running')){a.stale=true;attach=false;}
+      this.store.put('assets',a);
+      if(attach&&preset){preset.resultAssetId=a.id;preset.suppressed=false;if(kind!=='generated')preset.revision++;current.updatedAt=now();this.store.put('projects',current);}
+    });}catch(error){await unlink(path.join(this.store.assetsDir,assetId+ext)).catch(()=>{});throw error;}return a;
+  }
+  selectAsset(assetId:string) {const a=this.store.get<Asset>('assets',assetId);if(!a||!a.presetId)throw new StudioError('감정 프리셋에 속한 이미지가 아닙니다.');const p=this.project(a.projectId),preset=this.preset(p,a.presetId);preset.resultAssetId=a.id;preset.suppressed=false;preset.revision++;this.store.put('projects',p);return a;}
+  async deleteAsset(assetId:string) {
+    const a=this.store.get<Asset>('assets',assetId);if(!a)throw new StudioError('이미지를 찾을 수 없습니다.',404);const file=this.assetPath(assetId),p=this.store.get<Project>('projects',a.projectId);
+    if(p){for(const preset of p.presets)if(preset.resultAssetId===assetId){preset.resultAssetId=null;preset.suppressed=true;preset.revision++;for(const j of this.store.list<Job>('jobs'))if(j.presetId===preset.id&&['queued','running','waiting'].includes(j.status))this.cancelJob(j.id);}p.references=p.references.filter(r=>r.assetId!==assetId);this.store.put('projects',p);}
+    this.store.remove('assets',assetId);await unlink(file).catch(()=>{});
+  }
+  async deleteAssets(assetIds: readonly string[]) {
+    if (!Array.isArray(assetIds) || assetIds.length < 1 || assetIds.length > 1000 || assetIds.some(assetId => typeof assetId !== 'string' || !assetId.trim() || assetId.length > 160)) throw new StudioError('삭제할 이미지 ID를 1~1000개 지정하세요.');
+    const unique = [...new Set(assetIds)];
+    // Validate the entire selection before any image, selected result, or queued job is changed.
+    for (const assetId of unique) if (!this.store.get<Asset>('assets',assetId)) throw new StudioError('이미지를 찾을 수 없습니다. 선택을 새로고침한 뒤 다시 시도하세요.',404);
+    for (const assetId of unique) await this.deleteAsset(assetId);
+    return { deleted: unique, count: unique.length };
+  }
+  async importFile(filename:string,buffer:Buffer,folderId?:string|null) {
+    const destination = folderIdSchema.parse(folderId ?? null);
+    if(destination)this.folder(destination);
+    const result=await parseImport(filename,buffer),projects:Project[]=[],styles:StylePreset[]=[];
+    // SDStudio scene names are free text; our export keys are stable ASCII identifiers.
+    // Validate the entire metadata payload before creating any project.
+    const prepared=result.projects.map(spec=>{
+      const data=projectCreateSchema.parse({name:spec.name,exportName:spec.exportName||spec.name,folderId:destination,sheet:spec.sheet,characterTags:spec.characterTags??'',negativeTags:spec.negativeTags??''});
+      const keyMap=new Map<string,string>(),used=new Set<string>();
+      const presets=spec.presets?.map((item,index)=>{
+        const original=item.key;
+        let key=/^[a-z][a-z0-9_\-]{0,79}$/.test(original)?original:EMOTIONS.find(([,label])=>label===original)?.[0]??`scene_${String(index+1).padStart(3,'0')}`;
+        const base=key;let suffix=2;while(used.has(key))key=`${base.slice(0,72)}_${suffix++}`;
+        used.add(key);if(!keyMap.has(original))keyMap.set(original,key);
+        if(key!==original)result.warnings.push(`${spec.name}: 감정 키 “${original}”을 “${key}”로 가져왔습니다. 원본 이름과 파일은 보관됩니다.`);
+        return presetSchema.parse({...item,key});
+      });
+      return {spec,data,keyMap,presets};
+    });
+    // Preserve the original import separately; imports never mutate the active style or execute jobs.
+    if(destination)this.folder(destination);
+    const importPath=path.join(this.store.importsDir,`${id()}-${path.basename(filename).replace(/[^\p{L}\p{N}._ -]/gu,'_')}`);
+    await writeFile(importPath,buffer);
+    // Recheck after IO, then create all metadata without yielding. Deleting the folder later
+    // safely moves every imported character to unfiled; no stale local copy restores it.
+    let created: { p: Project; spec: (typeof prepared)[number]['spec']; keyMap: Map<string,string> }[];
+    try{created=this.store.transaction(()=>{
+      if(destination)this.folder(destination);
+      for(const s of result.styles)styles.push(this.store.put('styles',{...s,id:id()}));
+      return prepared.map(({spec,data,keyMap,presets})=>{
+        const p=this.createProject(data);
+        if(presets?.length)p.presets=presets.map(item=>({...makePreset(item.key,item.label,item.prompt),...item}));
+        p.source=spec.source??filename;p.importWarnings=result.warnings;this.store.put('projects',p);
+        return {p,spec,keyMap};
+      });
+    });}catch(error){await unlink(importPath).catch(()=>{});throw error;}
+    for(const {p,spec,keyMap} of created){
+      if(spec.raw!==undefined)await writeFile(path.join(this.store.importsDir,`${p.id}.json`),JSON.stringify(spec.raw,null,2));
+      for(const img of spec.images??[]){try{const preset=p.presets.find(x=>x.key===(keyMap.get(img.presetKey??'')??img.presetKey));await this.saveAsset(p.id,preset?.id??null,img.buffer,img.kind??'imported',img.filename,false);}catch(e){result.warnings.push(`${img.filename}: ${e instanceof Error?e.message:'이미지 저장 실패'}`);}}
+      projects.push(this.project(p.id));
+    }
+    return {projects,styles:styles.map(({raw:_,...s})=>s),warnings:result.warnings};
+  }
+  async export(input:unknown) {
+    const options:ExportOptions=exportSchema.parse(input),settings=this.store.settings;
+    const items=this.store.list<Project>('projects').filter(p=>!options.projectIds||options.projectIds.includes(p.id)).flatMap(project=>project.presets.flatMap(preset=>{
+      const asset=preset.resultAssetId?this.store.get<Asset>('assets',preset.resultAssetId):undefined;
+      if(!asset||(options.assetIds&&!options.assetIds.includes(asset.id)))return[];
+      return [{asset,project,preset,filePath:this.assetPath(asset.id)}];
+    }));
+    if(!items.length)throw new StudioError('내보낼 현재 이미지가 없습니다.');
+    return createExport(items,{quality:settings.exportQuality,maxSide:settings.exportMaxSide,...options},this.store.exportsDir);
+  }
+  async close() { this.closed=true;if(this.timer)clearInterval(this.timer);this.abort?.abort();while(this.busy)await new Promise(r=>setTimeout(r,25)); }
+}
