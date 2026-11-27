@@ -1,14 +1,16 @@
 import AdmZip from 'adm-zip';
 import sharp from 'sharp';
-import type { Model, Settings } from '../shared/types.js';
+import type { Model, ReferenceMode, Settings } from '../shared/types.js';
 
 /**
  * Protocol: https://image.novelai.net/docs/doc.json
  * Capabilities/cost: https://docs.novelai.net/en/image/precisereference/ and /en/faq/
- * Model IDs, params versions, tier 3 and inverted reference fidelity cross-checked
- * against SDStudio at 0d67884e2c97041247b8566396fda71044572972:
- * https://github.com/Dd154663/SDStudio/blob/0d67884e2c97041247b8566396fda71044572972/src/renderer/backends/genVendors/nai.ts
- * https://github.com/Dd154663/SDStudio/blob/0d67884e2c97041247b8566396fda71044572972/src/renderer/backends/genVendors/naiModelCapabilities.ts
+ * Model IDs, params versions, tier 3, V4.5/V5 Precise Reference (including V5 outfit/costume,
+ * preferSameOutfit captions, strength 0..5, secondary=0, and 97-bucket crop sizing) cross-checked
+ * against official NovelAI docs and SDStudio:
+ * https://github.com/Dd154663/SDStudio/blob/main/src/renderer/backends/genVendors/nai.ts
+ * https://github.com/Dd154663/SDStudio/blob/main/src/renderer/backends/genVendors/naiReference.ts
+ * https://github.com/Dd154663/SDStudio/blob/main/src/renderer/backends/genVendors/naiModelCapabilities.ts
  * No authenticated provider request was made when implementing this adapter.
  */
 const API = 'https://image.novelai.net';
@@ -39,7 +41,8 @@ export interface GenerationReference {
   data: Buffer;
   strength: number;
   fidelity: number;
-  mode: 'character' | 'style' | 'character&style';
+  mode: ReferenceMode;
+  preferSameOutfit?: boolean;
 }
 export interface PayloadInput {
   settings: Settings;
@@ -64,11 +67,44 @@ export interface SubscriptionStatus {
   anlas: number | null;
 }
 
+const REFERENCE_CANVASES = [[1024, 1536], [1472, 1472], [1536, 1024]] as const;
+export const NAI_V5_REFERENCE_BUCKETS: ReadonlyArray<readonly [number, number]> = [
+  [256, 4096], [256, 4032], [256, 3968], [256, 3904], [256, 3840], [256, 3776], [256, 3712], [256, 3648],
+  [256, 3584], [256, 3520], [256, 3456], [256, 3392], [256, 3328], [320, 3264], [320, 3200], [320, 3136],
+  [320, 3072], [320, 3008], [320, 2944], [320, 2880], [320, 2816], [320, 2752], [384, 2688], [384, 2624],
+  [384, 2560], [384, 2496], [384, 2432], [384, 2368], [448, 2304], [448, 2240], [448, 2176], [448, 2112],
+  [512, 2048], [512, 1984], [512, 1920], [512, 1856], [576, 1792], [576, 1728], [576, 1664], [640, 1600],
+  [640, 1536], [704, 1472], [704, 1408], [768, 1344], [768, 1280], [832, 1216], [896, 1152], [960, 1088],
+  [1024, 1024], [1088, 960], [1152, 896], [1216, 832], [1280, 768], [1344, 768], [1408, 704], [1472, 704],
+  [1536, 640], [1600, 640], [1664, 576], [1728, 576], [1792, 576], [1856, 512], [1920, 512], [1984, 512],
+  [2048, 512], [2112, 448], [2176, 448], [2240, 448], [2304, 448], [2368, 384], [2432, 384], [2496, 384],
+  [2560, 384], [2624, 384], [2688, 384], [2752, 320], [2816, 320], [2880, 320], [2944, 320], [3008, 320],
+  [3072, 320], [3136, 320], [3200, 320], [3264, 320], [3328, 256], [3392, 256], [3456, 256], [3520, 256],
+  [3584, 256], [3648, 256], [3712, 256], [3776, 256], [3840, 256], [3904, 256], [3968, 256], [4032, 256],
+  [4096, 256],
+];
+
 export function modelSupportsReferences(model: Model): boolean {
-  return model === 'v4.5-full' || model === 'v4.5-curated';
+  return Object.hasOwn(MODEL_IDS, model);
 }
 export function modelSupportsTransparency(model: Model): boolean {
   return model === 'v5-full' || model === 'v5-curated';
+}
+export function modelSupportsOutfitReference(model: Model): boolean {
+  return modelSupportsTransparency(model);
+}
+export function modelSupportsReferenceFidelity(model: Model): boolean {
+  return model === 'v4.5-full' || model === 'v4.5-curated';
+}
+export function modelReferenceStrengthMax(model: Model): number {
+  return modelSupportsOutfitReference(model) ? 5 : 1;
+}
+export function referenceBaseCaption(ref: Pick<GenerationReference, 'mode' | 'preferSameOutfit'>, isV5: boolean): string {
+  if (!isV5) return ref.mode;
+  if (ref.mode === 'outfit') return 'costume';
+  if (ref.mode === 'character') return ref.preferSameOutfit === true ? 'character_mainoutfit' : 'character';
+  if (ref.mode === 'character&style') return ref.preferSameOutfit === false ? 'character&style_anyoutfit' : 'character&style';
+  return 'style';
 }
 /** Settings eligibility only: active Opus entitlement and V5 quota are checked separately. */
 export function isFreeEligible(settings: Settings, hasReferences = false): boolean {
@@ -101,29 +137,107 @@ function validateInput(input: PayloadInput): void {
   if (typeof input.prompt !== 'string' || !input.prompt.trim() || input.prompt.length > 50_000) invalid('프롬프트가 비어 있거나 너무 깁니다.');
   if (typeof input.negativePrompt !== 'string' || input.negativePrompt.length > 50_000) invalid('제외 프롬프트가 너무 깁니다.');
   if (!Array.isArray(references) || references.length > 8) invalid('참조 이미지는 작업당 최대 8개까지 지원합니다.');
-  if (references.length && !modelSupportsReferences(s.model)) invalid('V5에서는 Precise Reference를 지원하지 않습니다. 참조를 끄거나 V4.5를 선택해 주세요.');
+  if (references.length && !modelSupportsReferences(s.model)) invalid('선택한 모델에서는 Precise Reference를 지원하지 않습니다.');
+  const maxStrength = modelReferenceStrengthMax(s.model);
   for (const ref of references) {
     if (!Buffer.isBuffer(ref.data) || !ref.data.length || ref.data.length > MAX_IMAGE_BYTES) invalid('참조 이미지는 비어 있지 않은 32MB 이하 파일이어야 합니다.');
-    if (![ref.strength, ref.fidelity].every(n => Number.isFinite(n) && n >= 0 && n <= 1)) invalid('참조 강도와 충실도는 0~1이어야 합니다.');
-    if (!['character', 'style', 'character&style'].includes(ref.mode)) invalid('지원하지 않는 참조 모드입니다.');
+    if (!Number.isFinite(ref.strength) || ref.strength < 0 || ref.strength > maxStrength) invalid(`참조 강도는 0~${maxStrength}이어야 합니다.`);
+    if (!Number.isFinite(ref.fidelity) || ref.fidelity < 0 || ref.fidelity > 1) invalid('참조 충실도는 0~1이어야 합니다.');
+    if (!['character', 'style', 'character&style', 'outfit'].includes(ref.mode)) invalid('지원하지 않는 참조 모드입니다.');
+    if (ref.mode === 'outfit' && !modelSupportsOutfitReference(s.model)) invalid('의상(Outfit) 레퍼런스는 V5에서만 지원합니다. 모델을 V5로 바꾸거나 참조 유형을 변경해 주세요.');
   }
   if (!s.allowAnlas && !isFreeEligible(s, references.length > 0)) {
     invalid('이 설정은 Anlas가 필요합니다. 해상도·Steps·참조를 조정하거나 Anlas 사용을 켜 주세요.');
   }
 }
 
-async function prepareReference(data: Buffer): Promise<string> {
+export function planV5ReferenceBucket(srcWidth: number, srcHeight: number) {
+  const e = Math.max(srcWidth, 1);
+  const t = Math.max(srcHeight, 1);
+  const a = Math.log(e / t);
+  let best = NAI_V5_REFERENCE_BUCKETS[0]!;
+  let bestDiff = Math.abs(a - Math.log(best[0] / best[1]));
+  for (const bucket of NAI_V5_REFERENCE_BUCKETS) {
+    const diff = Math.abs(a - Math.log(bucket[0] / bucket[1]));
+    if (diff < bestDiff) { best = bucket; bestDiff = diff; }
+  }
+  const [width, height] = best;
+  const scale = Math.max(width / e, height / t);
+  const resizeWidth = Math.max(Math.floor(e * scale + 0.5), width);
+  const resizeHeight = Math.max(Math.floor(t * scale + 0.5), height);
+  return {
+    width, height, resizeWidth, resizeHeight,
+    left: Math.floor((resizeWidth - width) / 2),
+    top: Math.floor((resizeHeight - height) / 2),
+  };
+}
+
+function detectLetterboxCrop(pixels: Buffer, width: number, height: number, channels: number) {
+  const full = { left: 0, top: 0, width, height };
+  if (width <= 0 || height <= 0 || channels < 3 || pixels.length < width * height * channels) return full;
+  const isBlack = (idx: number) => pixels[idx]! <= 16 && pixels[idx + 1]! <= 16 && pixels[idx + 2]! <= 16;
+  const rowBlack = (y: number) => {
+    const step = Math.max(1, Math.floor(width / 256));
+    let total = 0, black = 0;
+    for (let x = 0; x < width; x += step) { total++; if (isBlack((y * width + x) * channels)) black++; }
+    return black >= total * 0.99;
+  };
+  const colBlack = (x: number) => {
+    const step = Math.max(1, Math.floor(height / 256));
+    let total = 0, black = 0;
+    for (let y = 0; y < height; y += step) { total++; if (isBlack((y * width + x) * channels)) black++; }
+    return black >= total * 0.99;
+  };
+  let top = 0;
+  while (top < height && rowBlack(top)) top++;
+  if (top >= height) return full;
+  let bottom = 0;
+  while (bottom < height && rowBlack(height - 1 - bottom)) bottom++;
+  let left = 0;
+  while (left < width && colBlack(left)) left++;
+  let right = 0;
+  while (right < width && colBlack(width - 1 - right)) right++;
+  const band = (a: number, b: number) => (a > 0 && b > 0 && Math.abs(a - b) <= 3 ? Math.min(a, b) : 0);
+  const vBand = band(top, bottom), hBand = band(left, right);
+  if (!vBand && !hBand) return full;
+  if (vBand >= hBand) {
+    const cut = vBand + 2, h = height - 2 * cut;
+    return h >= 16 ? { left: 0, top: cut, width, height: h } : full;
+  }
+  const cut = hBand + 2, w = width - 2 * cut;
+  return w >= 16 ? { left: cut, top: 0, width: w, height } : full;
+}
+
+async function prepareReference(data: Buffer, isV5: boolean): Promise<string> {
   try {
     // Decode bounds also protect against small compressed files with enormous dimensions.
-    const oriented = await sharp(data, { limitInputPixels: 40_000_000, animated: false }).rotate().png().toBuffer();
+    const oriented = await sharp(data, { limitInputPixels: 40_000_000, animated: false }).rotate().flatten({ background: '#000000' }).png().toBuffer();
     const meta = await sharp(oriented).metadata();
     if (!meta.width || !meta.height) invalid('참조 이미지의 크기를 읽을 수 없습니다.');
-    const ratio = meta.width / meta.height;
-    const canvases = [[1024, 1536], [1472, 1472], [1536, 1024]] as const;
-    const [width, height] = [...canvases].sort((a, b) =>
-      Math.abs(Math.log(ratio / (a[0] / a[1]))) - Math.abs(Math.log(ratio / (b[0] / b[1]))))[0]!;
-    return (await sharp(oriented).flatten({ background: '#000000' })
-      .resize(width, height, { fit: 'contain', background: '#000000' }).png().toBuffer()).toString('base64');
+    if (!isV5) {
+      const ratio = meta.width / meta.height;
+      const [width, height] = [...REFERENCE_CANVASES].sort((a, b) =>
+        Math.abs(Math.log(ratio / (a[0] / a[1]))) - Math.abs(Math.log(ratio / (b[0] / b[1]))))[0]!;
+      return (await sharp(oriented)
+        .resize(width, height, { fit: 'contain', background: '#000000' }).png().toBuffer()).toString('base64');
+    }
+    let source = oriented;
+    let srcWidth = meta.width;
+    let srcHeight = meta.height;
+    if (REFERENCE_CANVASES.some(([w, h]) => w === meta.width && h === meta.height)) {
+      const raw = await sharp(oriented).raw().toBuffer({ resolveWithObject: true });
+      const crop = detectLetterboxCrop(raw.data, raw.info.width, raw.info.height, raw.info.channels);
+      if (crop.width !== meta.width || crop.height !== meta.height) {
+        source = await sharp(oriented).extract(crop).png().toBuffer();
+        srcWidth = crop.width;
+        srcHeight = crop.height;
+      }
+    }
+    const plan = planV5ReferenceBucket(srcWidth, srcHeight);
+    return (await sharp(source)
+      .resize(plan.resizeWidth, plan.resizeHeight, { fit: 'fill' })
+      .extract({ left: plan.left, top: plan.top, width: plan.width, height: plan.height })
+      .png().toBuffer()).toString('base64');
   } catch (error) {
     if (error instanceof NovelAIError) throw error;
     invalid('참조 이미지 형식이 손상되었거나 지원되지 않습니다.');
@@ -155,16 +269,16 @@ export async function buildPayload(input: PayloadInput): Promise<NovelAIPayload>
     parameters.legacy_v3_extend = false;
     parameters.legacy_uc = false;
     parameters.autoSmea = false;
-    if (references.length) {
-      parameters.director_reference_images = [];
-      // Sequential preparation bounds native image-decoder memory.
-      for (const ref of references) (parameters.director_reference_images as string[]).push(await prepareReference(ref.data));
-      parameters.director_reference_descriptions = references.map(ref => ({ caption: { base_caption: ref.mode, char_captions: [] }, legacy_uc: false }));
-      parameters.director_reference_strength_values = references.map(ref => ref.strength);
-      // The user-facing Fidelity slider is inverse to this wire-level secondary strength.
-      parameters.director_reference_secondary_strength_values = references.map(ref => 1 - ref.fidelity);
-      parameters.director_reference_information_extracted = references.map(() => 1);
-    }
+  }
+  if (references.length) {
+    parameters.director_reference_images = [];
+    // Sequential preparation bounds native image-decoder memory.
+    for (const ref of references) (parameters.director_reference_images as string[]).push(await prepareReference(ref.data, isV5));
+    parameters.director_reference_descriptions = references.map(ref => ({ caption: { base_caption: referenceBaseCaption(ref, isV5), char_captions: [] }, legacy_uc: false }));
+    parameters.director_reference_strength_values = references.map(ref => ref.strength);
+    // V5 has no Fidelity slider (secondary is always 0); V4.5 inverts the user-facing Fidelity slider.
+    parameters.director_reference_secondary_strength_values = references.map(ref => isV5 ? 0 : 1 - ref.fidelity);
+    parameters.director_reference_information_extracted = references.map(() => 1);
   }
   return { input: prompt, model: MODEL_IDS[s.model], action: 'generate', parameters, ...(isV5 ? { use_new_shared_trial: true } : {}) };
 }

@@ -7,7 +7,8 @@ export interface Settings {
   delayMs: number; autoSwitchAccounts: boolean; minQuotaPercent: number; allowAnlas: boolean;
   exportQuality: number; exportMaxSide: number; githubRepo?: string;
 }
-export interface Reference { assetId: string; enabled: boolean; strength: number; fidelity: number; mode: 'character' | 'style' | 'character&style' }
+export type ReferenceMode = 'character' | 'style' | 'character&style' | 'outfit';
+export interface Reference { assetId: string; enabled: boolean; strength: number; fidelity: number; mode: ReferenceMode; preferSameOutfit?: boolean }
 export interface DesignIdentityPart { description: string; tags: string }
 export interface CharacterDesignInput {
   concept: string;

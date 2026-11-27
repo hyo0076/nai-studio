@@ -6,7 +6,8 @@ import { DEFAULT_SETTINGS } from '../src/shared/types.js';
 import type { Model, Settings } from '../src/shared/types.js';
 import {
   buildPayload, fetchSubscription, generateImage, isFreeEligible,
-  modelSupportsReferences, NovelAIError, type PayloadInput,
+  modelSupportsOutfitReference, modelSupportsReferenceFidelity, modelSupportsReferences,
+  NAI_V5_REFERENCE_BUCKETS, NovelAIError, planV5ReferenceBucket, type PayloadInput,
 } from '../src/server/novelai.js';
 
 const png = await sharp({ create: { width: 16, height: 16, channels: 4, background: { r: 255, g: 0, b: 127, alpha: 0.5 } } }).png().toBuffer();
@@ -62,12 +63,19 @@ test('rejects unsupported model features and invalid settings before network act
   await assert.rejects(buildPayload(input({ model: 'v5-full', guidance: 11 })), kind('invalid'));
   await assert.rejects(buildPayload(input({ width: 833 })), kind('invalid'));
   await assert.rejects(buildPayload({ ...input(), seed: 0x100000000 }), kind('invalid'));
-  await assert.rejects(buildPayload({ ...input({ model: 'v5-full', allowAnlas: true }), references: [{ data: png, strength: 0.6, fidelity: 1, mode: 'character' }] }), kind('invalid'));
+  await assert.rejects(buildPayload({ ...input({ model: 'v4.5-full', allowAnlas: true }), references: [{ data: png, strength: 1.5, fidelity: 1, mode: 'character' }] }), kind('invalid'));
+  await assert.rejects(buildPayload({ ...input({ model: 'v4.5-full', allowAnlas: true }), references: [{ data: png, strength: 1, fidelity: 1, mode: 'outfit' }] }), kind('invalid'));
+  await assert.rejects(buildPayload({ ...input({ model: 'v5-full', allowAnlas: true }), references: [{ data: png, strength: 5.1, fidelity: 1, mode: 'character' }] }), kind('invalid'));
   assert.equal(modelSupportsReferences('v4.5-full'), true);
-  assert.equal(modelSupportsReferences('v5-full'), false);
+  assert.equal(modelSupportsReferences('v5-full'), true);
+  assert.equal(modelSupportsReferences('v5-curated'), true);
+  assert.equal(modelSupportsOutfitReference('v4.5-full'), false);
+  assert.equal(modelSupportsOutfitReference('v5-full'), true);
+  assert.equal(modelSupportsReferenceFidelity('v4.5-full'), true);
+  assert.equal(modelSupportsReferenceFidelity('v5-full'), false);
 });
 
-test('reference requests are resized and padded, keep metadata aligned and invert fidelity', async () => {
+test('reference requests are resized and padded on V4.5, keep metadata aligned and invert fidelity', async () => {
   const payload = await buildPayload({
     ...input({ allowAnlas: true }),
     references: [{ data: png, strength: 0.65, fidelity: 0.8, mode: 'character&style' }],
@@ -82,6 +90,36 @@ test('reference requests are resized and padded, keep metadata aligned and inver
   assert.ok(Math.abs((payload.parameters.director_reference_secondary_strength_values as number[])[0]! - 0.2) < 1e-10);
   assert.deepEqual(payload.parameters.director_reference_descriptions, [{ caption: { base_caption: 'character&style', char_captions: [] }, legacy_uc: false }]);
   assert.equal(payload.parameters.skip_cfg_above_sigma, undefined);
+});
+
+test('V5 precise reference supports outfit, preferSameOutfit captions, strength up to 5, secondary=0, and 97-bucket crop', async () => {
+  assert.equal(NAI_V5_REFERENCE_BUCKETS.length, 97);
+  assert.deepEqual(planV5ReferenceBucket(700, 1000), { width: 832, height: 1216, resizeWidth: 851, resizeHeight: 1216, left: 9, top: 0 });
+  const portraitPng = await sharp({ create: { width: 700, height: 1000, channels: 3, background: { r: 220, g: 120, b: 180 } } }).png().toBuffer();
+  const payload = await buildPayload({
+    ...input({ model: 'v5-full', allowAnlas: true }),
+    references: [
+      { data: portraitPng, strength: 1, fidelity: 0.4, mode: 'character', preferSameOutfit: true },
+      { data: png, strength: 2.5, fidelity: 0.9, mode: 'character&style', preferSameOutfit: false },
+      { data: png, strength: 3.2, fidelity: 1, mode: 'outfit' },
+      { data: png, strength: 5, fidelity: 0.2, mode: 'style' },
+    ],
+  });
+  assert.equal(payload.use_new_shared_trial, true);
+  const firstMeta = await sharp(Buffer.from((payload.parameters.director_reference_images as string[])[0]!, 'base64')).metadata();
+  assert.equal(firstMeta.width, 832);
+  assert.equal(firstMeta.height, 1216);
+  assert.equal(firstMeta.hasAlpha, false);
+  const squareMeta = await sharp(Buffer.from((payload.parameters.director_reference_images as string[])[1]!, 'base64')).metadata();
+  assert.equal(squareMeta.width, 1024);
+  assert.equal(squareMeta.height, 1024);
+  assert.deepEqual(
+    (payload.parameters.director_reference_descriptions as { caption: { base_caption: string }; legacy_uc: boolean }[]).map(d => d.caption.base_caption),
+    ['character_mainoutfit', 'character&style_anyoutfit', 'costume', 'style'],
+  );
+  assert.deepEqual(payload.parameters.director_reference_strength_values, [1, 2.5, 3.2, 5]);
+  assert.deepEqual(payload.parameters.director_reference_secondary_strength_values, [0, 0, 0, 0]);
+  assert.deepEqual(payload.parameters.director_reference_information_extracted, [1, 1, 1, 1]);
 });
 
 test('free eligibility includes pixel and step bounds and excludes all charged references', async () => {

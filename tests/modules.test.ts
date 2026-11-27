@@ -9,6 +9,7 @@ import { buildDesignBrief, BUILTIN_WORKFLOW_MODULE_ID, DEFAULT_GUIDE_MODULES, DE
 import { Studio } from '../src/server/studio.js';
 import { isNewerVersion, normalizeGithubRepo } from '../src/server/updater.js';
 import { mechanicalPlan } from './helpers.js';
+import sharp from 'sharp';
 import type { GuideModule, Job } from '../src/shared/types.js';
 
 test('default guide modules seed, edit, toggle, and flow into get_design_brief', () => {
@@ -210,6 +211,51 @@ test('queue clear supports single job, project scope, folder scope, all scope, a
     const delRes = studio.deleteFolder(f1.id, true);
     assert.equal(delRes.deletedProjects, 2);
     assert.equal(store.list('projects').length, 1);
+
+    store.close();
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('studio allows V5 precise references (including outfit and strength up to 5) and guards V4.5 bounds', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-v5-ref-'));
+  try {
+    const store = new Store(dir, randomBytes(32));
+    let capturedRefs: unknown[] = [];
+    const png = await sharp({ create: { width: 32, height: 32, channels: 3, background: '#f5a' } }).png().toBuffer();
+    const studio = new Studio(store, {
+      startWorker: false,
+      subscription: async () => ({ active: true, tier: 3, quota: 100, unavailable: false, anlas: 500 }),
+      generate: async req => { capturedRefs = req.references; return { buffer: png, mime: 'image/png' }; },
+    });
+    store.addAccount('Opus', 'test-token-1234567890');
+    const p = studio.createProject({ name: '의상 테스트', characterTags: '1girl, pink hair' });
+    studio.updatePreset(p.id, p.presets[0]!.id, { prompt: 'smile' });
+    const refAsset = await studio.saveAsset(p.id, null, png, 'reference', 'outfit.png', false);
+    studio.updateProject(p.id, {
+      references: [
+        { assetId: refAsset.id, enabled: true, strength: 2.5, fidelity: 1, mode: 'outfit' },
+        { assetId: refAsset.id, enabled: true, strength: 1.5, fidelity: 1, mode: 'character', preferSameOutfit: true },
+      ],
+    });
+
+    // V4.5 rejects outfit mode / strength > 1
+    studio.saveSettings({ ...store.settings, model: 'v4.5-full', allowAnlas: true });
+    assert.throws(() => studio.enqueue({ projectIds: [p.id], presetIds: [p.presets[0]!.id] }), /의상\(Outfit\)/);
+
+    // V5 requires allowAnlas for references, then succeeds and forwards preferSameOutfit + outfit
+    studio.saveSettings({ ...store.settings, model: 'v5-full', allowAnlas: false });
+    assert.throws(() => studio.enqueue({ projectIds: [p.id], presetIds: [p.presets[0]!.id] }), /Anlas/);
+
+    studio.saveSettings({ ...store.settings, model: 'v5-full', allowAnlas: true });
+    const res = studio.enqueue({ projectIds: [p.id], presetIds: [p.presets[0]!.id] });
+    assert.equal(res.queued, 1);
+    await studio.tick();
+    assert.equal(capturedRefs.length, 2);
+    assert.equal((capturedRefs[0] as { mode: string; strength: number }).mode, 'outfit');
+    assert.equal((capturedRefs[0] as { mode: string; strength: number }).strength, 2.5);
+    assert.equal((capturedRefs[1] as { preferSameOutfit?: boolean }).preferSameOutfit, true);
 
     store.close();
   } finally {

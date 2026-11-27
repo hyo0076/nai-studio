@@ -194,7 +194,10 @@ export class Studio {
     for (const p of projects) {
       const refs = p.references.filter(x => x.enabled);
       if(refs.length>8)throw new StudioError(`${p.name}: 동시에 사용할 수 있는 참고 이미지는 최대 8개입니다.`);
-      if (refs.length && settings.model.startsWith('v5')) throw new StudioError(`${p.name}: V5는 현재 레퍼런스 생성을 지원하지 않습니다. 레퍼런스 사용을 끄거나 V4.5를 선택하세요.`);
+      if (!settings.model.startsWith('v5')) {
+        if (refs.some(r => r.mode === 'outfit')) throw new StudioError(`${p.name}: 의상(Outfit) 레퍼런스는 V5에서만 지원됩니다. 모델을 V5로 바꾸거나 참조 유형을 변경하세요.`);
+        if (refs.some(r => r.strength > 1)) throw new StudioError(`${p.name}: V4.5에서 참조 강도는 최대 1까지 사용할 수 있습니다. 모델을 V5로 바꾸거나 강도를 1 이하로 낮추세요.`);
+      }
       for (const preset of p.presets) {
         if (!preset.enabled || (data.presetIds && !data.presetIds.includes(preset.id))) continue;
         if (!data.force && (preset.resultAssetId || preset.suppressed)) continue;
@@ -288,7 +291,7 @@ export class Studio {
       const account = await this.chooseAccount(job);
       if (this.store.get<Job>('jobs',job.id)?.status !== 'queued') return;
       if (!account) { this.store.put('jobs',{...job,status:'waiting',error:'사용 가능한 Opus 계정 또는 할당량이 없습니다. 계정을 확인한 뒤 재개하세요.'}); this.store.paused=true; return; }
-      const refs = await Promise.all(job.references.map(async r=>({data:await readFile(this.assetPath(r.assetId)),strength:r.strength,fidelity:r.fidelity,mode:r.mode})));
+      const refs = await Promise.all(job.references.map(async r=>({data:await readFile(this.assetPath(r.assetId)),strength:r.strength,fidelity:r.fidelity,mode:r.mode,preferSameOutfit:r.preferSameOutfit})));
       if (this.store.paused || this.store.get<Job>('jobs',job.id)?.status !== 'queued') return;
       this.abort=new AbortController();
       this.store.put('jobs',{...job,status:'running',startedAt:now(),accountId:account.id});

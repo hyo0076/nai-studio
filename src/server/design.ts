@@ -36,7 +36,7 @@ export function designSourceFingerprint(project: Project): string {
   return sourceSheetHash(JSON.stringify({
     id: project.id, name: project.name, exportName: project.exportName, revision: project.revision,
     sheet: project.sheet, characterTags: project.characterTags, characterNaturalLanguage: project.characterNaturalLanguage ?? '', negativeTags: project.negativeTags,
-    references: project.references.map(ref => ({ assetId: ref.assetId, enabled: ref.enabled, strength: ref.strength, fidelity: ref.fidelity, mode: ref.mode })),
+    references: project.references.map(ref => ({ assetId: ref.assetId, enabled: ref.enabled, strength: ref.strength, fidelity: ref.fidelity, mode: ref.mode, ...(ref.preferSameOutfit !== undefined ? { preferSameOutfit: ref.preferSameOutfit } : {}) })),
     presets: project.presets.map(preset => ({
       id: preset.id, key: preset.key, label: preset.label, prompt: preset.prompt,
       framing: preset.framing ?? '', width: preset.width ?? null, height: preset.height ?? null,
