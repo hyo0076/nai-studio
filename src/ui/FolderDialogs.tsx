@@ -10,13 +10,25 @@ export function FolderSelect({ folders, value, onChange, label = '저장할 폴�
 }
 
 export function FolderDialog({ folder, count, onClose, onSaved, onRemoved, refresh }: { folder?: ProjectFolder; count: number; onClose: () => void; onSaved: (folder: ProjectFolder) => void; onRemoved: (id: string) => void; refresh: () => Promise<void> }) {
-  const [name, setName] = useState(folder?.name ?? ''); const task = useTask();
+  const [name, setName] = useState(folder?.name ?? '');
+  const [confirmAll, setConfirmAll] = useState(false);
+  const task = useTask();
   return <Dialog title={folder ? '폴더 관리' : '폴더 만들기'} subtitle="봇이나 작품별로 캐릭터를 묶어 관리해요." onClose={onClose}>
     <form className="stack" onSubmit={event => { event.preventDefault(); void task.run(async () => { const saved = await api<ProjectFolder>(folder ? `/api/folders/${folder.id}` : '/api/folders', folder ? 'PATCH' : 'POST', { name: name.trim() }); await refresh(); onSaved(saved); }); }}>
       <Field label="폴더 이름"><input required maxLength={160} value={name} onChange={event => setName(event.target.value)} placeholder="예: 혈귀강호" /></Field>
       <ErrorNotice message={task.error} /><div className="button-row end"><Button onClick={onClose}>취소</Button><Button type="submit" variant="primary" busy={task.busy} disabled={!name.trim()}>{folder ? <Save size={16} /> : <FolderPlus size={16} />}{folder ? '이름 저장' : '폴더 만들기'}</Button></div>
     </form>
-    {folder && <div className="folder-delete-section"><p>폴더만 삭제하며, 캐릭터 {count}명과 에셋은 미분류에 남아요.</p><Button variant="danger" busy={task.busy} onClick={() => void task.run(async () => { await api(`/api/folders/${folder.id}`, 'DELETE'); await refresh(); onRemoved(folder.id); })}><Trash2 size={15} />폴더만 삭제</Button></div>}
+    {folder && <div className="folder-delete-section">
+      <p><strong>폴더만 삭제</strong>하면 캐릭터 {count}명과 에셋은 미분류에 안전하게 남아요.</p>
+      <div className="button-row">
+        <Button variant="danger" busy={task.busy} onClick={() => void task.run(async () => { await api(`/api/folders/${folder.id}`, 'DELETE'); await refresh(); onRemoved(folder.id); })}><Trash2 size={15} />폴더만 삭제</Button>
+        {count > 0 && (!confirmAll ? (
+          <Button variant="danger" busy={task.busy} onClick={() => setConfirmAll(true)}><Trash2 size={15} />폴더 + 내부 캐릭터 {count}명 통째로 삭제</Button>
+        ) : (
+          <Button variant="primary" busy={task.busy} onClick={() => void task.run(async () => { await api(`/api/folders/${folder.id}?deleteProjects=1`, 'DELETE'); await refresh(); onRemoved(folder.id); })}><Trash2 size={15} />정말로 {count}명 모두 삭제 실행</Button>
+        ))}
+      </div>
+    </div>}
   </Dialog>;
 }
 

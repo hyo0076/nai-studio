@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { Archive, Download, FileText, FolderInput, ImagePlus, Pause, Play, Plus, RotateCcw, Upload, X } from 'lucide-react';
+import { Archive, Download, FileText, FolderInput, ImagePlus, Pause, Play, Plus, RotateCcw, Trash2, Upload, X } from 'lucide-react';
 import type { ExportResult, JobStatus, Project, ProjectFolder, StudioState } from '../shared/types';
 import { api, bytes, dateTime } from './api';
 import { FolderSelect } from './FolderDialogs';
@@ -54,12 +54,31 @@ export function ExportDialog({ state, project: initialProject, folderId, folderP
 
 export const jobLabels: Record<JobStatus, string> = { queued: '대기', running: '생성 중', completed: '완료', failed: '실패', cancelled: '취소', uncertain: '결과 확인 필요', waiting: '계정 대기' };
 
-export function QueueDialog({ state, onClose, refresh }: { state: StudioState; onClose: () => void; refresh: () => Promise<void> }) {
-  const [filter, setFilter] = useState<'active' | 'all' | 'errors'>('active'); const task = useTask(refresh);
+export function QueueDialog({ state, currentProjectId, currentFolderId, onClose, refresh }: { state: StudioState; currentProjectId?: string; currentFolderId?: string | null; onClose: () => void; refresh: () => Promise<void> }) {
+  const [filter, setFilter] = useState<'active' | 'all' | 'errors'>('active');
+  const [targetProjectId, setTargetProjectId] = useState<string>(() => currentProjectId || state.projects[0]?.id || '');
+  const [targetFolderKey, setTargetFolderKey] = useState<string>(() => currentFolderId === null || currentFolderId === undefined ? 'unfiled' : currentFolderId);
+  const task = useTask(refresh);
   const jobs = [...state.jobs].filter(job => filter === 'all' || (filter === 'errors' ? ['failed', 'uncertain'].includes(job.status) : ['queued', 'running', 'waiting'].includes(job.status))).reverse();
   const active = state.jobs.filter(job => ['queued', 'running', 'waiting'].includes(job.status)).length;
-  return <Dialog className="queue-dialog" title="생성 대기열" subtitle={`${active}개 작업이 남아 있어요. 완료한 결과는 각 캐릭터에 저장돼요.`} onClose={onClose} footer={<><span className="muted">{state.paused ? '일시정지 상태' : '순서대로 작업 중'}</span><Button busy={task.busy} variant="primary" onClick={() => void task.run(() => api(`/api/queue/${state.paused ? 'resume' : 'pause'}`, 'POST'))}>{state.paused ? <Play size={16} /> : <Pause size={16} />}{state.paused ? '계속 생성' : '일시정지'}</Button></>}>
-    <div className="filter-tabs" role="tablist" aria-label="대기열 필터">{([['active', '진행·대기'], ['errors', '확인 필요'], ['all', '전체 기록']] as const).map(([value, label]) => <button key={value} role="tab" aria-selected={filter === value} className={filter === value ? 'active' : ''} onClick={() => setFilter(value)}>{label}</button>)}</div><ErrorNotice message={task.error} />
-    {jobs.length === 0 ? <EmptyState icon={<ImagePlus size={28} />} title={filter === 'active' ? '기다리는 생성 작업이 없어요' : '해당 작업이 없어요'}>캐릭터나 프리셋의 생성 버튼으로 작업을 추가할 수 있어요.</EmptyState> : <div className="queue-list">{jobs.map(job => <div className="queue-row" key={job.id}><div className={`job-marker ${job.status}`} /><div className="grow"><strong>{job.projectName}<span className="separator">/</span>{job.presetLabel}</strong><small>{dateTime(job.createdAt)} · {jobLabels[job.status]}</small>{job.error && <p className="error-text">{job.error}</p>}{job.status === 'uncertain' && <p className="field-hint">서버에서 생성됐을 수 있어요. 다시 시도하면 추가 생성량이 사용될 수 있어요.</p>}</div>{['queued', 'waiting', 'running'].includes(job.status) && <IconButton label="작업 취소" disabled={task.busy} onClick={() => void task.run(() => api(`/api/queue/${job.id}/cancel`, 'POST'))}><X size={17} /></IconButton>}{['failed', 'uncertain', 'cancelled'].includes(job.status) && <Button busy={task.busy} onClick={() => void task.run(() => api(`/api/queue/${job.id}/retry`, 'POST'))}><RotateCcw size={15} />다시 시도</Button>}</div>)}</div>}
+  const historyCount = state.jobs.length - active;
+  const projectJobCount = targetProjectId ? state.jobs.filter(j => j.projectId === targetProjectId).length : 0;
+  const resolvedFolderId = targetFolderKey === 'unfiled' ? null : targetFolderKey;
+  const folderProjectIds = new Set(state.projects.filter(p => (p.folderId ?? null) === resolvedFolderId).map(p => p.id));
+  const folderJobCount = state.jobs.filter(j => folderProjectIds.has(j.projectId)).length;
+  return <Dialog className="queue-dialog" title="생성 대기열" subtitle={`${active}개 작업이 대기·진행 중이에요 (전체 ${state.jobs.length}개). 완료한 결과는 각 캐릭터에 저장돼요.`} onClose={onClose} footer={<><span className="muted">{state.paused ? '일시정지 상태' : '순서대로 작업 중'}</span>{historyCount > 0 && <Button busy={task.busy} onClick={() => void task.run(() => api('/api/queue/clear', 'POST', { scope: 'history' }))}><Trash2 size={15} />기록 정리 ({historyCount})</Button>}{state.jobs.length > 0 && <Button variant="danger" busy={task.busy} onClick={() => void task.run(() => api('/api/queue/clear', 'POST', { scope: 'all' }))}><Trash2 size={15} />전체 대기열 삭제 ({state.jobs.length})</Button>}<Button busy={task.busy} variant="primary" onClick={() => void task.run(() => api(`/api/queue/${state.paused ? 'resume' : 'pause'}`, 'POST'))}>{state.paused ? <Play size={16} /> : <Pause size={16} />}{state.paused ? '계속 생성' : '일시정지'}</Button></>}>
+    <div className="filter-tabs" role="tablist" aria-label="대기열 필터">{([['active', `진행·대기 (${active})`], ['errors', '확인 필요'], ['all', `전체 (${state.jobs.length})`]] as const).map(([value, label]) => <button key={value} role="tab" aria-selected={filter === value} className={filter === value ? 'active' : ''} onClick={() => setFilter(value)}>{label}</button>)}</div>
+    {state.jobs.length > 0 && <div className="queue-clear-panel">
+      <div className="queue-clear-row">
+        <select aria-label="삭제할 캐릭터 선택" value={targetProjectId} onChange={e => setTargetProjectId(e.target.value)}><option value="">캐릭터 선택</option>{state.projects.map(p => <option key={p.id} value={p.id}>{p.name} ({state.jobs.filter(j => j.projectId === p.id).length}개)</option>)}</select>
+        <Button variant="danger" busy={task.busy} disabled={!targetProjectId || projectJobCount === 0} onClick={() => void task.run(() => api('/api/queue/clear', 'POST', { scope: 'project', projectId: targetProjectId }))}><Trash2 size={14} />캐릭터 대기열 삭제 ({projectJobCount})</Button>
+      </div>
+      <div className="queue-clear-row">
+        <select aria-label="삭제할 폴더 선택" value={targetFolderKey} onChange={e => setTargetFolderKey(e.target.value)}><option value="unfiled">미분류 ({state.jobs.filter(j => state.projects.some(p => p.id === j.projectId && !p.folderId)).length}개)</option>{(state.folders ?? []).map(f => { const fIds = new Set(state.projects.filter(p => p.folderId === f.id).map(p => p.id)); return <option key={f.id} value={f.id}>{f.name} ({state.jobs.filter(j => fIds.has(j.projectId)).length}개)</option>; })}</select>
+        <Button variant="danger" busy={task.busy} disabled={folderJobCount === 0} onClick={() => void task.run(() => api('/api/queue/clear', 'POST', { scope: 'folder', folderId: resolvedFolderId }))}><Trash2 size={14} />폴더 대기열 삭제 ({folderJobCount})</Button>
+      </div>
+    </div>}
+    <ErrorNotice message={task.error} />
+    {jobs.length === 0 ? <EmptyState icon={<ImagePlus size={28} />} title={filter === 'active' ? '기다리는 생성 작업이 없어요' : '해당 작업이 없어요'}>캐릭터나 프리셋의 생성 버튼으로 작업을 추가할 수 있어요.</EmptyState> : <div className="queue-list">{jobs.map(job => <div className="queue-row" key={job.id}><div className={`job-marker ${job.status}`} /><div className="grow"><strong>{job.projectName}<span className="separator">/</span>{job.presetLabel}</strong><small>{dateTime(job.createdAt)} · {jobLabels[job.status]}</small>{job.error && <p className="error-text">{job.error}</p>}{job.status === 'uncertain' && <p className="field-hint">서버에서 생성됐을 수 있어요. 다시 시도하면 추가 생성량이 사용될 수 있어요.</p>}</div>{['queued', 'waiting', 'running'].includes(job.status) && <IconButton label="작업 취소" disabled={task.busy} onClick={() => void task.run(() => api(`/api/queue/${job.id}/cancel`, 'POST'))}><X size={17} /></IconButton>}{['failed', 'uncertain', 'cancelled'].includes(job.status) && <Button busy={task.busy} onClick={() => void task.run(() => api(`/api/queue/${job.id}/retry`, 'POST'))}><RotateCcw size={15} />다시 시도</Button>}<IconButton label="대기열에서 삭제" disabled={task.busy} onClick={() => void task.run(() => api(`/api/queue/${job.id}`, 'DELETE'))}><Trash2 size={15} /></IconButton></div>)}</div>}
   </Dialog>;
 }

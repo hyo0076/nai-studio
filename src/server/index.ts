@@ -65,7 +65,7 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.get('/api/folders',(_req,res)=>res.json(studio.listFolders()));
   app.post('/api/folders',(req,res)=>res.status(201).json(studio.createFolder(req.body)));
   app.patch('/api/folders/:id',(req,res)=>res.json(studio.updateFolder(String(req.params.id),req.body)));
-  app.delete('/api/folders/:id',(req,res)=>res.json(studio.deleteFolder(String(req.params.id))));
+  app.delete('/api/folders/:id',(req,res)=>res.json(studio.deleteFolder(String(req.params.id),req.query.deleteProjects==='1')));
   app.post('/api/projects/move',(req,res)=>res.json(studio.moveProjects(req.body)));
   app.get('/api/projects/:id',(req,res)=>res.json(studio.project(String(req.params.id))));
   app.get('/api/projects/:id/design-brief',(req,res)=>res.json(buildDesignBrief(studio.project(String(req.params.id)),studio.store.settings,studio.store.list<GuideModule>('modules'))));
@@ -78,7 +78,9 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.post('/api/generate',(req,res)=>res.json(studio.enqueue(req.body)));
   app.post('/api/queue/pause',(_req,res)=>res.json(studio.pause()));
   app.post('/api/queue/resume',(_req,res)=>res.json(studio.resume()));
+  app.post('/api/queue/clear',(req,res)=>{const spec=z.object({scope:z.enum(['all','active','history','project','folder']),projectId:name.optional(),folderId:folderIdSchema.optional()}).strict().parse(req.body);res.json(studio.clearJobs(spec));});
   app.post('/api/queue/:id/cancel',(req,res)=>res.json(studio.cancelJob(String(req.params.id))));
+  app.delete('/api/queue/:id',(req,res)=>res.json(studio.deleteJob(String(req.params.id))));
   app.post('/api/queue/:id/retry',(req,res)=>res.json(studio.retryJob(String(req.params.id))));
   app.post('/api/settings',(req,res)=>res.json(studio.saveSettings(req.body)));
   app.get('/api/update-check',async(req,res)=>res.json(await checkGithubUpdate(ROOT,studio.store.settings.githubRepo,req.query.force==='1')));

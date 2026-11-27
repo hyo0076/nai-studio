@@ -15,7 +15,7 @@ test('default guide modules seed, edit, toggle, and flow into get_design_brief',
   const dir = mkdtempSync(path.join(tmpdir(), 'nai-modules-'));
   try {
     const store = new Store(dir, randomBytes(32));
-    const studio = new Studio(store);
+    const studio = new Studio(store, { startWorker: false });
     const project = studio.createProject({ name: '테스트 캐릭터', sheet: '검은 머리, 차분한 성격' });
 
     const seeded = store.list<GuideModule>('modules');
@@ -63,7 +63,7 @@ test('default guide modules seed, edit, toggle, and flow into get_design_brief',
 
     store.close();
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });
 
@@ -122,7 +122,7 @@ test('per-preset framing, free-budget resolution, user-only seed, and updater ve
 
     store.close();
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });
 
@@ -130,7 +130,7 @@ test('style presets store and restore generation settings together with style pr
   const dir = mkdtempSync(path.join(tmpdir(), 'nai-style-gen-'));
   try {
     const store = new Store(dir, randomBytes(32));
-    const studio = new Studio(store);
+    const studio = new Studio(store, { startWorker: false });
 
     store.put('styles', {
       id: 'style-v5-bundle',
@@ -164,6 +164,55 @@ test('style presets store and restore generation settings together with style pr
 
     store.close();
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('queue clear supports single job, project scope, folder scope, all scope, and folder+projects delete', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-queue-clear-'));
+  try {
+    const store = new Store(dir, randomBytes(32));
+    const studio = new Studio(store, { startWorker: false });
+    const f1 = studio.createFolder({ name: '폴더 A' });
+    const f2 = studio.createFolder({ name: '폴더 B' });
+    const p1 = studio.createProject({ name: '캐릭터 1', folderId: f1.id, characterTags: '1girl' });
+    const p2 = studio.createProject({ name: '캐릭터 2', folderId: f1.id, characterTags: '1girl' });
+    const p3 = studio.createProject({ name: '캐릭터 3', folderId: f2.id, characterTags: '1girl' });
+
+    for (const p of [p1, p2, p3]) {
+      studio.updatePreset(p.id, p.presets[0]!.id, { prompt: 'smile' });
+      studio.updatePreset(p.id, p.presets[1]!.id, { prompt: 'sad' });
+    }
+    studio.enqueue({ projectIds: [p1.id, p2.id, p3.id], presetIds: [p1, p2, p3].flatMap(p => [p.presets[0]!.id, p.presets[1]!.id]) });
+    assert.equal(store.list<Job>('jobs').length, 6);
+
+    // Delete single job
+    const firstJob = store.list<Job>('jobs')[0]!;
+    studio.deleteJob(firstJob.id);
+    assert.equal(store.list<Job>('jobs').length, 5);
+
+    // Clear by project (p1 had 1 remaining job)
+    const clearedProj = studio.clearJobs({ scope: 'project', projectId: p1.id });
+    assert.equal(clearedProj.deleted, 1);
+    assert.equal(store.list<Job>('jobs').length, 4);
+
+    // Clear by folder f1 (clears p2's 2 jobs, leaving p3's 2 jobs)
+    const clearedFolder = studio.clearJobs({ scope: 'folder', folderId: f1.id });
+    assert.equal(clearedFolder.deleted, 2);
+    assert.equal(store.list<Job>('jobs').length, 2);
+
+    // Clear all
+    const clearedAll = studio.clearJobs({ scope: 'all' });
+    assert.equal(clearedAll.deleted, 2);
+    assert.equal(store.list<Job>('jobs').length, 0);
+
+    // Delete folder f1 together with its projects (p1, p2)
+    const delRes = studio.deleteFolder(f1.id, true);
+    assert.equal(delRes.deletedProjects, 2);
+    assert.equal(store.list('projects').length, 1);
+
+    store.close();
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });

@@ -54,13 +54,18 @@ export class Studio {
     const { name } = folderSchema.parse(input), folder = this.folder(folderId); this.checkFolderName(name, folderId);
     return this.store.put('folders', { ...folder, name, updatedAt: now() });
   }
-  deleteFolder(folderId: string) {
+  deleteFolder(folderId: string, deleteProjects = false) {
     return this.store.transaction(() => {
-      this.folder(folderId); let moved = 0;
+      this.folder(folderId); let moved = 0, deletedProjects = 0;
       for (const project of this.store.list<Project>('projects')) if (project.folderId === folderId) {
-        this.store.put('projects', { ...project, folderId: null, updatedAt: now() }); moved++;
+        if (deleteProjects) {
+          this.deleteProject(project.id);
+          deletedProjects++;
+        } else {
+          this.store.put('projects', { ...project, folderId: null, updatedAt: now() }); moved++;
+        }
       }
-      this.store.remove('folders', folderId); return { ok: true as const, moved };
+      this.store.remove('folders', folderId); return { ok: true as const, moved, deletedProjects };
     });
   }
   moveProjects(input: unknown) {
@@ -214,6 +219,41 @@ export class Studio {
   pause() { this.store.paused = true; return { paused: true }; }
   resume() { for (const j of this.store.list<Job>('jobs')) if (j.status === 'waiting') this.store.put('jobs',{...j,status:'queued',error:undefined}); this.nextRun = 0; this.store.paused = false; return { paused: false }; }
   cancelJob(jobId: string) { const j = this.store.get<Job>('jobs',jobId); if (!j) throw new StudioError('작업을 찾을 수 없습니다.',404); if (['completed','cancelled'].includes(j.status)) return j; this.store.put('jobs',{...j,status:'cancelled',completedAt:now()}); if (j.status === 'running') this.abort?.abort(); return this.store.get<Job>('jobs',jobId); }
+  deleteJob(jobId: string) {
+    const j = this.store.get<Job>('jobs', jobId);
+    if (!j) throw new StudioError('작업을 찾을 수 없습니다.', 404);
+    if (j.status === 'running') this.abort?.abort();
+    this.store.remove('jobs', jobId);
+    return { ok: true as const, deleted: 1 };
+  }
+  clearJobs(options: { scope: 'all' | 'active' | 'history' | 'project' | 'folder'; projectId?: string; folderId?: string | null }) {
+    return this.store.transaction(() => {
+      const allJobs = this.store.list<Job>('jobs');
+      let targets: Job[] = [];
+      if (options.scope === 'all') {
+        targets = allJobs;
+      } else if (options.scope === 'active') {
+        targets = allJobs.filter(j => ['queued', 'waiting', 'running'].includes(j.status));
+      } else if (options.scope === 'history') {
+        targets = allJobs.filter(j => ['completed', 'failed', 'cancelled', 'uncertain'].includes(j.status));
+      } else if (options.scope === 'project') {
+        if (!options.projectId) throw new StudioError('삭제할 캐릭터 ID를 지정하세요.');
+        targets = allJobs.filter(j => j.projectId === options.projectId);
+      } else if (options.scope === 'folder') {
+        const targetFolder = options.folderId ?? null;
+        if (targetFolder !== null) this.folder(targetFolder);
+        const folderProjectIds = new Set(this.store.list<Project>('projects').filter(p => (p.folderId ?? null) === targetFolder).map(p => p.id));
+        targets = allJobs.filter(j => folderProjectIds.has(j.projectId));
+      }
+      let abortRunning = false;
+      for (const job of targets) {
+        if (job.status === 'running') abortRunning = true;
+        this.store.remove('jobs', job.id);
+      }
+      if (abortRunning) this.abort?.abort();
+      return { ok: true as const, deleted: targets.length };
+    });
+  }
   retryJob(jobId: string) { const j = this.store.get<Job>('jobs',jobId); if (!j) throw new StudioError('작업을 찾을 수 없습니다.',404); if (['running','queued','waiting'].includes(j.status)) throw new StudioError('이미 대기 중이거나 실행 중입니다.'); return this.enqueue({projectIds:[j.projectId],presetIds:[j.presetId],force:true}); }
   async checkAccount(accountId: string) {
     try { const s = await this.subscription(this.store.token(accountId)); this.store.updateAccount(accountId,{active:s.active,tier:s.tier,quota:s.quota,unavailable:s.unavailable,anlas:s.anlas,status:!s.active ? 'invalid' : s.unavailable ? 'exhausted' : 'ready',checkedAt:now(),error:undefined}); }
@@ -253,18 +293,21 @@ export class Studio {
       this.abort=new AbortController();
       this.store.put('jobs',{...job,status:'running',startedAt:now(),accountId:account.id});
       const result=await this.generate({token:this.store.token(account.id),settings:job.settings,prompt:job.prompt,negativePrompt:job.negativePrompt,seed:job.seed,references:refs,signal:this.abort.signal});
-      if (this.closed || this.store.get<Job>('jobs',job.id)?.status==='cancelled') return;
+      const afterGen = this.store.get<Job>('jobs',job.id);
+      if (this.closed || !afterGen || afterGen.status==='cancelled') return;
       const latest = this.store.get<Project>('projects',job.projectId), latestPreset=latest?.presets.find(x=>x.id===job.presetId);
       if (!latest || !latestPreset) return;
       const stale=latest.revision!==job.projectRevision || latestPreset.revision!==job.presetRevision || latestPreset.suppressed;
       const asset=await this.saveAsset(job.projectId,job.presetId,result.buffer,'generated',`${job.presetLabel}.png`,!stale,{prompt:job.prompt,negativePrompt:job.negativePrompt,seed:job.seed,settings:job.settings,accountId:account.id},stale,{projectRevision:job.projectRevision,presetRevision:job.presetRevision,jobId:job.id});
-      if(this.store.get<Job>('jobs',job.id)?.status==='cancelled')return;
-      this.store.put('jobs',{...this.store.get<Job>('jobs',job.id)!,status:'completed',assetId:asset.id,completedAt:now(),...(asset.stale?{error:'생성 중 수동 수정이 있어 이전 결과를 기록에만 보관했습니다.'}:{})});
+      const afterSave = this.store.get<Job>('jobs',job.id);
+      if(!afterSave || afterSave.status==='cancelled')return;
+      this.store.put('jobs',{...afterSave,status:'completed',assetId:asset.id,completedAt:now(),...(asset.stale?{error:'생성 중 수동 수정이 있어 이전 결과를 기록에만 보관했습니다.'}:{})});
     } catch(e) {
-      if (!this.closed && this.store.get<Job>('jobs',job.id)?.status!=='cancelled') {
+      const currentJob = this.store.get<Job>('jobs',job.id);
+      if (!this.closed && currentJob && currentJob.status!=='cancelled') {
         const kind=e instanceof NovelAIError?e.kind:'invalid';
         let status: Job['status'] = kind==='uncertain'?'uncertain':kind==='rate_limit'||kind==='quota'||kind==='server'||e instanceof StudioError?'waiting':'failed';
-        this.store.put('jobs',{...this.store.get<Job>('jobs',job.id)!,status,error:e instanceof Error?e.message:'생성에 실패했습니다.',completedAt:status==='waiting'?undefined:now()});
+        this.store.put('jobs',{...currentJob,status,error:e instanceof Error?e.message:'생성에 실패했습니다.',completedAt:status==='waiting'?undefined:now()});
         // Definite quota failures may rotate on the next dispatch; unknown outcomes never auto-retry.
         if (kind==='quota' && job.settings.autoSwitchAccounts) {
           const activeId=this.store.meta<string>('activeAccountId'); if(activeId)this.store.updateAccount(activeId,{unavailable:true,status:'exhausted',quota:0});
