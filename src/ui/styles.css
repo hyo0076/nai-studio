@@ -626,3 +626,22 @@ details[open] > summary { color: var(--color-ink); }
 .worldcup-summary { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 32px 16px; gap: 14px; }
 .worldcup-trophy { color: var(--color-accent); }
 .worldcup-rejected-chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; max-width: 720px; margin-block: 6px; }
+
+/* Theme picker & light/dark badge contrast */
+.asset-select > span, .asset-zoom-btn { background: var(--color-surface); border-color: var(--color-rule-strong); box-shadow: 0 2px 6px rgba(0, 0, 0, 0.14); }
+.asset-zoom-btn { color: var(--color-ink); }
+.tile-job, .tile-design-old { background: rgba(15, 20, 30, 0.82); color: #ffffff; }
+
+.theme-dialog { width: min(760px, calc(100% - 24px)); }
+.theme-group-title { font-size: var(--text-body); color: var(--color-muted); margin-bottom: 12px; }
+.theme-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 12px; }
+.theme-card { display: flex; flex-direction: column; padding: 0; border: 2px solid var(--color-rule); border-radius: var(--radius-md); background: var(--color-surface); overflow: hidden; text-align: left; white-space: normal; }
+.theme-card:hover { border-color: var(--color-rule-strong); transform: translateY(-1px); }
+.theme-card.active { border-color: var(--color-accent); box-shadow: 0 0 0 3px var(--color-accent-muted); }
+.theme-swatches { display: grid; grid-template-columns: repeat(6, 1fr); height: 54px; width: 100%; }
+.theme-swatches > span { display: block; height: 100%; }
+.theme-card-info { padding: 10px 12px; display: flex; flex-direction: column; gap: 3px; }
+.theme-card-title { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.theme-card-title strong { font-size: var(--text-sm); color: var(--color-ink); }
+.theme-card-info small { color: var(--color-dim); line-height: 1.4; }
+.theme-check { display: inline-flex; align-items: center; gap: 3px; color: var(--color-accent); font-size: 11px; font-weight: 600; white-space: nowrap; }

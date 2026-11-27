@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ArrowDownToLine, BookOpen, ChevronRight, ExternalLink, FolderInput, FolderPlus, Images, Layers2, ListOrdered, LoaderCircle, LockKeyhole, Menu, PanelRightClose, PanelRightOpen, Pause, Play, Plus, Search, SlidersHorizontal, Sparkles, Trash2, Trophy, X } from 'lucide-react';
+import { ArrowDownToLine, BookOpen, ChevronRight, ExternalLink, FolderInput, FolderPlus, Images, Layers2, ListOrdered, LoaderCircle, LockKeyhole, Menu, Palette, PanelRightClose, PanelRightOpen, Pause, Play, Plus, Search, SlidersHorizontal, Sparkles, Trash2, Trophy, X } from 'lucide-react';
 import type { Asset, Preset, Project, ProjectFolder, StudioState, UpdateCheckResult } from '../shared/types';
 import { api, errorMessage } from './api';
 import { Button, Dialog, EmptyState, ErrorNotice, Field, IconButton, useTask } from './components';
@@ -13,8 +13,9 @@ import { ProjectContextMenu, type ProjectMenuPosition } from './ProjectContextMe
 import { FolderSidebar } from './FolderSidebar';
 import { FolderDialog, MoveProjectDialog } from './FolderDialogs';
 import { ReviewWorldcupModal } from './ReviewWorldcupModal';
+import { applyThemeToDocument, getInitialTheme, ThemePickerDialog, type ThemeId } from './ThemePicker';
 
-type Modal = 'new-project' | 'import' | 'export' | 'settings' | 'modules' | 'accounts' | 'integration' | 'queue' | 'new-preset' | 'worldcup' | null;
+type Modal = 'new-project' | 'import' | 'export' | 'settings' | 'modules' | 'accounts' | 'integration' | 'queue' | 'new-preset' | 'worldcup' | 'theme' | null;
 const framingLabel = { full_body: '전신', cowboy_shot: '허벅지 위', upper_body: '상반신' };
 
 export function App() {
@@ -28,6 +29,8 @@ export function App() {
   const [selectedPresetIds, setSelectedPresetIds] = useState<string[]>([]);
   const [syncedPresetIds, setSyncedPresetIds] = useState<string[] | null>(null);
   const [tileSize, setTileSize] = useState<'sm' | 'md' | 'lg'>(() => { const saved = localStorage.getItem('nai-studio-tile-size'); return saved === 'sm' || saved === 'lg' ? saved : 'md'; });
+  const [theme, setTheme] = useState<ThemeId>(getInitialTheme);
+  useEffect(() => { applyThemeToDocument(theme); }, [theme]);
   const [updateAlert, setUpdateAlert] = useState<(UpdateCheckResult & { zipAssetUrl?: string | null }) | null>(null);
   const [updateDismissed, setUpdateDismissed] = useState(false);
   const [updateDone, setUpdateDone] = useState<string | null>(null);
@@ -96,7 +99,7 @@ export function App() {
       <Button className="add-character" onClick={() => setModal('new-project')}><Plus size={17} />캐릭터 추가</Button>
       <div className="sidebar-bottom"><button className="account-indicator" onClick={() => setModal('accounts')}><span className={`connection-dot ${connectedAccount?.status === 'ready' ? 'ready' : ''}`} /><span><strong>{connectedAccount?.name || '계정 연결하기'}</strong><small>{connectedAccount?.quota != null ? `무료 생성량 ${connectedAccount.quota}%` : 'NovelAI API'}</small></span><ChevronRight size={14} /></button></div>
     </aside>
-    <main className="main-workspace"><header className="topbar"><div className="breadcrumb"><IconButton className="mobile-menu" label="캐릭터 목록 열기" onClick={() => setSidebarOpen(true)}><Menu size={20} /></IconButton><span>작업실</span><ChevronRight size={13} /><span className="folder-breadcrumb" title={folderName}>{folderName}</span>{project && <><ChevronRight size={13} /><strong>{project.name}</strong></>}</div><div className="topbar-actions"><button className="topbar-btn" onClick={() => setModal('import')}><FolderInput size={15} /><span>파일 가져오기</span></button><button className="topbar-btn" disabled={!folderHasAssets} onClick={() => openExport(true)}><ArrowDownToLine size={15} /><span>폴더 에셋 내보내기</span></button><span className="topbar-divider" aria-hidden="true" /><button className={`queue-shortcut ${runningJob ? 'has-jobs' : ''}`} onClick={() => setModal('queue')}>{state.paused ? <Pause size={15} /> : runningJob ? <LoaderCircle size={15} className="spin" /> : <ListOrdered size={16} />}<span>대기열</span><span className="count">{activeJobs.length}</span></button><button className="topbar-btn" aria-label="가이드 모듈 열기" onClick={() => setModal('modules')}><BookOpen size={15} /><span>모듈</span></button><button className="topbar-btn" aria-label="스튜디오 설정 열기" onClick={() => setModal('settings')}><SlidersHorizontal size={15} /><span>설정</span></button></div></header>
+    <main className="main-workspace"><header className="topbar"><div className="breadcrumb"><IconButton className="mobile-menu" label="캐릭터 목록 열기" onClick={() => setSidebarOpen(true)}><Menu size={20} /></IconButton><span>작업실</span><ChevronRight size={13} /><span className="folder-breadcrumb" title={folderName}>{folderName}</span>{project && <><ChevronRight size={13} /><strong>{project.name}</strong></>}</div><div className="topbar-actions"><button className="topbar-btn" onClick={() => setModal('import')}><FolderInput size={15} /><span>파일 가져오기</span></button><button className="topbar-btn" disabled={!folderHasAssets} onClick={() => openExport(true)}><ArrowDownToLine size={15} /><span>폴더 에셋 내보내기</span></button><span className="topbar-divider" aria-hidden="true" /><button className={`queue-shortcut ${runningJob ? 'has-jobs' : ''}`} onClick={() => setModal('queue')}>{state.paused ? <Pause size={15} /> : runningJob ? <LoaderCircle size={15} className="spin" /> : <ListOrdered size={16} />}<span>대기열</span><span className="count">{activeJobs.length}</span></button><button className="topbar-btn" aria-label="컬러 테마 설정" onClick={() => setModal('theme')}><Palette size={15} /><span>테마</span></button><button className="topbar-btn" aria-label="가이드 모듈 열기" onClick={() => setModal('modules')}><BookOpen size={15} /><span>모듈</span></button><button className="topbar-btn" aria-label="스튜디오 설정 열기" onClick={() => setModal('settings')}><SlidersHorizontal size={15} /><span>설정</span></button></div></header>
       <div className="workspace-scroll"><ErrorNotice message={connectionError} /><ErrorNotice message={task.error} onDismiss={() => task.setError(null)} />
         {updateDone ? <div className="update-banner" role="status">
           <Sparkles size={16} />
@@ -145,6 +148,7 @@ export function App() {
     {modal === 'queue' && <QueueDialog state={state} refresh={refresh} onClose={() => setModal(null)} />}
     {modal === 'new-preset' && project && <NewPresetDialog project={project} refresh={refresh} onClose={() => setModal(null)} onCreated={item => { setSelectedPresetId(item.id); setInspectorOpen(true); setDesignFocus(0); setModal(null); }} />}
     {modal === 'worldcup' && project && <ReviewWorldcupModal project={project} assets={state.assets} initialRejectedIds={selectedPresetIds} onSyncRejected={ids => { setSelectedPresetIds(ids); setSyncedPresetIds([...ids]); }} onClose={() => setModal(null)} refresh={refresh} />}
+    {modal === 'theme' && <ThemePickerDialog current={theme} onSelect={setTheme} onClose={() => setModal(null)} />}
     {editingAsset && <ImageEditor asset={editingAsset} presetId={editingAsset.presetId || preset?.id} onClose={() => setEditingAsset(null)} onSaved={refresh} />}
     {folderEditor && <FolderDialog folder={folderEditor === 'new' ? undefined : folderEditor} count={folderEditor === 'new' ? 0 : state.projects.filter(item => item.folderId === folderEditor.id).length} refresh={refresh} onClose={() => setFolderEditor(null)} onSaved={folder => { if (folderEditor === 'new') { setSelectedFolderId(folder.id); setSelectedProjectId(''); } setFolderEditor(null); }} onRemoved={id => { if (selectedFolderId === id) setSelectedFolderId(null); setFolderEditor(null); }} />}
     {movingProject && <MoveProjectDialog project={movingProject.project} folders={state.folders ?? []} refresh={refresh} onClose={() => setMovingProject(null)} onMoved={folderId => { if (movingProject.wasSelected) { setSelectedFolderId(folderId); setSelectedProjectId(movingProject.project.id); } setMovingProject(null); }} />}

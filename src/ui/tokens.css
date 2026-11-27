@@ -1,31 +1,6 @@
-/* Hallmark · macrostructure: Workbench · tone: technical atelier · anchor hue: cyan
- * Theme: custom · dark / grotesk sans / cool · Nav: N3 Side rail · Footer: Ft2 Inline
- * Pre-emit critique: philosophy 4, hierarchy 5, execution 4, specificity 5, restraint 5, variety 4
- */
+/* Multi-palette theme tokens inspired by curated color palettes */
 :root {
-  color-scheme: dark;
-  --color-paper: oklch(17% 0.008 245);
-  --color-sidebar: oklch(14.8% 0.007 245);
-  --color-surface: oklch(20.5% 0.009 245);
-  --color-raised: oklch(24.5% 0.011 245);
-  --color-hover: oklch(28% 0.013 245);
-  --color-ink: oklch(92% 0.006 240);
-  --color-muted: oklch(72% 0.016 240);
-  --color-dim: oklch(65.5% 0.019 240);
-  --color-rule: oklch(30% 0.012 245);
-  --color-rule-strong: oklch(39% 0.017 245);
-  --color-accent: oklch(80% 0.109 182);
-  --color-accent-ink: oklch(18% 0.025 182);
-  --color-accent-muted: oklch(26% 0.036 182);
-  --color-coral: oklch(77% 0.106 34);
-  --color-error: oklch(78% 0.12 25);
-  --color-error-bg: oklch(24% 0.039 25);
-  --color-success: oklch(80% 0.109 158);
-  --color-focus: oklch(89% 0.035 75);
-  --color-overlay: oklch(7% 0.004 245 / 0.76);
-  --color-image-bg: oklch(21% 0.008 245);
-  --color-checker: oklch(27% 0.009 245);
-  --color-clear: oklch(0% 0 0 / 0);
+  --color-clear: rgba(0, 0, 0, 0);
   --font-display: 'Bahnschrift', 'Segoe UI', 'Malgun Gothic', sans-serif;
   --font-body: 'Segoe UI', 'Malgun Gothic', system-ui, sans-serif;
   --font-mono: 'Cascadia Code', 'Consolas', monospace;
@@ -43,9 +18,9 @@
   --text-lg: 15px;
   --text-title: 24px;
   --text-display: clamp(29px, 3.1vw, 46px);
-  --radius-sm: 5px;
-  --radius-md: 8px;
-  --radius-lg: 12px;
+  --radius-sm: 6px;
+  --radius-md: 9px;
+  --radius-lg: 14px;
   --rule-width: 1px;
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-in: cubic-bezier(0.7, 0, 0.84, 0);
@@ -58,4 +33,265 @@
   --z-sticky: 100;
   --z-overlay: 200;
   --z-modal: 400;
+}
+
+/* 1. Cool (밝고 청량한 스카이 화이트 — 기본 테마) */
+:root,
+:root[data-theme='cool'] {
+  color-scheme: light;
+  --color-paper: #f4f9fd;
+  --color-sidebar: #eaf3fa;
+  --color-surface: #ffffff;
+  --color-raised: #e1eff9;
+  --color-hover: #d2e7f6;
+  --color-ink: #133348;
+  --color-muted: #3d6279;
+  --color-dim: #64879d;
+  --color-rule: #cfe2f0;
+  --color-rule-strong: #b2d0e6;
+  --color-accent: #2176a8;
+  --color-accent-ink: #ffffff;
+  --color-accent-muted: #d7eef9;
+  --color-coral: #d9654c;
+  --color-error: #cc3b3b;
+  --color-error-bg: #fdeaea;
+  --color-success: #1f8a65;
+  --color-focus: #2176a8;
+  --color-overlay: rgba(19, 51, 72, 0.42);
+  --color-image-bg: #edf4f9;
+  --color-checker: #ddeaf3;
+}
+
+/* 2. Soft (화사한 파스텔 크림·민트·로즈) */
+:root[data-theme='soft'] {
+  color-scheme: light;
+  --color-paper: #fcf9f4;
+  --color-sidebar: #f5efe6;
+  --color-surface: #ffffff;
+  --color-raised: #eef5f2;
+  --color-hover: #e4edea;
+  --color-ink: #2c2a35;
+  --color-muted: #5d596b;
+  --color-dim: #837e93;
+  --color-rule: #e6dfd5;
+  --color-rule-strong: #d2c8bc;
+  --color-accent: #6c63ac;
+  --color-accent-ink: #ffffff;
+  --color-accent-muted: #ebe6f8;
+  --color-coral: #e07a84;
+  --color-error: #cf4655;
+  --color-error-bg: #fcebec;
+  --color-success: #3c9178;
+  --color-focus: #6c63ac;
+  --color-overlay: rgba(44, 42, 53, 0.38);
+  --color-image-bg: #f4f0ea;
+  --color-checker: #e8e2d9;
+}
+
+/* 3. Romantic (사랑스러운 블러쉬 핑크·밀크티) */
+:root[data-theme='romantic'] {
+  color-scheme: light;
+  --color-paper: #fdf7f5;
+  --color-sidebar: #f7ebe6;
+  --color-surface: #ffffff;
+  --color-raised: #fae2df;
+  --color-hover: #f5d3cf;
+  --color-ink: #3a2629;
+  --color-muted: #6e4e53;
+  --color-dim: #947177;
+  --color-rule: #eed6d3;
+  --color-rule-strong: #dfbabc;
+  --color-accent: #cf6372;
+  --color-accent-ink: #ffffff;
+  --color-accent-muted: #fbe1e4;
+  --color-coral: #d9795d;
+  --color-error: #c93b4b;
+  --color-error-bg: #fde9ec;
+  --color-success: #3c8d71;
+  --color-focus: #cf6372;
+  --color-overlay: rgba(58, 38, 41, 0.38);
+  --color-image-bg: #f8eeec;
+  --color-checker: #eeddd9;
+}
+
+/* 4. Natural (포근한 카페라떼·린넨 베이지) */
+:root[data-theme='natural'] {
+  color-scheme: light;
+  --color-paper: #fbf7f2;
+  --color-sidebar: #f2eae0;
+  --color-surface: #ffffff;
+  --color-raised: #ebe1d5;
+  --color-hover: #e2d5c6;
+  --color-ink: #342c26;
+  --color-muted: #65584e;
+  --color-dim: #8a7b6f;
+  --color-rule: #e3d7c9;
+  --color-rule-strong: #cbbba8;
+  --color-accent: #b86f4c;
+  --color-accent-ink: #ffffff;
+  --color-accent-muted: #f5e3d8;
+  --color-coral: #c9644a;
+  --color-error: #c43e3e;
+  --color-error-bg: #fbeaea;
+  --color-success: #527d5c;
+  --color-focus: #b86f4c;
+  --color-overlay: rgba(52, 44, 38, 0.4);
+  --color-image-bg: #f3ece3;
+  --color-checker: #e6dccf;
+}
+
+/* 5. Warm (따스한 샌드 옐로우·테라코타) */
+:root[data-theme='warm'] {
+  color-scheme: light;
+  --color-paper: #fcf7eb;
+  --color-sidebar: #f4ebd6;
+  --color-surface: #fffdf8;
+  --color-raised: #efe2c4;
+  --color-hover: #e6d5b0;
+  --color-ink: #362e23;
+  --color-muted: #665a47;
+  --color-dim: #8a7c66;
+  --color-rule: #e4d6b7;
+  --color-rule-strong: #cbb994;
+  --color-accent: #c46d3b;
+  --color-accent-ink: #ffffff;
+  --color-accent-muted: #f8e3d1;
+  --color-coral: #d45b3e;
+  --color-error: #c43b3b;
+  --color-error-bg: #fce9e9;
+  --color-success: #557f50;
+  --color-focus: #c46d3b;
+  --color-overlay: rgba(54, 46, 35, 0.42);
+  --color-image-bg: #f5eedb;
+  --color-checker: #e8dec4;
+}
+
+/* 6. Vintage (클래식 파치먼트·버밀리온·네이비) */
+:root[data-theme='vintage'] {
+  color-scheme: light;
+  --color-paper: #f6efe0;
+  --color-sidebar: #ece2cd;
+  --color-surface: #fcf8ef;
+  --color-raised: #e3d6bc;
+  --color-hover: #d8c8a9;
+  --color-ink: #192534;
+  --color-muted: #425368;
+  --color-dim: #6a7a8c;
+  --color-rule: #d9ccb2;
+  --color-rule-strong: #bfb092;
+  --color-accent: #c84b31;
+  --color-accent-ink: #ffffff;
+  --color-accent-muted: #f6dcd5;
+  --color-coral: #2d4263;
+  --color-error: #b83227;
+  --color-error-bg: #f9e3e0;
+  --color-success: #2b7a5b;
+  --color-focus: #2d4263;
+  --color-overlay: rgba(25, 37, 52, 0.45);
+  --color-image-bg: #ede4d1;
+  --color-checker: #dfd3bc;
+}
+
+/* 7. Popular (선명한 오션 딥블루·민트·골드 다크) */
+:root[data-theme='popular'] {
+  color-scheme: dark;
+  --color-paper: #062335;
+  --color-sidebar: #041b29;
+  --color-surface: #0a3047;
+  --color-raised: #103d58;
+  --color-hover: #164b6b;
+  --color-ink: #f1faee;
+  --color-muted: #a8d0db;
+  --color-dim: #79a8b8;
+  --color-rule: #184a66;
+  --color-rule-strong: #276688;
+  --color-accent: #56cfe1;
+  --color-accent-ink: #041b29;
+  --color-accent-muted: #10495e;
+  --color-coral: #ffb703;
+  --color-error: #ff6b6b;
+  --color-error-bg: #3b1c26;
+  --color-success: #64dfdf;
+  --color-focus: #ffb703;
+  --color-overlay: rgba(2, 14, 22, 0.75);
+  --color-image-bg: #08293d;
+  --color-checker: #0f3850;
+}
+
+/* 8. Futuristic (사이버 인디고·네온 핑크·시안 다크) */
+:root[data-theme='futuristic'] {
+  color-scheme: dark;
+  --color-paper: #130f26;
+  --color-sidebar: #0e0b1d;
+  --color-surface: #1b1536;
+  --color-raised: #251d47;
+  --color-hover: #30265c;
+  --color-ink: #f4f1ff;
+  --color-muted: #b8aee0;
+  --color-dim: #8c80bd;
+  --color-rule: #2e2557;
+  --color-rule-strong: #463882;
+  --color-accent: #4cc9f0;
+  --color-accent-ink: #0e0b1d;
+  --color-accent-muted: #1b3556;
+  --color-coral: #f72585;
+  --color-error: #ff4d8d;
+  --color-error-bg: #3b1530;
+  --color-success: #80ffdb;
+  --color-focus: #f72585;
+  --color-overlay: rgba(8, 5, 18, 0.78);
+  --color-image-bg: #17122e;
+  --color-checker: #221b42;
+}
+
+/* 9. Exclusive (미드나잇 벨벳 네이비·로즈골드 다크) */
+:root[data-theme='exclusive'] {
+  color-scheme: dark;
+  --color-paper: #0c1720;
+  --color-sidebar: #081017;
+  --color-surface: #132330;
+  --color-raised: #1b2f3f;
+  --color-hover: #243c4f;
+  --color-ink: #f2ece9;
+  --color-muted: #bfb0aa;
+  --color-dim: #91817b;
+  --color-rule: #233847;
+  --color-rule-strong: #355063;
+  --color-accent: #e0afa0;
+  --color-accent-ink: #121820;
+  --color-accent-muted: #382c32;
+  --color-coral: #c97b84;
+  --color-error: #f07178;
+  --color-error-bg: #3a1d24;
+  --color-success: #7cc6a6;
+  --color-focus: #e0afa0;
+  --color-overlay: rgba(5, 10, 15, 0.78);
+  --color-image-bg: #101e29;
+  --color-checker: #182a38;
+}
+
+/* 10. Dark (세련된 모브·라벤더 다크) */
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --color-paper: #181720;
+  --color-sidebar: #13121a;
+  --color-surface: #211f2c;
+  --color-raised: #2b2839;
+  --color-hover: #353147;
+  --color-ink: #f3eff7;
+  --color-muted: #beb5ca;
+  --color-dim: #8f869e;
+  --color-rule: #322e42;
+  --color-rule-strong: #47415e;
+  --color-accent: #a594f9;
+  --color-accent-ink: #151226;
+  --color-accent-muted: #2d274c;
+  --color-coral: #f28482;
+  --color-error: #f27070;
+  --color-error-bg: #3a1e24;
+  --color-success: #7bdcb5;
+  --color-focus: #a594f9;
+  --color-overlay: rgba(10, 9, 15, 0.78);
+  --color-image-bg: #1c1a26;
+  --color-checker: #272435;
 }
