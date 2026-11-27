@@ -21,6 +21,7 @@ import { checkGithubUpdate, applyGithubUpdate } from './updater.js';
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 export const PORT = Number(process.env.NAI_STUDIO_PORT ?? 3210);
 export const DATA_DIR = process.env.NAI_STUDIO_DATA_DIR ?? path.join(ROOT, 'data');
+const PKG_VERSION = (() => { try { return (JSON.parse(readFileSync(path.join(ROOT, 'package.json'), 'utf8')) as { version?: string }).version ?? '0.3.3'; } catch { return '0.3.3'; } })();
 const uuid = /^[a-f0-9-]{36}$/i;
 function sameSecret(a: string, b: string) { const aa=Buffer.from(a),bb=Buffer.from(b);return aa.length===bb.length&&timingSafeEqual(aa,bb); }
 export function integrationInfo(port = PORT) {
@@ -55,7 +56,7 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
     next();
   });
   app.use(express.json({limit:'12mb'}));
-  app.get('/api/health',(_req,res)=>res.json({ok:true,name:'NAI Studio',version:'0.3.0'}));
+  app.get('/api/health',(_req,res)=>res.json({ok:true,name:'NAI Studio',version:PKG_VERSION}));
   app.get('/api/session',(_req,res)=>res.json({csrfToken:csrf}));
   app.use('/api',(req,res,next)=>{if(['GET','HEAD','OPTIONS'].includes(req.method))return next();if(!sameSecret(req.get('x-studio-csrf')??'',csrf))return res.status(403).json({error:'화면 연결이 만료되었습니다. 새로고침해 주세요.'});next();});
   app.get('/api/state',(_req,res)=>res.json(studio.store.state()));
