@@ -13,7 +13,11 @@ if (!ghBin) throw new Error('GitHub CLI(gh)를 찾을 수 없습니다.');
 const run = (cmd, args) => execFileSync(cmd, args, { cwd: root, stdio: 'inherit' });
 
 // 1. Build & create clean ZIP
-run('npm.cmd', ['run', 'build']);
+if (process.platform === 'win32') {
+  run('cmd.exe', ['/d', '/s', '/c', 'npm run build']);
+} else {
+  run('npm', ['run', 'build']);
+}
 run(process.execPath, [path.join(root, 'scripts', 'package-release.mjs')]);
 
 const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
