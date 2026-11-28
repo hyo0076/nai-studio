@@ -59,7 +59,12 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.get('/api/health',(_req,res)=>res.json({ok:true,name:'NAI Studio',version:PKG_VERSION}));
   app.get('/api/session',(_req,res)=>res.json({csrfToken:csrf}));
   app.use('/api',(req,res,next)=>{if(['GET','HEAD','OPTIONS'].includes(req.method))return next();if(!sameSecret(req.get('x-studio-csrf')??'',csrf))return res.status(403).json({error:'화면 연결이 만료되었습니다. 새로고침해 주세요.'});next();});
-  app.get('/api/state',(_req,res)=>res.json(studio.store.state()));
+  app.get('/api/state',(req,res)=>{
+    const ver=String(studio.store.stateVersion);
+    res.setHeader('X-Studio-State-Version',ver);
+    if(req.query.since!==undefined&&String(req.query.since)===ver)return res.status(204).end();
+    res.type('application/json').send(studio.store.serializedState());
+  });
   app.post('/api/shutdown',(_req,res)=>{if(!options.shutdown)throw new StudioError('이 서버에서는 종료 명령을 사용할 수 없습니다.',503);res.json({ok:true});setTimeout(options.shutdown,150).unref();});
   app.get('/api/integration',(_req,res)=>res.json(integrationInfo(options.port)));
   app.post('/api/integration/risuai',(req,res)=>res.json(httpMcp.integration(req.socket.localPort??options.port??PORT)));

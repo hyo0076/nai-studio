@@ -42,7 +42,7 @@ details[open] > summary { color: var(--color-ink); }
 .grow { flex: 1; min-width: 0; }
 .muted { color: var(--color-muted); }
 .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+.visually-hidden { position: fixed; top: 0; left: 0; pointer-events: none; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
 .spin { animation: spin 1.5s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .error-notice { display: flex; align-items: flex-start; gap: 10px; border: 1px solid var(--color-error); background: var(--color-error-bg); color: var(--color-error); padding: 12px 14px; border-radius: var(--radius-sm); margin-bottom: 16px; overflow-wrap: anywhere; }
@@ -375,15 +375,16 @@ details[open] > summary { color: var(--color-ink); }
   .welcome-guide { margin-top: 56px; }
 }
 @media (min-width: 60rem) {
-  .studio { grid-template-columns: 224px minmax(0, 1fr); height: 100dvh; overflow: clip; }
-  .sidebar { display: flex; position: static; width: auto; z-index: var(--z-base); }
+  html, body, #root { height: 100dvh; overflow: hidden; }
+  .studio { position: relative; grid-template-columns: 224px minmax(0, 1fr); height: 100dvh; overflow: hidden; }
+  .sidebar { display: flex; position: relative; width: auto; z-index: var(--z-base); }
   .sidebar-backdrop, .sidebar-close, .mobile-menu { display: none; }
-  .main-workspace { height: 100dvh; overflow: clip; }
+  .main-workspace { position: relative; height: 100dvh; overflow: hidden; }
   .topbar { padding-inline: 32px; }
-  .workspace-scroll { overflow-y: auto; }
+  .workspace-scroll { position: relative; overflow-y: auto; }
   .inspector { width: 336px; }
   .inspector-heading { min-height: 48px; padding-block: 2px; }
-  .inspector-body { overflow-y: auto; }
+  .inspector-body { position: relative; overflow-y: auto; }
   .with-inspector .main-workspace { padding-right: 0; }
   .with-inspector .asset-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .with-inspector .workspace-heading { flex-direction: column; align-items: flex-start; }
@@ -392,7 +393,7 @@ details[open] > summary { color: var(--color-ink); }
 }
 @media (min-width: 80rem) {
   .studio.with-inspector { grid-template-columns: 224px minmax(0, 1fr) 310px; }
-  .inspector { position: static; height: 100dvh; width: auto; }
+  .inspector { position: relative; height: 100dvh; width: auto; overflow: hidden; }
   .inspector-backdrop { display: none; }
   .inspector-heading { min-height: 64px; padding-block: 10px; }
   .with-inspector .main-workspace { padding-right: 0; }

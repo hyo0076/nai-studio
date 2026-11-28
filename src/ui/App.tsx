@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDownToLine, BookOpen, ChevronRight, ExternalLink, FolderInput, FolderPlus, Images, Layers2, ListOrdered, LoaderCircle, LockKeyhole, Menu, PanelRightClose, PanelRightOpen, Pause, Play, Plus, Search, SlidersHorizontal, Sparkles, Trash2, Trophy, X } from 'lucide-react';
 import type { Asset, Preset, Project, ProjectFolder, StudioState, UpdateCheckResult } from '../shared/types';
 import { api, errorMessage } from './api';
@@ -41,10 +41,34 @@ export function App() {
   const [projectMenu, setProjectMenu] = useState<ProjectMenuPosition | null>(null);
   const [search, setSearch] = useState(''); const [filter, setFilter] = useState<'all' | 'ready' | 'empty'>('all');
   const [sidebarOpen, setSidebarOpen] = useState(false); const [inspectorOpen, setInspectorOpen] = useState(() => window.matchMedia('(min-width: 80rem)').matches);
-  const refresh = useCallback(async () => { const next = await api<StudioState>('/api/state'); setState(next); setConnectionError(null); }, []);
+  const stateVersionRef = useRef('');
+  const refresh = useCallback(async () => {
+    const verParam = stateVersionRef.current ? `?since=${encodeURIComponent(stateVersionRef.current)}` : '';
+    const response = await fetch(`/api/state${verParam}`);
+    if (!response.ok) throw new Error(`요청을 완료하지 못했어요. (${response.status})`);
+    if (response.status !== 204) {
+      stateVersionRef.current = response.headers.get('x-studio-state-version') || '';
+      setState(await response.json() as StudioState);
+    }
+    setConnectionError(null);
+  }, []);
   useEffect(() => {
     let disposed = false; let timer: ReturnType<typeof setTimeout>;
-    const poll = async () => { try { const next = await api<StudioState>('/api/state'); if (!disposed) { setState(next); setConnectionError(null); } } catch (error) { if (!disposed) setConnectionError(errorMessage(error)); } finally { if (!disposed) timer = setTimeout(poll, 2000); } };
+    const poll = async () => {
+      try {
+        const url = stateVersionRef.current ? `/api/state?since=${encodeURIComponent(stateVersionRef.current)}` : '/api/state';
+        const response = await fetch(url);
+        if (!response.ok) throw new Error(`요청을 완료하지 못했어요. (${response.status})`);
+        if (response.status !== 204) {
+          const ver = response.headers.get('x-studio-state-version') || '';
+          const next = await response.json() as StudioState;
+          if (!disposed) { stateVersionRef.current = ver; setState(next); setConnectionError(null); }
+        } else if (!disposed) {
+          setConnectionError(null);
+        }
+      } catch (error) { if (!disposed) setConnectionError(errorMessage(error)); }
+      finally { if (!disposed) timer = setTimeout(poll, 2000); }
+    };
     void poll(); return () => { disposed = true; clearTimeout(timer); };
   }, []);
   useEffect(() => {
