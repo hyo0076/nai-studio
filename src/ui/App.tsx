@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ArrowDownToLine, BookOpen, ChevronRight, ExternalLink, FolderInput, FolderPlus, Images, Layers2, ListOrdered, LoaderCircle, LockKeyhole, Menu, Palette, PanelRightClose, PanelRightOpen, Pause, Play, Plus, Search, SlidersHorizontal, Sparkles, Trash2, Trophy, X } from 'lucide-react';
+import { ArrowDownToLine, BookOpen, ChevronRight, ExternalLink, FolderInput, FolderPlus, Images, Layers2, ListOrdered, LoaderCircle, LockKeyhole, Menu, PanelRightClose, PanelRightOpen, Pause, Play, Plus, Search, SlidersHorizontal, Sparkles, Trash2, Trophy, X } from 'lucide-react';
 import type { Asset, Preset, Project, ProjectFolder, StudioState, UpdateCheckResult } from '../shared/types';
 import { api, errorMessage } from './api';
 import { Button, Dialog, EmptyState, ErrorNotice, Field, IconButton, useTask } from './components';
@@ -13,10 +13,12 @@ import { ProjectContextMenu, type ProjectMenuPosition } from './ProjectContextMe
 import { FolderSidebar } from './FolderSidebar';
 import { FolderDialog, MoveProjectDialog } from './FolderDialogs';
 import { ReviewWorldcupModal } from './ReviewWorldcupModal';
-import { applyThemeToDocument, getInitialTheme, ThemePickerDialog, type ThemeId } from './ThemePicker';
+import { isSkipReferenceAnlasConfirm, ReferenceAnlasConfirmDialog, ReferenceDialog, setSkipReferenceAnlasConfirm } from './ReferenceDialog';
+import { applyThemeToDocument, getInitialTheme, type ThemeId } from './ThemePicker';
 
-type Modal = 'new-project' | 'import' | 'export' | 'settings' | 'modules' | 'accounts' | 'integration' | 'queue' | 'new-preset' | 'worldcup' | 'theme' | null;
-const framingLabel = { full_body: '전신', cowboy_shot: '허벅지 위', upper_body: '상반신' };
+type Modal = 'new-project' | 'import' | 'export' | 'settings' | 'modules' | 'accounts' | 'integration' | 'queue' | 'new-preset' | 'worldcup' | 'references' | null;
+export type GeneratePayload = { projectIds?: string[]; presetIds?: string[]; force?: boolean };
+export type RequestGenerateFn = (payload: GeneratePayload, onQueued?: (result: { queued: number; batchId: string | null }) => void) => Promise<void>;
 
 export function App() {
   const [state, setState] = useState<StudioState | null>(null); const [connectionError, setConnectionError] = useState<string | null>(null);
@@ -35,6 +37,7 @@ export function App() {
   const [updateDismissed, setUpdateDismissed] = useState(false);
   const [updateDone, setUpdateDone] = useState<string | null>(null);
   const [modal, setModal] = useState<Modal>(null); const [editingAsset, setEditingAsset] = useState<Asset | null>(null);
+  const [pendingGenerate, setPendingGenerate] = useState<{ payload: GeneratePayload; activeRefCount: number; onQueued?: (result: { queued: number; batchId: string | null }) => void } | null>(null);
   const [projectMenu, setProjectMenu] = useState<ProjectMenuPosition | null>(null);
   const [search, setSearch] = useState(''); const [filter, setFilter] = useState<'all' | 'ready' | 'empty'>('all');
   const [sidebarOpen, setSidebarOpen] = useState(false); const [inspectorOpen, setInspectorOpen] = useState(() => window.matchMedia('(min-width: 80rem)').matches);
@@ -65,6 +68,7 @@ export function App() {
   const designStatus = useDesignState(project, state?.settings.model); const [designFocus, setDesignFocus] = useState(0);
   const prepared = (item: Project) => item.characterTags.trim() ? item.presets.filter(slot => slot.enabled && !slot.resultAssetId && !slot.suppressed && slot.prompt.trim()) : [];
   const preparedCount = project ? prepared(project).length : 0;
+  const activeRefCount = project?.references.filter(r => r.enabled).length ?? 0;
   const folderProjects = state?.projects.filter(item => (item.folderId ?? null) === selectedFolderId) ?? [];
   const folderName = selectedFolderId ? state?.folders?.find(folder => folder.id === selectedFolderId)?.name ?? '폴더' : '미분류';
   const allPreparedCount = folderProjects.reduce((sum, item) => sum + prepared(item).length, 0);
@@ -87,7 +91,24 @@ export function App() {
     setProjectMenu(null);
     void task.run(async () => { await api(`/api/projects/${id}`, 'DELETE'); setSelectedProjectId(current => current === id ? '' : current); });
   };
-  const generate = (all = false) => void task.run(async () => { const projects = (all ? folderProjects : [project!]).filter(item => prepared(item).length); if (!projects.length) return; await api('/api/generate', 'POST', { projectIds: projects.map(item => item.id), presetIds: projects.flatMap(item => prepared(item).map(slot => slot.id)) }); });
+  const requestGenerate: RequestGenerateFn = async (payload, onQueued) => {
+    if (!state) return;
+    const targets = payload.projectIds ? state.projects.filter(p => payload.projectIds!.includes(p.id)) : state.projects;
+    const refsCount = targets.reduce((sum, p) => sum + p.references.filter(r => r.enabled).length, 0);
+    if (refsCount > 0 && !isSkipReferenceAnlasConfirm()) {
+      setPendingGenerate({ payload, activeRefCount: refsCount, onQueued });
+      return;
+    }
+    await task.run(async () => {
+      const result = await api<{ queued: number; batchId: string | null }>('/api/generate', 'POST', { ...payload, ...(refsCount > 0 ? { confirmReferenceAnlas: true } : {}) });
+      onQueued?.(result);
+    });
+  };
+  const generate = (all = false) => {
+    const projects = (all ? folderProjects : [project!]).filter(item => item && prepared(item).length);
+    if (!projects.length) return;
+    void requestGenerate({ projectIds: projects.map(item => item.id), presetIds: projects.flatMap(item => prepared(item).map(slot => slot.id)) });
+  };
   if (!state) return <div className="boot-screen"><div className="brand"><span className="brand-mark"><Layers2 size={20} /></span><span>NAI <strong>STUDIO</strong></span></div><div className="boot-skeleton"><div /><div /><div /></div><p className="muted">작업실을 불러오는 중…</p><ErrorNotice message={connectionError} />{connectionError && <Button onClick={() => void task.run(refresh)}>다시 연결</Button>}</div>;
   return <div className={`studio ${inspectorOpen && project ? 'with-inspector' : ''}`}>
     {sidebarOpen && <button className="sidebar-backdrop" aria-label="캐릭터 목록 닫기" onClick={() => setSidebarOpen(false)} />}
@@ -99,7 +120,7 @@ export function App() {
       <Button className="add-character" onClick={() => setModal('new-project')}><Plus size={17} />캐릭터 추가</Button>
       <div className="sidebar-bottom"><button className="account-indicator" onClick={() => setModal('accounts')}><span className={`connection-dot ${connectedAccount?.status === 'ready' ? 'ready' : ''}`} /><span><strong>{connectedAccount?.name || '계정 연결하기'}</strong><small>{connectedAccount?.quota != null ? `무료 생성량 ${connectedAccount.quota}%` : 'NovelAI API'}</small></span><ChevronRight size={14} /></button></div>
     </aside>
-    <main className="main-workspace"><header className="topbar"><div className="breadcrumb"><IconButton className="mobile-menu" label="캐릭터 목록 열기" onClick={() => setSidebarOpen(true)}><Menu size={20} /></IconButton><span>작업실</span><ChevronRight size={13} /><span className="folder-breadcrumb" title={folderName}>{folderName}</span>{project && <><ChevronRight size={13} /><strong>{project.name}</strong></>}</div><div className="topbar-actions"><button className="topbar-btn" onClick={() => setModal('import')}><FolderInput size={15} /><span>파일 가져오기</span></button><button className="topbar-btn" disabled={!folderHasAssets} onClick={() => openExport(true)}><ArrowDownToLine size={15} /><span>폴더 에셋 내보내기</span></button><span className="topbar-divider" aria-hidden="true" /><button className={`queue-shortcut ${runningJob ? 'has-jobs' : ''}`} onClick={() => setModal('queue')}>{state.paused ? <Pause size={15} /> : runningJob ? <LoaderCircle size={15} className="spin" /> : <ListOrdered size={16} />}<span>대기열</span><span className="count">{activeJobs.length}</span></button><button className="topbar-btn" aria-label="컬러 테마 설정" onClick={() => setModal('theme')}><Palette size={15} /><span>테마</span></button><button className="topbar-btn" aria-label="가이드 모듈 열기" onClick={() => setModal('modules')}><BookOpen size={15} /><span>모듈</span></button><button className="topbar-btn" aria-label="스튜디오 설정 열기" onClick={() => setModal('settings')}><SlidersHorizontal size={15} /><span>설정</span></button></div></header>
+    <main className="main-workspace"><header className="topbar"><div className="breadcrumb"><IconButton className="mobile-menu" label="캐릭터 목록 열기" onClick={() => setSidebarOpen(true)}><Menu size={20} /></IconButton><span>작업실</span><ChevronRight size={13} /><span className="folder-breadcrumb" title={folderName}>{folderName}</span>{project && <><ChevronRight size={13} /><strong>{project.name}</strong></>}</div><div className="topbar-actions"><button className="topbar-btn" onClick={() => setModal('import')}><FolderInput size={15} /><span>파일 가져오기</span></button><button className="topbar-btn" disabled={!folderHasAssets} onClick={() => openExport(true)}><ArrowDownToLine size={15} /><span>폴더 에셋 내보내기</span></button><span className="topbar-divider" aria-hidden="true" /><button className={`queue-shortcut ${runningJob ? 'has-jobs' : ''}`} onClick={() => setModal('queue')}>{state.paused ? <Pause size={15} /> : runningJob ? <LoaderCircle size={15} className="spin" /> : <ListOrdered size={16} />}<span>대기열</span><span className="count">{activeJobs.length}</span></button><button className={`topbar-btn ${activeRefCount > 0 ? 'has-refs' : ''}`} disabled={!project} aria-label="레퍼런스 관리 열기" onClick={() => setModal('references')}><Images size={15} /><span>레퍼런스</span>{activeRefCount > 0 && <span className="count">{activeRefCount}</span>}</button><button className="topbar-btn" aria-label="가이드 모듈 열기" onClick={() => setModal('modules')}><BookOpen size={15} /><span>모듈</span></button><button className="topbar-btn" aria-label="스튜디오 설정 열기" onClick={() => setModal('settings')}><SlidersHorizontal size={15} /><span>설정</span></button></div></header>
       <div className="workspace-scroll"><ErrorNotice message={connectionError} /><ErrorNotice message={task.error} onDismiss={() => task.setError(null)} />
         {updateDone ? <div className="update-banner" role="status">
           <Sparkles size={16} />
@@ -117,13 +138,11 @@ export function App() {
               <h1>{project.name}</h1>
               <button className={`design-chip ${designStatus === 'ready' ? 'ready' : ''}`} onClick={showDesign}><Sparkles size={13} /><span>{designStatus === 'ready' ? '디자인 보기' : designStatus === 'outdated' ? '모델 디자인 업데이트' : '디자인 미작성'}</span></button>
             </div>
-            <button className="generation-strip" onClick={() => setModal('settings')}><span className="model-token">{state.settings.model.replace('v', 'V').replace('-', ' ')}</span><span>추천 {state.settings.width} × {state.settings.height}</span><span>프리셋별 개별 구도·해상도</span><span>{state.settings.background === 'transparent' ? '투명 배경' : '흰 배경'}</span><span className="protected-label"><LockKeyhole size={12} />공통 화풍 고정</span><SlidersHorizontal size={14} /></button>
+            <button className="generation-strip" onClick={() => setModal('settings')}><span className="model-token">{state.settings.model.replace('v', 'V').replace('-', ' ')}</span><span>추천 {state.settings.width} × {state.settings.height}</span><span>CFG {state.settings.guidance}{state.settings.cfgRescale ? ` · Rescale ${state.settings.cfgRescale}` : ''}</span><span>{state.settings.background === 'transparent' ? '투명 배경' : '흰 배경'}</span><span className="protected-label">{state.settings.allowAiStyleEdit ? <><Sparkles size={12} />AI 화풍 편집 허용</> : <><LockKeyhole size={12} />공통 화풍 고정</>}</span><SlidersHorizontal size={14} /></button>
           </div>
 
-
           <div className="asset-toolbar"><div className="asset-view-tabs" role="tablist" aria-label="에셋 상태">{([['all', '전체', project.presets.length], ['ready', '완성', readyCount], ['empty', '미생성', project.presets.length - readyCount]] as const).map(([value, label, count]) => <button role="tab" aria-selected={filter === value} className={filter === value ? 'active' : ''} onClick={() => setFilter(value)} key={value}>{label}<span>{count}</span></button>)}</div><div className="asset-toolbar-actions"><div className="size-switcher" role="group" aria-label="타일 크기">{([['sm', 'S'], ['md', 'M'], ['lg', 'L']] as const).map(([val, lbl]) => <button type="button" key={val} className={tileSize === val ? 'active' : ''} aria-pressed={tileSize === val} onClick={() => setTileSize(val)}>{lbl}</button>)}</div><Button variant="ghost" disabled={!readyCount} onClick={() => setModal('worldcup')}><Trophy size={15} /><span>검수 월드컵</span></Button><Button variant="ghost" onClick={() => setModal('new-preset')}><Plus size={15} /><span>프리셋 추가</span></Button><IconButton label={inspectorOpen ? '편집 패널 닫기' : '편집 패널 열기'} onClick={() => setInspectorOpen(value => !value)}>{inspectorOpen ? <PanelRightClose size={18} /> : <PanelRightOpen size={18} />}</IconButton></div></div>
-          {displayedPresets.length ? <AssetBoard key={project.id} project={project} presets={displayedPresets} state={state} inspectedId={selectedPresetId} tileSize={tileSize} syncedPresetIds={syncedPresetIds} onPresetSelectionChange={setSelectedPresetIds} refresh={refresh} onInspect={id => { setSelectedPresetId(id); setInspectorOpen(true); setDesignFocus(0); }} onEdit={asset => setEditingAsset(asset)} onExport={ids => { setSelectedAssets(new Set(ids)); setExportFolder(false); setModal('export'); }} onAssetSelectionChange={ids => setSelectedAssets(new Set(ids))} /> : <EmptyState icon={<Images size={30} />} title={filter === 'ready' ? '완성된 에셋이 아직 없어요' : filter === 'empty' ? '모든 프리셋에 이미지가 있어요' : '감정 프리셋을 추가하세요'} action={<Button onClick={() => filter !== 'all' ? setFilter('all') : setModal('new-preset')}>{filter !== 'all' ? '전체 보기' : '프리셋 추가'}</Button>} />}
-
+          {displayedPresets.length ? <AssetBoard key={project.id} project={project} presets={displayedPresets} state={state} inspectedId={selectedPresetId} tileSize={tileSize} syncedPresetIds={syncedPresetIds} onPresetSelectionChange={setSelectedPresetIds} onRequestGenerate={requestGenerate} refresh={refresh} onInspect={id => { setSelectedPresetId(id); setInspectorOpen(true); setDesignFocus(0); }} onEdit={asset => setEditingAsset(asset)} onExport={ids => { setSelectedAssets(new Set(ids)); setExportFolder(false); setModal('export'); }} onAssetSelectionChange={ids => setSelectedAssets(new Set(ids))} /> : <EmptyState icon={<Images size={30} />} title={filter === 'ready' ? '완성된 에셋이 아직 없어요' : filter === 'empty' ? '모든 프리셋에 이미지가 있어요' : '감정 프리셋을 추가하세요'} action={<Button onClick={() => filter !== 'all' ? setFilter('all') : setModal('new-preset')}>{filter !== 'all' ? '전체 보기' : '프리셋 추가'}</Button>} />}
         </> : <div className="welcome folder-welcome"><div className="welcome-title"><span className="welcome-line" /><h1>{folderName}</h1><p>이 폴더에 아직 캐릭터가 없어요.<br />새 캐릭터를 만들거나 파일을 가져오세요.</p></div><div className="welcome-actions"><Button variant="primary" onClick={() => setModal('import')}><FolderInput size={17} />이 폴더로 가져오기</Button><Button onClick={() => setModal('new-project')}><Plus size={17} />캐릭터 만들기</Button></div></div>}
       </div>
       {project && <footer className="workspace-bottom-bar">
@@ -132,7 +151,7 @@ export function App() {
           <button className="bottom-delete-btn" disabled={task.busy} onClick={() => deleteProject(project.id)}><Trash2 size={13} />캐릭터 삭제</button>
         </div>
         <div className="workspace-bottom-actions">
-          {selectedPresetIds.length > 0 && <Button variant="primary" busy={task.busy} onClick={() => void task.run(async () => { await api('/api/generate', 'POST', { projectIds: [project.id], presetIds: selectedPresetIds, force: true }); })}><Play size={16} />선택 프리셋 재생성 ({selectedPresetIds.length})</Button>}
+          {selectedPresetIds.length > 0 && <Button variant="primary" busy={task.busy} onClick={() => void requestGenerate({ projectIds: [project.id], presetIds: selectedPresetIds, force: true })}><Play size={16} />선택 프리셋 재생성 ({selectedPresetIds.length})</Button>}
           <Button title={`${folderName} 폴더의 작성된 프리셋만 생성`} busy={task.busy} disabled={!allPreparedCount} onClick={() => generate(true)}><Play size={15} />현재 폴더 생성{allPreparedCount > 0 ? ` (${allPreparedCount})` : ''}</Button>
           <Button onClick={() => openExport()} disabled={!readyCount}><ArrowDownToLine size={16} />내보내기</Button>
           <Button variant={selectedPresetIds.length > 0 ? 'default' : 'primary'} busy={task.busy} disabled={!preparedCount} onClick={() => generate()}><Play size={16} />작성된 프리셋 생성{preparedCount > 0 ? ` (${preparedCount})` : ''}</Button>
@@ -140,15 +159,29 @@ export function App() {
       </footer>}
       {runningJob && <button className="queue-dock" onClick={() => setModal('queue')}><span className="queue-dock-icon">{state.paused ? <Pause size={17} /> : <LoaderCircle size={17} className="spin" />}</span><span className="grow"><strong>{state.paused ? '생성을 잠시 멈췄어요' : `${runningJob.projectName} · ${runningJob.presetLabel}`}</strong><small>{state.paused ? '대기열에서 이어서 생성할 수 있어요.' : `${jobLabels[runningJob.status]} · 남은 작업 ${activeJobs.length}개`}</small></span><span>대기열 보기</span><ChevronRight size={16} /></button>}
     </main>
-    {project && inspectorOpen && <><button className="inspector-backdrop" aria-label="편집 패널 닫기" onClick={() => setInspectorOpen(false)} /><Inspector designFocus={designFocus} project={project} preset={preset} state={state} refresh={refresh} onEdit={asset => setEditingAsset(asset)} onPresetDeleted={() => setSelectedPresetId('')} onClose={() => setInspectorOpen(false)} /></>}
+    {project && inspectorOpen && <><button className="inspector-backdrop" aria-label="편집 패널 닫기" onClick={() => setInspectorOpen(false)} /><Inspector designFocus={designFocus} project={project} preset={preset} state={state} refresh={refresh} onRequestGenerate={requestGenerate} onOpenReferences={() => setModal('references')} onEdit={asset => setEditingAsset(asset)} onPresetDeleted={() => setSelectedPresetId('')} onClose={() => setInspectorOpen(false)} /></>}
     {modal === 'new-project' && <NewProjectDialog folders={state.folders ?? []} defaultFolderId={selectedFolderId ?? null} onClose={() => setModal(null)} refresh={refresh} onCreated={created => { chooseProject(created.id, created.folderId ?? null); setModal(null); }} />}
     {modal === 'import' && <ImportDialog folders={state.folders ?? []} defaultFolderId={selectedFolderId ?? null} onClose={() => setModal(null)} refresh={refresh} onImported={(id, folderId) => { if (id) chooseProject(id, folderId); }} />}
     {modal === 'export' && <ExportDialog state={state} project={project} folderId={selectedFolderId ?? null} folderProjectIds={folderProjects.map(item => item.id)} folderName={folderName} initialFolder={exportFolder} selectedAssetIds={[...selectedAssets]} onClose={() => setModal(null)} />}
-    {(modal === 'settings' || modal === 'modules' || modal === 'accounts' || modal === 'integration') && <SettingsDialog state={state} refresh={refresh} onClose={() => setModal(null)} initialTab={modal === 'modules' ? 'modules' : modal === 'accounts' ? 'accounts' : modal === 'integration' ? 'integration' : 'prompts'} />}
+    {(modal === 'settings' || modal === 'modules' || modal === 'accounts' || modal === 'integration') && <SettingsDialog state={state} theme={theme} onSelectTheme={setTheme} refresh={refresh} onClose={() => setModal(null)} initialTab={modal === 'modules' ? 'modules' : modal === 'accounts' ? 'accounts' : modal === 'integration' ? 'integration' : 'prompts'} />}
     {modal === 'queue' && <QueueDialog state={state} currentProjectId={project?.id} currentFolderId={selectedFolderId ?? null} refresh={refresh} onClose={() => setModal(null)} />}
     {modal === 'new-preset' && project && <NewPresetDialog project={project} refresh={refresh} onClose={() => setModal(null)} onCreated={item => { setSelectedPresetId(item.id); setInspectorOpen(true); setDesignFocus(0); setModal(null); }} />}
-    {modal === 'worldcup' && project && <ReviewWorldcupModal project={project} assets={state.assets} initialRejectedIds={selectedPresetIds} onSyncRejected={ids => { setSelectedPresetIds(ids); setSyncedPresetIds([...ids]); }} onClose={() => setModal(null)} refresh={refresh} />}
-    {modal === 'theme' && <ThemePickerDialog current={theme} onSelect={setTheme} onClose={() => setModal(null)} />}
+    {modal === 'worldcup' && project && <ReviewWorldcupModal project={project} assets={state.assets} initialRejectedIds={selectedPresetIds} onSyncRejected={ids => { setSelectedPresetIds(ids); setSyncedPresetIds([...ids]); }} onRequestGenerate={requestGenerate} onClose={() => setModal(null)} refresh={refresh} />}
+    {modal === 'references' && project && <ReferenceDialog project={project} state={state} refresh={refresh} onClose={() => setModal(null)} />}
+    {pendingGenerate && <ReferenceAnlasConfirmDialog
+      activeRefCount={pendingGenerate.activeRefCount}
+      busy={task.busy}
+      onCancel={() => setPendingGenerate(null)}
+      onConfirm={dontAskAgain => {
+        if (dontAskAgain) setSkipReferenceAnlasConfirm(true);
+        const current = pendingGenerate;
+        setPendingGenerate(null);
+        void task.run(async () => {
+          const res = await api<{ queued: number; batchId: string | null }>('/api/generate', 'POST', { ...current.payload, confirmReferenceAnlas: true });
+          current.onQueued?.(res);
+        });
+      }}
+    />}
     {editingAsset && <ImageEditor asset={editingAsset} presetId={editingAsset.presetId || preset?.id} onClose={() => setEditingAsset(null)} onSaved={refresh} />}
     {folderEditor && <FolderDialog folder={folderEditor === 'new' ? undefined : folderEditor} count={folderEditor === 'new' ? 0 : state.projects.filter(item => item.folderId === folderEditor.id).length} refresh={refresh} onClose={() => setFolderEditor(null)} onSaved={folder => { if (folderEditor === 'new') { setSelectedFolderId(folder.id); setSelectedProjectId(''); } setFolderEditor(null); }} onRemoved={id => { if (selectedFolderId === id) setSelectedFolderId(null); setFolderEditor(null); }} />}
     {movingProject && <MoveProjectDialog project={movingProject.project} folders={state.folders ?? []} refresh={refresh} onClose={() => setMovingProject(null)} onMoved={folderId => { if (movingProject.wasSelected) { setSelectedFolderId(folderId); setSelectedProjectId(movingProject.project.id); } setMovingProject(null); }} />}

@@ -72,6 +72,7 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.get('/api/projects/:id/design-brief',(req,res)=>res.json(buildDesignBrief(studio.project(String(req.params.id)),studio.store.settings,studio.store.list<GuideModule>('modules'))));
   app.post('/api/projects',(req,res)=>res.status(201).json(studio.createProject(req.body)));
   app.patch('/api/projects/:id',(req,res)=>res.json(studio.updateProject(String(req.params.id),req.body)));
+  app.post('/api/projects/:id/references/from-assets',async(req,res)=>res.status(201).json(await studio.addReferencesFromAssets(String(req.params.id),req.body)));
   app.delete('/api/projects/:id',(req,res)=>{studio.deleteProject(String(req.params.id));res.json({ok:true});});
   app.post('/api/projects/:id/presets',(req,res)=>res.status(201).json(studio.addPreset(String(req.params.id),req.body)));
   app.patch('/api/projects/:id/presets/:presetId',(req,res)=>res.json(studio.updatePreset(String(req.params.id),String(req.params.presetId),req.body)));
@@ -176,8 +177,9 @@ export async function runAutomation(studio:Studio,tool:string,args:unknown) {
     case 'create_character':{const spec=projectCreateSchema.parse(args);validateAgentTags(spec.characterTags??'');validateAgentTags(spec.negativeTags??'');validateAgentTags(spec.characterNaturalLanguage??'');return studio.createProject(spec);}
     case 'apply_character_plan':{const plan=agentPlanSchema.parse(args);const project=studio.saveAgentPlan(plan);return {...project,promptReview:inspectPromptPlan(plan,studio.store.settings),tagVerificationNote:'형식 검사 결과이며 태그의 학습 여부·그림 품질을 보증하지 않습니다. 불확실한 태그는 lookup_prompt_tags로 확인하세요.'};}
     case 'set_preset_seed':return studio.setPresetSeed(args);
+    case 'update_style_prompts':return studio.updateStylePromptsByAgent(args);
     case 'lookup_prompt_tags':return lookupPromptTags(tagLookupSchema.parse(args));
-    case 'get_generation_settings':z.object({}).strict().parse(args);return {settings:studio.store.settings,emotions:EMOTIONS.map(([key,label])=>({key,label})),note:'사용자 전용 설정입니다. AI가 변경하거나 태그로 덮어쓰면 안 됩니다.'};
+    case 'get_generation_settings':z.object({}).strict().parse(args);return {settings:studio.store.settings,emotions:EMOTIONS.map(([key,label])=>({key,label})),note:studio.store.settings.allowAiStyleEdit?'사용자가 AI 화풍·퀄리티 수정을 허용했습니다. 사용자가 그림체·화풍·퀄리티 작성을 요청하면 update_style_prompts 도구로 공통 화풍·퀄리티를 변경할 수 있습니다.':'사용자 전용 설정입니다. AI 화풍 수정이 잠겨 있으므로 변경하거나 캐릭터 태그에 화풍을 덮어쓰면 안 됩니다.'};
     case 'queue_generation':return studio.enqueueAgent(batchSchema.parse(args));
     case 'get_queue_status':z.object({}).strict().parse(args);return {paused:studio.store.paused,activeAccountId:studio.store.meta('activeAccountId'),jobs:studio.store.list<Job>('jobs').map(j=>({id:j.id,batchId:j.batchId,projectId:j.projectId,presetId:j.presetId,projectName:j.projectName,presetLabel:j.presetLabel,status:j.status,error:j.error,assetId:j.assetId})),accounts:studio.store.accounts().map(a=>({id:a.id,name:a.name,status:a.status,quota:a.quota}))};
     case 'pause_generation':z.object({}).strict().parse(args);return studio.pause();

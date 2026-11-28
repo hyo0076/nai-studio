@@ -8,6 +8,7 @@ import { makeCodexRepairRequest } from '../shared/codex-request';
 import { isOutdatedAsset } from './DesignPanel';
 import { jobLabels } from './StudioDialogs';
 import { clickSelection, intersectingIds, marqueeSelection, selectionRect, type SelectionRect } from './assetSelection';
+import type { GeneratePayload, RequestGenerateFn } from './App';
 import { HistoryModal, LightboxModal } from './HistoryModal';
 
 type QuickMenu = { x: number; y: number; presetIds: string[]; assetIds: string[] };
@@ -17,11 +18,12 @@ type Props = {
   tileSize?: 'sm' | 'md' | 'lg';
   syncedPresetIds?: string[] | null;
   onPresetSelectionChange?: (presetIds: string[]) => void;
+  onRequestGenerate: RequestGenerateFn;
   onInspect: (id: string) => void; onEdit: (asset: Asset) => void; onExport: (assetIds: string[]) => void;
   onAssetSelectionChange: (assetIds: string[]) => void; refresh: () => Promise<void>;
 };
 
-export function AssetBoard({ project, presets, state, inspectedId, tileSize = 'md', syncedPresetIds, onPresetSelectionChange, onInspect, onEdit, onExport, onAssetSelectionChange, refresh }: Props) {
+export function AssetBoard({ project, presets, state, inspectedId, tileSize = 'md', syncedPresetIds, onPresetSelectionChange, onRequestGenerate, onInspect, onEdit, onExport, onAssetSelectionChange, refresh }: Props) {
   const grid = useRef<HTMLDivElement>(null), selection = useRef(new Set<string>()), anchor = useRef<string | null>(null);
   const drag = useRef<Drag | null>(null), suppressClickUntil = useRef(0);
   const [selected, setSelected] = useState<Set<string>>(new Set()), [marquee, setMarquee] = useState<SelectionRect | null>(null), [menu, setMenu] = useState<QuickMenu | null>(null);
@@ -114,9 +116,16 @@ export function AssetBoard({ project, presets, state, inspectedId, tileSize = 'm
     if (event.key === 'Delete' && selectedAssetIds.length && !task.busy) { event.preventDefault(); void removeImages(selectedAssetIds); }
   }
   async function generate(ids: string[]) {
-    setMenu(null); setNotice(''); await task.run(async () => {
-      const result = await api<{ queued: number }>('/api/generate', 'POST', { projectIds: [project.id], presetIds: ids, force: true });
+    setMenu(null); setNotice('');
+    await onRequestGenerate({ projectIds: [project.id], presetIds: ids, force: true }, result => {
       setNotice(`${result.queued}개 프리셋을 생성 대기열에 추가했어요.`);
+    });
+  }
+  async function addToReferences(ids: string[]) {
+    setMenu(null); setNotice(''); if (!ids.length) return;
+    await task.run(async () => {
+      const result = await api<{ added: number }>(`/api/projects/${project.id}/references/from-assets`, 'POST', { assetIds: ids });
+      setNotice(`${result.added}개 이미지를 레퍼런스에 추가했어요! 상단 ‘레퍼런스’ 버튼에서 유형·강도를 조절할 수 있어요.`);
     });
   }
   async function removeImages(ids: string[]) {
@@ -145,6 +154,7 @@ export function AssetBoard({ project, presets, state, inspectedId, tileSize = 'm
       </div>
       <div className="selection-buttons">
         <Button variant="ghost" busy={task.busy} disabled={!generatable([...selected])} onClick={() => void generate([...selected])}><Play size={14} />선택 생성</Button>
+        <Button variant="ghost" busy={task.busy} disabled={!selectedAssetIds.length} onClick={() => void addToReferences(selectedAssetIds)}><ImagePlus size={14} />레퍼런스에 추가</Button>
         <Button variant="ghost" disabled={!selectedAssetIds.length} onClick={() => exportImages(selectedAssetIds)}><ArrowDownToLine size={14} />WebP 내보내기</Button>
         <Button variant="ghost" busy={copying} disabled={!selectedAssetIds.length || task.busy} title="선택한 이미지의 수정 요청문을 복사해요. Codex 채팅에 붙여넣어 보내세요." onClick={() => void requestCodex(selectedAssetIds)}><Copy size={14} />Codex 수정</Button>
         <Button variant="danger" busy={task.busy} disabled={!selectedAssetIds.length} onClick={() => void removeImages(selectedAssetIds)}><Trash2 size={14} />이미지 삭제</Button>
@@ -163,6 +173,7 @@ export function AssetBoard({ project, presets, state, inspectedId, tileSize = 'm
       <div className="quick-menu-title">프리셋 {menu.presetIds.length}개 · 이미지 {menu.assetIds.length}개</div>
       {menu.presetIds.length === 1 && menu.assetIds.length === 1 && <button role="menuitem" onClick={() => { setLightboxPresetId(menu.presetIds[0]!); setMenu(null); }}><ZoomIn size={16} />이미지 크게 보기</button>}
       {menu.presetIds.length === 1 && <button role="menuitem" onClick={() => { setHistoryPresetId(menu.presetIds[0]!); setMenu(null); }}><History size={16} />이전 이미지 기록 보기</button>}
+      <button role="menuitem" disabled={task.busy || !menu.assetIds.length} onClick={() => void addToReferences(menu.assetIds)}><ImagePlus size={16} />{menu.assetIds.length > 1 ? `선택 이미지 ${menu.assetIds.length}개를 레퍼런스에 추가` : '이 이미지를 레퍼런스에 추가'}</button>
       <button role="menuitem" disabled={copying || task.busy || !menu.assetIds.length} onClick={() => void requestCodex(menu.assetIds)}><Copy size={16} />Codex에 수정 요청 복사</button>
       <button role="menuitem" disabled={task.busy || !generatable(menu.presetIds)} onClick={() => void generate(menu.presetIds)}><Play size={16} />선택 프리셋 생성·재생성</button>
       {menu.presetIds.length > 0 && !generatable(menu.presetIds) && <p className="quick-menu-hint">외형·감정 태그가 있고 활성화된 프리셋만 생성할 수 있어요.</p>}

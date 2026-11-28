@@ -135,9 +135,12 @@ export function buildDesignBrief(project: Project, settings: Settings, modules?:
   const extraModules = activeModules
     .filter(item => item.id !== BUILTIN_WORKFLOW_MODULE_ID)
     .map(item => ({ id: item.id, name: item.name, description: item.description, content: item.content }));
-  const instructions = extraModules.length
+  const stylePermissionNote = settings.allowAiStyleEdit
+    ? '\n\nStyle Permission: lockedSettings.allowAiStyleEdit is TRUE — if the user explicitly asks you to create, adjust, or save global artist/style/quality prompts, use the update_style_prompts tool (do not stuff global artist/style tags into character identity fields).'
+    : '';
+  const instructions = (extraModules.length
     ? `${baseInstructions}${baseInstructions ? '\n\n' : ''}Also follow every enabled entry in guideModules (user-authored lorebook/tag/composition guidelines) when designing appearance, poses, tags, and expressions.`
-    : baseInstructions;
+    : baseInstructions) + stylePermissionNote;
   return {
     projectId: project.id, sourceRevision: project.revision, sourceFingerprint: designSourceFingerprint(project),
     targetModel: settings.model, promptContextFingerprint: promptContextFingerprint(settings),

@@ -2,13 +2,15 @@ import { useEffect, useMemo, useState } from 'react';
 import { Check, ChevronLeft, ChevronRight, History, Play, RotateCcw, Trophy, X } from 'lucide-react';
 import type { Asset, Preset, Project } from '../shared/types';
 import { api } from './api';
+import type { RequestGenerateFn } from './App';
 import { Button, Dialog, EmptyState, ErrorNotice, useTask } from './components';
 
-export function ReviewWorldcupModal({ project, assets, initialRejectedIds, onSyncRejected, onClose, refresh }: {
+export function ReviewWorldcupModal({ project, assets, initialRejectedIds, onSyncRejected, onRequestGenerate, onClose, refresh }: {
   project: Project;
   assets: Asset[];
   initialRejectedIds: string[];
   onSyncRejected: (presetIds: string[]) => void;
+  onRequestGenerate: RequestGenerateFn;
   onClose: () => void;
   refresh: () => Promise<void>;
 }) {
@@ -87,10 +89,8 @@ export function ReviewWorldcupModal({ project, assets, initialRejectedIds, onSyn
   async function regenerateRejected() {
     const ids = [...rejected];
     if (!ids.length) return;
-    await task.run(async () => {
-      await api('/api/generate', 'POST', { projectIds: [project.id], presetIds: ids, force: true });
-      onClose();
-    });
+    onClose();
+    await onRequestGenerate({ projectIds: [project.id], presetIds: ids, force: true });
   }
 
   if (!items.length) {

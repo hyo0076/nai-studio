@@ -4,7 +4,7 @@ import path from 'node:path';
 import sharp from 'sharp';
 import { Store, id, now } from './store.js';
 import { EMOTIONS, type Project, type ProjectFolder, type Preset, type Settings, type Asset, type Job, type Reference, type ExportOptions, type Account, type StylePreset } from '../shared/types.js';
-import { settingsSchema, projectCreateSchema, projectPatchSchema, presetSchema, batchSchema, exportSchema, agentPlanSchema, setPresetSeedSchema, validateAgentTags, folderSchema, folderIdSchema, moveProjectsSchema } from './validation.js';
+import { settingsSchema, projectCreateSchema, projectPatchSchema, presetSchema, batchSchema, uiBatchSchema, addReferencesFromAssetsSchema, exportSchema, agentPlanSchema, setPresetSeedSchema, updateStylePromptsSchema, validateAgentTags, folderSchema, folderIdSchema, moveProjectsSchema } from './validation.js';
 import { fetchSubscription, generateImage, NovelAIError, isFreeEligible } from './novelai.js';
 import { parseImport } from './imports.js';
 import { createExport } from './exports.js';
@@ -90,6 +90,36 @@ export class Studio {
     if (data.references) for (const ref of data.references) { const a = this.store.get<Asset>('assets', ref.assetId); if (!a || a.projectId !== projectId) throw new StudioError('이 캐릭터에 등록한 이미지로 레퍼런스를 선택하세요.'); }
     return this.store.put('projects', { ...p, ...data, revision: p.revision + 1, updatedAt: now() });
   }
+  async addReferencesFromAssets(projectId: string, input: unknown) {
+    const data = addReferencesFromAssetsSchema.parse(input);
+    const p = this.project(projectId);
+    const uniqueIds = [...new Set(data.assetIds)];
+    if (p.references.length + uniqueIds.length > 16) throw new StudioError('참고 이미지는 캐릭터당 최대 16개까지 보관할 수 있습니다.');
+    const sources = uniqueIds.map(assetId => {
+      const a = this.store.get<Asset>('assets', assetId);
+      if (!a || a.projectId !== projectId) throw new StudioError('이 캐릭터에 속한 이미지만 레퍼런스에 추가할 수 있습니다.');
+      return a;
+    });
+    const createdAssets: Asset[] = [];
+    for (const src of sources) {
+      const bytes = await readFile(this.assetPath(src.id));
+      createdAssets.push(await this.saveAsset(projectId, null, bytes, 'reference', src.filename || 'reference.png', false));
+    }
+    const mode = data.mode ?? 'character';
+    let enabledAdded = 0;
+    const updated = this.store.transaction(() => {
+      const current = this.project(projectId);
+      let activeCount = current.references.filter(r => r.enabled).length;
+      const nextRefs = [...current.references];
+      for (const refAsset of createdAssets) {
+        const enabled = activeCount < 8;
+        if (enabled) { activeCount++; enabledAdded++; }
+        nextRefs.push({ assetId: refAsset.id, enabled, strength: 1, fidelity: 1, mode });
+      }
+      return this.store.put('projects', { ...current, references: nextRefs, revision: current.revision + 1, updatedAt: now() });
+    });
+    return { project: updated, added: createdAssets.length, enabledAdded };
+  }
   deleteProject(projectId: string) {
     this.project(projectId);
     for (const j of this.store.list<Job>('jobs')) if (j.projectId === projectId && ['queued','waiting','running'].includes(j.status)) this.cancelJob(j.id);
@@ -170,6 +200,35 @@ export class Studio {
       return preset;
     });
   }
+  updateStylePromptsByAgent(input: unknown) {
+    const data = updateStylePromptsSchema.parse(input);
+    if (!this.store.settings.allowAiStyleEdit) {
+      throw new StudioError('현재 스튜디오 설정에서 AI 화풍 수정이 잠겨 있습니다. 사용자가 [설정 → 화풍·퀄리티 → AI가 화풍·퀄리티 수정 가능하게 허용] 체크박스를 켠 뒤에만 변경할 수 있습니다.', 403);
+    }
+    const current = this.store.settings;
+    const next = this.saveSettings({
+      ...current,
+      ...(data.stylePrompt !== undefined ? { stylePrompt: data.stylePrompt } : {}),
+      ...(data.qualityPrompt !== undefined ? { qualityPrompt: data.qualityPrompt } : {}),
+      ...(data.suffixPrompt !== undefined ? { suffixPrompt: data.suffixPrompt } : {}),
+      ...(data.negativePrompt !== undefined ? { negativePrompt: data.negativePrompt } : {}),
+      ...(data.addQualityTags !== undefined ? { addQualityTags: data.addQualityTags } : {}),
+    });
+    let savedPreset: StylePreset | null = null;
+    if (data.savePresetName) {
+      const { stylePrompt, qualityPrompt, suffixPrompt, negativePrompt, ...generation } = next;
+      savedPreset = this.store.put<StylePreset>('styles', {
+        id: id(),
+        name: data.savePresetName,
+        stylePrompt,
+        qualityPrompt,
+        suffixPrompt,
+        negativePrompt,
+        generation,
+      });
+    }
+    return { settings: next, savedPreset };
+  }
   enqueueAgent(input: unknown) {
     const data = batchSchema.parse(input);
     const projects = data.projectIds ? [...new Set(data.projectIds)].map(projectId => this.project(projectId)) : this.store.list<Project>('projects');
@@ -184,7 +243,7 @@ export class Studio {
     return this.enqueue(data);
   }
   enqueue(input: unknown) {
-    const data = batchSchema.parse(input), settings = this.store.settings;
+    const data = uiBatchSchema.parse(input), settings = this.store.settings;
     if (settings.background === 'transparent' && !settings.model.startsWith('v5')) throw new StudioError('투명 생성은 V5에서 지원됩니다. 모델 또는 배경 설정을 바꿔 주세요.');
     if (settings.model.startsWith('v5') && (settings.guidance>10||settings.sampler==='ddim_v3')) throw new StudioError('V5는 Guidance 0~10을 사용하며 ddim_v3 샘플러는 지원하지 않습니다. 생성 설정을 수정해 주세요.');
     const projects = data.projectIds ? [...new Set(data.projectIds)].map(pid => this.project(pid)) : this.store.list<Project>('projects');
@@ -210,11 +269,12 @@ export class Studio {
     if (!candidates.length) return { batchId: null, queued: 0, message: '추가할 작업이 없습니다. 기존 이미지는 직접 재생성할 수 있습니다.' };
     const resolveSettings = (preset: Preset): Settings => ({ ...settings, width: preset.width ?? settings.width, height: preset.height ?? settings.height });
     for (const { preset } of candidates) { const s = resolveSettings(preset); if (s.width * s.height > 4194304) throw new StudioError(`${preset.label}: 이미지 크기는 최대 4 메가픽셀입니다.`); }
-    if (candidates.some(x => !isFreeEligible(resolveSettings(x.preset), x.refs.length > 0)) && !settings.allowAnlas) throw new StudioError('현재 해상도·스텝·레퍼런스 설정은 Anlas를 사용할 수 있습니다. 무료 조건으로 바꾸거나 설정에서 Anlas 사용을 켜 주세요.');
+    if (candidates.some(x => !isFreeEligible(resolveSettings(x.preset), false)) && !settings.allowAnlas) throw new StudioError('현재 해상도·스텝 설정은 Anlas를 사용할 수 있습니다. 무료 조건으로 바꾸거나 설정에서 Anlas 사용을 켜 주세요.');
+    if (candidates.some(x => x.refs.length > 0) && !settings.allowAnlas && !data.confirmReferenceAnlas) throw new StudioError('레퍼런스 생성에는 Anlas가 사용됩니다. 확인 후 진행하거나 설정에서 Anlas 사용을 켜 주세요.');
     const batchId = id();
     this.store.transaction(() => { for (const { p,preset,refs } of candidates) {
       if (data.force && preset.suppressed) { preset.suppressed = false; this.store.put('projects',p); }
-      const jobSettings = resolveSettings(preset);
+      const jobSettings: Settings = { ...resolveSettings(preset), ...(refs.length > 0 && data.confirmReferenceAnlas ? { allowAnlas: true } : {}) };
       this.store.put<Job>('jobs',{ id: id(), batchId, projectId:p.id,presetId:preset.id,projectName:p.name,presetLabel:preset.label,status:'queued',createdAt:now(),projectRevision:p.revision,presetRevision:preset.revision,settings:jobSettings,...composePrompt(jobSettings,p,preset),references:refs.map(r=>({...r})),seed:preset.seed ?? settings.seed ?? randomInt(0,4294967296) });
     } this.store.paused = false; });
     return { batchId, queued: candidates.length };
@@ -257,7 +317,7 @@ export class Studio {
       return { ok: true as const, deleted: targets.length };
     });
   }
-  retryJob(jobId: string) { const j = this.store.get<Job>('jobs',jobId); if (!j) throw new StudioError('작업을 찾을 수 없습니다.',404); if (['running','queued','waiting'].includes(j.status)) throw new StudioError('이미 대기 중이거나 실행 중입니다.'); return this.enqueue({projectIds:[j.projectId],presetIds:[j.presetId],force:true}); }
+  retryJob(jobId: string) { const j = this.store.get<Job>('jobs',jobId); if (!j) throw new StudioError('작업을 찾을 수 없습니다.',404); if (['running','queued','waiting'].includes(j.status)) throw new StudioError('이미 대기 중이거나 실행 중입니다.'); return this.enqueue({projectIds:[j.projectId],presetIds:[j.presetId],force:true,confirmReferenceAnlas:j.references.length>0}); }
   async checkAccount(accountId: string) {
     try { const s = await this.subscription(this.store.token(accountId)); this.store.updateAccount(accountId,{active:s.active,tier:s.tier,quota:s.quota,unavailable:s.unavailable,anlas:s.anlas,status:!s.active ? 'invalid' : s.unavailable ? 'exhausted' : 'ready',checkedAt:now(),error:undefined}); }
     catch (e) { this.store.updateAccount(accountId,{status:e instanceof NovelAIError && e.kind === 'auth' ? 'invalid' : 'error',checkedAt:now(),error:e instanceof Error ? e.message : '사용량 조회 실패'}); }

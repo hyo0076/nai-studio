@@ -18,10 +18,10 @@ const makeSeed = () => z.number().int().min(0).max(4294967295);
 export const emotionKey = makeEmotionKey();
 export const modelSchema = z.enum(['v4.5-full','v4.5-curated','v5-full','v5-curated']);
 export const settingsSchema = z.object({
-  stylePrompt: makeText(), qualityPrompt: makeText(), suffixPrompt: makeText(), negativePrompt: makeText(), addQualityTags: z.boolean(),
+  stylePrompt: makeText(), qualityPrompt: makeText(), suffixPrompt: makeText(), negativePrompt: makeText(), addQualityTags: z.boolean(), allowAiStyleEdit: z.boolean().default(false),
   model: modelSchema, framing: z.enum(['full_body','cowboy_shot','upper_body']), background: z.enum(['white','transparent']),
   width: makeDimension(), height: makeDimension(),
-  steps: z.number().int().min(1).max(50), guidance: z.number().min(0).max(20), sampler: z.enum(['k_euler','k_euler_ancestral','k_dpmpp_2m','k_dpmpp_2s_ancestral','k_dpmpp_sde','k_dpmpp_2m_sde','ddim_v3']),
+  steps: z.number().int().min(1).max(50), guidance: z.number().min(0).max(20), cfgRescale: z.number().min(0).max(1).default(0), sampler: z.enum(['k_euler','k_euler_ancestral','k_dpmpp_2m','k_dpmpp_2s_ancestral','k_dpmpp_sde','k_dpmpp_2m_sde','ddim_v3']),
   seed: makeSeed().nullable(), delayMs: z.number().int().min(1000).max(600000),
   autoSwitchAccounts: z.boolean(), minQuotaPercent: z.number().min(0).max(100), allowAnlas: z.boolean(),
   exportQuality: z.number().int().min(1).max(100), exportMaxSide: z.number().int().min(0).max(8192),
@@ -32,6 +32,8 @@ export const projectCreateSchema = z.object({ name: makeName(), exportName: make
 export const projectPatchSchema = z.object({ name: makeName().optional(), exportName: makeName().optional(), sheet: z.string().max(1000000).optional(), characterTags: makeText().optional(), characterNaturalLanguage: makeText().optional(), negativeTags: makeText().optional(), references: z.array(referenceSchema).max(16).optional() }).strict();
 export const presetSchema = z.object({ key: makeEmotionKey(), label: makeName(), prompt: makeText(), framing: makeText().optional(), width: makeDimension().nullable().optional(), height: makeDimension().nullable().optional(), seed: makeSeed().nullable().optional(), naturalLanguage: makeText().optional(), negativePrompt: makeText().optional(), enabled: z.boolean().optional(), interpretation: makeText().optional() }).strict();
 export const batchSchema = z.object({ projectIds: z.array(makeName()).max(500).optional(), presetIds: z.array(makeName()).max(10000).optional(), force: z.boolean().optional() }).strict();
+export const uiBatchSchema = z.object({ projectIds: z.array(makeName()).max(500).optional(), presetIds: z.array(makeName()).max(10000).optional(), force: z.boolean().optional(), confirmReferenceAnlas: z.boolean().optional() }).strict();
+export const addReferencesFromAssetsSchema = z.object({ assetIds: z.array(makeName()).min(1).max(16), mode: z.enum(['character','style','character&style','outfit']).optional() }).strict();
 export const exportSchema = z.object({ projectIds: z.array(makeName()).optional(), assetIds: z.array(makeName()).optional(), quality: z.number().int().min(1).max(100).optional(), maxSide: z.number().int().min(0).max(8192).optional(), folders: z.boolean().optional() }).strict();
 const forbidden = /(?:\b(?:artist|style|quality|aesthetic|masterpiece|photorealistic|watercolor|oil painting|rendering|illustration style)\b|화풍|그림체|퀄리티)/i;
 const protectedBackground = /\b(?:(?:white|black|transparent|simple|colored|colourful|colorful) background|background removal)\b/i;
@@ -61,4 +63,12 @@ export const setPresetSeedSchema = z.object({
   projectId: makeName(),
   presetKey: makeEmotionKey(),
   seed: makeSeed().optional(),
+}).strict();
+export const updateStylePromptsSchema = z.object({
+  stylePrompt: makeText().optional(),
+  qualityPrompt: makeText().optional(),
+  suffixPrompt: makeText().optional(),
+  negativePrompt: makeText().optional(),
+  addQualityTags: z.boolean().optional(),
+  savePresetName: makeName().optional(),
 }).strict();

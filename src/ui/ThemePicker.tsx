@@ -35,10 +35,9 @@ export function applyThemeToDocument(theme: ThemeId) {
   localStorage.setItem('nai-studio-theme', theme);
 }
 
-export function ThemePickerDialog({ current, onSelect, onClose }: {
+export function ThemePickerPanel({ current, onSelect }: {
   current: ThemeId;
   onSelect: (theme: ThemeId) => void;
-  onClose: () => void;
 }) {
   const lightThemes = THEMES.filter(t => t.mode === 'light');
   const darkThemes = THEMES.filter(t => t.mode === 'dark');
@@ -59,16 +58,25 @@ export function ThemePickerDialog({ current, onSelect, onClose }: {
     </button>;
   };
 
+  return <div className="settings-content">
+    <p className="section-description">클릭하는 즉시 작업실 전체 색상이 실시간으로 바뀌어요.</p>
+    <section>
+      <h3 className="theme-group-title">화사한 라이트 테마</h3>
+      <div className="theme-grid">{lightThemes.map(renderCard)}</div>
+    </section>
+    <section className="form-section">
+      <h3 className="theme-group-title">선명한 다크 테마</h3>
+      <div className="theme-grid">{darkThemes.map(renderCard)}</div>
+    </section>
+  </div>;
+}
+
+export function ThemePickerDialog({ current, onSelect, onClose }: {
+  current: ThemeId;
+  onSelect: (theme: ThemeId) => void;
+  onClose: () => void;
+}) {
   return <Dialog className="theme-dialog" title="컬러 테마 설정" subtitle="클릭하는 즉시 작업실 전체 색상이 실시간으로 바뀌어요!" onClose={onClose} footer={<Button variant="primary" onClick={onClose}>완료</Button>}>
-    <div className="stack">
-      <section>
-        <h3 className="theme-group-title">화사한 라이트 테마</h3>
-        <div className="theme-grid">{lightThemes.map(renderCard)}</div>
-      </section>
-      <section className="form-section">
-        <h3 className="theme-group-title">선명한 다크 테마</h3>
-        <div className="theme-grid">{darkThemes.map(renderCard)}</div>
-      </section>
-    </div>
+    <ThemePickerPanel current={current} onSelect={onSelect} />
   </Dialog>;
 }

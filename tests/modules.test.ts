@@ -248,14 +248,33 @@ test('studio allows V5 precise references (including outfit and strength up to 5
     studio.saveSettings({ ...store.settings, model: 'v5-full', allowAnlas: false });
     assert.throws(() => studio.enqueue({ projectIds: [p.id], presetIds: [p.presets[0]!.id] }), /Anlas/);
 
-    studio.saveSettings({ ...store.settings, model: 'v5-full', allowAnlas: true });
-    const res = studio.enqueue({ projectIds: [p.id], presetIds: [p.presets[0]!.id] });
+    // Explicit confirmReferenceAnlas allows reference generation even while global allowAnlas stays false
+    const res = studio.enqueue({ projectIds: [p.id], presetIds: [p.presets[0]!.id], confirmReferenceAnlas: true });
     assert.equal(res.queued, 1);
     await studio.tick();
     assert.equal(capturedRefs.length, 2);
     assert.equal((capturedRefs[0] as { mode: string; strength: number }).mode, 'outfit');
     assert.equal((capturedRefs[0] as { mode: string; strength: number }).strength, 2.5);
     assert.equal((capturedRefs[1] as { preferSameOutfit?: boolean }).preferSameOutfit, true);
+
+    // Right-click addReferencesFromAssets clones preset image into standalone reference asset
+    const genAsset = await studio.saveAsset(p.id, p.presets[1]!.id, png, 'generated', 'happy.png', true);
+    const added = await studio.addReferencesFromAssets(p.id, { assetIds: [genAsset.id] });
+    assert.equal(added.added, 1);
+    assert.equal(added.project.references.length, 3);
+    assert.notEqual(added.project.references[2]!.assetId, genAsset.id);
+
+    // AI style edit permission box (allowAiStyleEdit) guards updateStylePromptsByAgent
+    assert.throws(() => studio.updateStylePromptsByAgent({ stylePrompt: 'hijack' }), /잠겨 있습니다/);
+    studio.saveSettings({ ...store.settings, allowAiStyleEdit: true, cfgRescale: 0.25 });
+    const updatedStyle = studio.updateStylePromptsByAgent({
+      stylePrompt: 'artist:pastel, soft shading',
+      qualityPrompt: 'best quality',
+      savePresetName: 'AI 추천 파스텔 화풍',
+    });
+    assert.equal(updatedStyle.settings.stylePrompt, 'artist:pastel, soft shading');
+    assert.equal(updatedStyle.savedPreset?.name, 'AI 추천 파스텔 화풍');
+    assert.equal(updatedStyle.savedPreset?.generation?.cfgRescale, 0.25);
 
     store.close();
   } finally {

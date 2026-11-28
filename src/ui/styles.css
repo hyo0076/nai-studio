@@ -651,3 +651,35 @@ details[open] > summary { color: var(--color-ink); }
 .queue-clear-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .queue-clear-row select { flex: 1; min-width: 180px; min-height: 36px; padding: 6px 10px; font-size: var(--text-xs); background: var(--color-surface); }
 .queue-clear-row .button { min-height: 36px; padding: 6px 12px; font-size: var(--text-xs); }
+
+/* Reference dialog, Anlas confirm & AI style permission box */
+.topbar-btn.has-refs { border-color: var(--color-accent); background: var(--color-accent-muted); color: var(--color-accent); font-weight: 600; }
+.topbar-btn .count { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px; background: var(--color-accent); color: var(--color-accent-ink); font: 600 11px/1 var(--font-mono); }
+.reference-dialog { width: min(860px, calc(100% - 24px)); }
+.ref-dialog-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.reference-card-list { display: flex; flex-direction: column; gap: 14px; }
+.reference-card-list.dragging { outline: 2px dashed var(--color-accent); border-radius: var(--radius-md); padding: 8px; }
+.reference-card { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; padding: 14px; border: 1px solid var(--color-rule-strong); border-radius: var(--radius-md); background: var(--color-sidebar); }
+@media (min-width: 44rem) {
+  .reference-card { grid-template-columns: 160px minmax(0, 1fr); align-items: start; }
+}
+.reference-card.disabled { opacity: .65; }
+.reference-card-preview { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+.reference-card-preview a { display: flex; align-items: center; justify-content: center; width: 100%; height: 170px; background: var(--color-image-bg); border: 1px solid var(--color-rule); border-radius: var(--radius-sm); overflow: hidden; }
+.reference-card-preview img { width: 100%; height: 100%; object-fit: contain; }
+.reference-card-preview small { color: var(--color-dim); font-family: var(--font-mono); font-size: 11px; }
+.reference-missing { display: grid; place-items: center; width: 100%; height: 140px; border: 1px dashed var(--color-rule-strong); border-radius: var(--radius-sm); color: var(--color-dim); font-size: var(--text-xs); }
+.reference-card-body { display: flex; flex-direction: column; gap: 12px; }
+.reference-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ref-slider-row { display: grid; grid-template-columns: minmax(0, 1fr) 92px; align-items: center; gap: 10px; }
+.ref-asset-picker { display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--color-rule-strong); border-radius: var(--radius-md); background: var(--color-sidebar); }
+.ref-asset-picker-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 8px; max-height: 240px; overflow-y: auto; }
+.ref-picker-tile { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 6px; border: 1px solid var(--color-rule); border-radius: var(--radius-sm); background: var(--color-surface); text-align: center; }
+.ref-picker-tile:hover { border-color: var(--color-accent); background: var(--color-raised); }
+.ref-picker-tile img { width: 100%; height: 92px; object-fit: contain; background: var(--color-image-bg); border-radius: 3px; }
+.ref-picker-tile span { font-size: 11px; color: var(--color-ink); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ref-dont-ask-row { display: inline-flex; align-items: center; gap: 8px; padding: 10px 12px; border: 1px solid var(--color-rule-strong); border-radius: var(--radius-sm); background: var(--color-sidebar); cursor: pointer; font-size: var(--text-sm); }
+.ref-dont-ask-row input { width: 16px; height: 16px; accent-color: var(--color-accent); }
+.ai-style-permission-box { display: flex; flex-direction: column; gap: 10px; padding: 14px; border: 1px solid var(--color-rule-strong); border-radius: var(--radius-md); background: var(--color-sidebar); }
+.ai-style-permission-box.unlocked { border-color: var(--color-accent); background: color-mix(in oklch, var(--color-accent) 7%, var(--color-surface)); }
+.ai-style-permission-box .inline-note { margin: 0; border: 0; padding: 0; background: transparent; }

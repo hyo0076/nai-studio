@@ -61,6 +61,10 @@ test('rejects unsupported model features and invalid settings before network act
   await assert.rejects(buildPayload(input({ background: 'transparent' })), kind('invalid'));
   await assert.rejects(buildPayload(input({ model: 'v5-full', sampler: 'ddim_v3' })), kind('invalid'));
   await assert.rejects(buildPayload(input({ model: 'v5-full', guidance: 11 })), kind('invalid'));
+  await assert.rejects(buildPayload(input({ cfgRescale: 1.1 })), kind('invalid'));
+  await assert.rejects(buildPayload(input({ cfgRescale: -0.1 })), kind('invalid'));
+  const rescaled = await buildPayload(input({ model: 'v5-full', cfgRescale: 0.35 }));
+  assert.equal(rescaled.parameters.cfg_rescale, 0.35);
   await assert.rejects(buildPayload(input({ width: 833 })), kind('invalid'));
   await assert.rejects(buildPayload({ ...input(), seed: 0x100000000 }), kind('invalid'));
   await assert.rejects(buildPayload({ ...input({ model: 'v4.5-full', allowAnlas: true }), references: [{ data: png, strength: 1.5, fidelity: 1, mode: 'character' }] }), kind('invalid'));

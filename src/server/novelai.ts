@@ -130,6 +130,8 @@ function validateInput(input: PayloadInput): void {
   if (!Number.isFinite(s.guidance) || s.guidance < 0 || s.guidance > (isV5 ? 10 : 20)) {
     invalid(isV5 ? 'V5 Guidance는 0~10이어야 합니다.' : 'Guidance는 0~20이어야 합니다.');
   }
+  const cfgRescale = s.cfgRescale ?? 0;
+  if (!Number.isFinite(cfgRescale) || cfgRescale < 0 || cfgRescale > 1) invalid('CFG 스케일링은 0~1이어야 합니다.');
   if (!SAMPLERS.has(s.sampler) || (isV5 && s.sampler === 'ddim_v3')) invalid('선택한 모델에서 지원하지 않는 샘플러입니다.');
   if (s.background !== 'white' && s.background !== 'transparent') invalid('지원하지 않는 배경 설정입니다.');
   if (s.background === 'transparent' && !isV5) invalid('알파 투명 배경 생성은 V5에서 지원합니다. 모델을 직접 변경해 주세요.');
@@ -256,7 +258,7 @@ export async function buildPayload(input: PayloadInput): Promise<NovelAIPayload>
     sampler: s.sampler, noise_schedule: isV5 ? 'karras' : 'native',
     seed, n_samples: 1, image_format: 'png', negative_prompt: negativePrompt,
     qualityToggle: s.addQualityTags, // A provider metadata hint; caller composes actual quality text.
-    cfg_rescale: 0, use_coords: false, characterPrompts: [],
+    cfg_rescale: s.cfgRescale ?? 0, use_coords: false, characterPrompts: [],
     prefer_brownian: s.sampler === 'k_euler_ancestral', deliberate_euler_ancestral_bug: false,
     v4_prompt: { caption: { base_caption: prompt, char_captions: [] }, use_coords: false, use_order: true },
     v4_negative_prompt: { caption: { base_caption: negativePrompt, char_captions: [] } },
