@@ -587,7 +587,7 @@ function buildAgentTools(studio: Studio, allowQueueGeneration: boolean, mode: 'c
   const tools: ToolDef[] = [
     {
       name: 'apply_character_plan',
-      description: '캐릭터 디자인(7개 외형 블록·성격·자연어)과 모든 활성 감정 프리셋(구도·배경·해상도·태그·자연어)을 한 번에 저장',
+      description: '캐릭터 디자인(7개 외형 블록·성격·자연어)과 요청된 프리셋(부분 수정·커스텀 프리셋 추가·불필요한 기본 감정 비활성화 모두 가능)을 저장',
       parameters: inlineToolSchema(agentPlanSchema),
     },
     {

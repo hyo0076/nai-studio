@@ -84,14 +84,19 @@ test('a complete design compiles identity tags in stable order and keeps user st
   assert.equal(designStatus(result), 'ready');
 });
 
-test('partial emotion plans and disabling required slots are rejected atomically', async t => {
+test('partial emotion plans and disabling unwanted slots are allowed', async t => {
   const { studio } = await harness(t);
   const p = studio.createProject({ name: '장교', sheet: '과묵하다.' });
   const plan = mechanicalPlan(p);
-  assert.throws(() => studio.saveAgentPlan({ ...plan, presets: plan.presets.slice(0, 1) }), /빠진 감정/);
-  assert.deepEqual(studio.project(p.id), p);
-  assert.throws(() => studio.saveAgentPlan({ ...plan, presets: plan.presets.map((preset,index) => index === 0 ? { ...preset, enabled: false } : preset) }), /건너뛸/);
-  assert.deepEqual(studio.project(p.id), p);
+  const partialSaved = studio.saveAgentPlan({ ...plan, presets: plan.presets.slice(0, 1) });
+  assert.equal(partialSaved.presets[0]!.prompt, plan.presets[0]!.prompt);
+  assert.equal(designStatus(partialSaved, undefined, [partialSaved.presets[0]!.id]), 'ready');
+  const nextPlan = mechanicalPlan(partialSaved);
+  const disabledSaved = studio.saveAgentPlan({
+    ...nextPlan,
+    presets: [{ ...nextPlan.presets[0]!, enabled: false }],
+  });
+  assert.equal(disabledSaved.presets[0]!.enabled, false);
 });
 
 test('every identity block and emotion interpretation must be supplied without style overrides', async t => {

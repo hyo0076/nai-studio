@@ -422,12 +422,6 @@ export class Studio {
     return this.store.transaction(() => {
       const project = this.project(plan.projectId);
       if (project.revision !== plan.sourceRevision || designSourceFingerprint(project) !== plan.sourceFingerprint) throw new StudioError('설계 중 시트나 프리셋이 수정되었습니다. 최신 캐릭터 설계 자료를 다시 읽고 반영하세요.',409);
-      const missing = project.presets.filter(preset => preset.enabled && !keys.has(preset.key));
-      if (missing.length) throw new StudioError(`활성 감정 프리셋 전체를 설계하세요. 빠진 감정: ${missing.map(preset => preset.key).join(', ')}`);
-      for (const spec of plan.presets) {
-        const existing = project.presets.find(preset => preset.key === spec.key);
-        if (existing?.enabled && spec.enabled === false) throw new StudioError(`${existing.label}: 활성 감정을 끄는 방식으로 설계를 건너뛸 수 없습니다.`);
-      }
       this.recordSnapshot(project, 'ai-plan', `AI 디자인 적용 전 (rev ${project.revision})`);
       const timestamp = now();
       project.characterTags = characterTags;
@@ -491,9 +485,9 @@ export class Studio {
     const projects = data.projectIds ? [...new Set(data.projectIds)].map(projectId => this.project(projectId)) : this.store.list<Project>('projects');
     for (const project of projects) {
       const projectSettings = this.resolveProjectSettings(project);
-      const status = designStatus(project, projectSettings.model);
-      if (status === 'missing') throw new StudioError(`${project.name}: 시트를 읽고 캐릭터 디자인과 모든 활성 감정 프리셋을 설계한 뒤 생성하세요.`);
-      if (status === 'outdated') throw new StudioError(`${project.name}: 시트가 바뀌었거나 아직 해석하지 않은 감정, 모델·프롬프트 작성 기준 변경이 있습니다. 최신 자료로 디자인을 보완한 뒤 생성하세요.`);
+      const status = designStatus(project, projectSettings.model, data.presetIds);
+      if (status === 'missing') throw new StudioError(`${project.name}: 시트를 읽고 캐릭터 디자인과 생성할 프리셋을 설계한 뒤 생성하세요.`);
+      if (status === 'outdated') throw new StudioError(`${project.name}: 시트가 바뀌었거나 아직 해석하지 않은 감정·프리셋, 모델·프롬프트 작성 기준 변경이 있습니다. 최신 자료로 디자인을 보완한 뒤 생성하세요.`);
       for (const preset of project.presets.filter(preset => preset.enabled && (!data.presetIds || data.presetIds.includes(preset.id)))) {
         if (!preset.interpretation?.trim() || !preset.prompt.trim()) throw new StudioError(`${project.name} · ${preset.label}: 성격에 맞는 감정 해석과 프롬프트를 먼저 작성하세요.`);
       }

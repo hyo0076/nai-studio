@@ -13,12 +13,15 @@ export function compileCharacterTags(design: CharacterDesignInput): string {
 }
 
 /** Saved design metadata is provenance, not a score of creative or image quality. */
-export function designStatus(project: Project, model?: Model): 'missing' | 'outdated' | 'ready' {
+export function designStatus(project: Project, model?: Model, presetIds?: string[]): 'missing' | 'outdated' | 'ready' {
   if (!project.design || project.design.version !== 1) return 'missing';
   if (project.design.promptPolicyVersion !== 1 || !project.design.promptModel || (model && project.design.promptModel !== model)) return 'outdated';
   if (project.design.sourceSheetHash !== sourceSheetHash(project.sheet)) return 'outdated';
-  if (project.design.promptModel.startsWith('v5') && (!project.characterNaturalLanguage?.trim() || project.presets.some(preset => preset.enabled && !preset.naturalLanguage?.trim()))) return 'outdated';
-  return project.presets.filter(preset => preset.enabled).every(preset => preset.prompt.trim() && preset.interpretation?.trim()) ? 'ready' : 'outdated';
+  const targetPresets = presetIds?.length
+    ? project.presets.filter(preset => preset.enabled && presetIds.includes(preset.id))
+    : project.presets.filter(preset => preset.enabled);
+  if (project.design.promptModel.startsWith('v5') && (!project.characterNaturalLanguage?.trim() || targetPresets.some(preset => !preset.naturalLanguage?.trim()))) return 'outdated';
+  return targetPresets.every(preset => preset.prompt.trim() && preset.interpretation?.trim()) ? 'ready' : 'outdated';
 }
 
 /** Generation context that changes how the agent must write the prompt. */
