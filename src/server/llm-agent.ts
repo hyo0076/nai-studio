@@ -116,6 +116,7 @@ interface ProviderToolCall {
 interface ProviderTurnResult {
   text: string;
   toolCalls: ProviderToolCall[];
+  finishReason?: string;
   usage: { inputTokens: number; outputTokens: number; totalTokens: number };
   rawAssistantMessage: unknown;
 }
@@ -246,10 +247,11 @@ async function callProviderTurn(
       throw new ProviderHttpError(res.status, `API 오류 (${res.status}): ${sanitizeMessage(errText || res.statusText, apiKey)}`);
     }
     const json = await res.json() as {
-      choices?: Array<{ message?: { role?: string; content?: string | Array<{ text?: string }>; tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }> } }>;
+      choices?: Array<{ finish_reason?: string; message?: { role?: string; content?: string | Array<{ text?: string }>; tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }> } }>;
       usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
     };
-    const msg = json.choices?.[0]?.message;
+    const choice = json.choices?.[0];
+    const msg = choice?.message;
     if (!msg) throw new Error('API 응답에 메시지가 비어 있습니다.');
     const text = typeof msg.content === 'string'
       ? msg.content
@@ -265,6 +267,7 @@ async function callProviderTurn(
     return {
       text,
       toolCalls,
+      finishReason: choice?.finish_reason,
       usage: { inputTokens, outputTokens, totalTokens },
       rawAssistantMessage: { role: 'assistant', content: text || null, ...(msg.tool_calls?.length ? { tool_calls: msg.tool_calls } : {}) },
     };
@@ -313,11 +316,15 @@ async function callProviderTurn(
       throw new ProviderHttpError(res.status, `Gemini API 오류 (${res.status}): ${sanitizeMessage(errText || res.statusText, apiKey)}`);
     }
     const json = await res.json() as {
-      candidates?: Array<{ content?: { role?: string; parts?: Array<{ text?: string; functionCall?: { name?: string; args?: Record<string, unknown> } }> } }>;
+      candidates?: Array<{ finishReason?: string; content?: { role?: string; parts?: Array<{ text?: string; functionCall?: { name?: string; args?: Record<string, unknown> } }> } }>;
       usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number };
     };
-    const content = json.candidates?.[0]?.content;
-    if (!content) throw new Error('Gemini API 응답에 후보 콘텐츠가 없습니다.');
+    const cand = json.candidates?.[0];
+    const content = cand?.content;
+    if (!content) {
+      if (cand?.finishReason) throw new Error(`Gemini API가 응답을 중단했습니다 (사유: ${cand.finishReason}).`);
+      throw new Error('Gemini API 응답에 후보 콘텐츠가 없습니다.');
+    }
     const parts = content.parts ?? [];
     const text = parts.filter(p => typeof p.text === 'string').map(p => p.text!).join('\n');
     const toolCalls: ProviderToolCall[] = parts
@@ -329,6 +336,7 @@ async function callProviderTurn(
     return {
       text,
       toolCalls,
+      finishReason: cand?.finishReason,
       usage: { inputTokens, outputTokens, totalTokens },
       rawAssistantMessage: { role: 'model', parts },
     };
@@ -364,6 +372,7 @@ async function callProviderTurn(
     throw new ProviderHttpError(res.status, `Anthropic API 오류 (${res.status}): ${sanitizeMessage(errText || res.statusText, apiKey)}`);
   }
   const json = await res.json() as {
+    stop_reason?: string;
     content?: Array<{ type?: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }>;
     usage?: { input_tokens?: number; output_tokens?: number };
   };
@@ -377,6 +386,7 @@ async function callProviderTurn(
   return {
     text,
     toolCalls,
+    finishReason: json.stop_reason,
     usage: { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens },
     rawAssistantMessage: { role: 'assistant', content: blocks },
   };
@@ -410,11 +420,11 @@ function buildStructuredMessagesWithRisu(
   studio: Studio,
   baseSystemPrompt: string,
   conversation: Array<{ role: 'user' | 'assistant'; content: string }>,
-): { systemPrompt: string; messages: unknown[] } {
+): { systemPrompt: string; messages: unknown[]; afterChatMessages: RisuStructuredMessage[] } {
   const activeRisu = studio.store.getActiveRisuPreset();
   const risu = activeRisu ? renderRisuPresetMessages(activeRisu) : null;
   const before: RisuStructuredMessage[] = risu ? [...risu.beforeChat] : [];
-  const after: RisuStructuredMessage[] = risu ? [...risu.afterChat] : [];
+  const afterChatMessages: RisuStructuredMessage[] = risu ? [...risu.afterChat] : [];
 
   // Pull leading system blocks into top systemPrompt for Gemini/Anthropic (and keep remaining exact roles)
   const leadingSystems: string[] = [];
@@ -430,13 +440,13 @@ function buildStructuredMessagesWithRisu(
   const combined: RisuStructuredMessage[] = [
     ...before,
     ...conversation.map(m => ({ role: m.role, content: m.content })),
-    ...after,
   ];
 
   if (provider === 'openai-compatible') {
     return {
       systemPrompt,
       messages: combined.map(m => ({ role: m.role, content: m.content })),
+      afterChatMessages,
     };
   }
 
@@ -459,12 +469,49 @@ function buildStructuredMessagesWithRisu(
     return {
       systemPrompt,
       messages: mapped.map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] })),
+      afterChatMessages,
     };
   }
   return {
     systemPrompt,
     messages: mapped.map(m => ({ role: m.role, content: m.content })),
+    afterChatMessages,
   };
+}
+
+/**
+ * Attach RisuAI `afterChat` blocks to the end of EVERY outgoing turn WITHOUT mutating `messages[]`,
+ * so post-history directives stay pinned at the tail (just like RisuAI) while incurring zero history duplication!
+ */
+function attachAfterChatForTurn(provider: LlmProviderKind, messages: unknown[], afterChatMessages: RisuStructuredMessage[]): unknown[] {
+  if (!afterChatMessages.length) return messages;
+  if (provider === 'openai-compatible') {
+    return [...messages, ...afterChatMessages.map(m => ({ role: m.role, content: m.content }))];
+  }
+  const tailText = afterChatMessages.map(m => m.content).join('\n\n');
+  if (provider === 'gemini') {
+    const last = messages[messages.length - 1] as { role?: string; parts?: unknown[] } | undefined;
+    if (last && last.role === 'user' && Array.isArray(last.parts)) {
+      return [...messages.slice(0, -1), { role: 'user', parts: [...last.parts, { text: tailText }] }];
+    }
+    return [...messages, { role: 'user', parts: [{ text: tailText }] }];
+  }
+  // anthropic
+  const last = messages[messages.length - 1] as { role?: string; content?: unknown } | undefined;
+  if (last && last.role === 'user') {
+    if (typeof last.content === 'string') {
+      return [...messages.slice(0, -1), { role: 'user', content: `${last.content}\n\n${tailText}` }];
+    }
+    if (Array.isArray(last.content)) {
+      return [...messages.slice(0, -1), { role: 'user', content: [...last.content, { type: 'text', text: tailText }] }];
+    }
+  }
+  return [...messages, { role: 'user', content: tailText }];
+}
+
+function isAbnormalFinishReason(reason?: string): boolean {
+  if (!reason) return false;
+  return !['stop', 'end_turn', 'tool_calls', 'tool_use'].includes(reason.toLowerCase());
 }
 
 function buildCompactBriefForAgent(studio: Studio, project: Project) {
@@ -976,7 +1023,7 @@ export class LlmAgentManager {
       const baseSystemPrompt = buildChatSystemPrompt(studio, { folderId: state.folderId, projectId: state.projectId });
       const tools = buildAgentTools(studio, state.allowQueueGeneration, 'chat');
       const history = state.messages ?? [{ role: 'user' as const, content: state.instruction, at: state.startedAt }];
-      const { systemPrompt, messages } = buildStructuredMessagesWithRisu(
+      const { systemPrompt, messages, afterChatMessages } = buildStructuredMessagesWithRisu(
         profile.provider,
         studio,
         baseSystemPrompt,
@@ -984,6 +1031,9 @@ export class LlmAgentManager {
       );
 
       let finalReply = '';
+      let lastFinishReason: string | undefined;
+      let nudgedAfterEmpty = false;
+      let executedAnyTool = false;
       const maxTurns = profile.maxTurns;
       // Track heavy tool-result message slots so older briefs are automatically compacted to prevent token snowballing
       const heavyToolRefs: Array<{ compact: () => void }> = [];
@@ -995,14 +1045,32 @@ export class LlmAgentManager {
 
       for (let turn = 1; turn <= maxTurns; turn++) {
         if (signal.aborted) throw new Error('작업이 중단되었습니다.');
-        const res = await this.callTurnWithSleepRetry(studio, profile, apiKey, undefined, systemPrompt, messages, tools, state, signal);
+        const turnMessages = attachAfterChatForTurn(profile.provider, messages, afterChatMessages);
+        const res = await this.callTurnWithSleepRetry(studio, profile, apiKey, undefined, systemPrompt, turnMessages, tools, state, signal);
+        lastFinishReason = res.finishReason;
         state.usage.inputTokens += res.usage.inputTokens;
         state.usage.outputTokens += res.usage.outputTokens;
         state.usage.totalTokens += res.usage.totalTokens;
         messages.push(res.rawAssistantMessage);
 
         if (res.text.trim()) finalReply = res.text.trim();
-        if (!res.toolCalls.length) break;
+        if (!res.toolCalls.length) {
+          if (isAbnormalFinishReason(res.finishReason)) {
+            this.pushStep(state, { kind: 'error', summary: `모델 응답 중단 (finish_reason: ${res.finishReason})` });
+            break;
+          }
+          // If model stopped with empty text right after a tool call, nudge once (~15 tokens) so it completes the task instead of stopping silently
+          if (!res.text.trim() && executedAnyTool && !nudgedAfterEmpty && turn < maxTurns) {
+            nudgedAfterEmpty = true;
+            this.pushStep(state, { kind: 'info', summary: '도구 조회 후 빈 응답이 와서 1회 자동 이어서 진행해요…' });
+            const nudge = '도구 결과를 확인했습니다. 요청받은 다음 단계(예: apply_character_plan 저장 또는 결과 답변)를 이어서 진행해 주세요.';
+            if (profile.provider === 'gemini') messages.push({ role: 'user', parts: [{ text: nudge }] });
+            else messages.push({ role: 'user', content: nudge });
+            continue;
+          }
+          break;
+        }
+        executedAnyTool = true;
 
         const geminiResponses: unknown[] = [];
         const anthropicResponses: unknown[] = [];
@@ -1042,11 +1110,14 @@ export class LlmAgentManager {
       if (signal.aborted) {
         state.status = 'cancelled';
       } else {
-        const replyText = finalReply || '요청하신 작업을 마쳤어요.';
+        const replyText = finalReply || (isAbnormalFinishReason(lastFinishReason)
+          ? `모델이 응답을 중단했습니다 (사유: ${lastFinishReason}).`
+          : '모델이 추가 텍스트 응답 없이 종료했습니다.');
         state.reply = replyText;
         state.messages = [...(state.messages ?? []), { role: 'assistant', content: replyText, at: now() }];
-        state.status = 'completed';
-        this.pushStep(state, { kind: 'assistant', summary: replyText.slice(0, 140) });
+        state.status = isAbnormalFinishReason(lastFinishReason) && !finalReply ? 'failed' : 'completed';
+        if (state.status === 'failed') state.error = replyText;
+        this.pushStep(state, { kind: state.status === 'failed' ? 'error' : 'assistant', summary: replyText.slice(0, 140) });
       }
     } catch (error) {
       if (signal.aborted) {
@@ -1196,7 +1267,7 @@ export class LlmAgentManager {
     const { systemPrompt: baseSystemPrompt, compactBrief } = buildCompactBriefForAgent(studio, freshProject);
     const tools = buildAgentTools(studio, allowQueueGeneration);
     const userText = `사용자 지시:\n${instruction}\n\n대상 캐릭터 작업 브리프(JSON):\n${JSON.stringify(compactBrief)}`;
-    const { systemPrompt, messages } = buildStructuredMessagesWithRisu(
+    const { systemPrompt, messages, afterChatMessages } = buildStructuredMessagesWithRisu(
       profile.provider,
       studio,
       baseSystemPrompt,
@@ -1206,7 +1277,8 @@ export class LlmAgentManager {
     let finalReply = '';
     for (let turn = 1; turn <= profile.maxTurns; turn++) {
       if (signal.aborted) throw new Error('작업이 중단되었습니다.');
-      const res = await this.callTurnWithSleepRetry(studio, profile, apiKey, project, systemPrompt, messages, tools, state, signal);
+      const turnMessages = attachAfterChatForTurn(profile.provider, messages, afterChatMessages);
+      const res = await this.callTurnWithSleepRetry(studio, profile, apiKey, project, systemPrompt, turnMessages, tools, state, signal);
       state.usage.inputTokens += res.usage.inputTokens;
       state.usage.outputTokens += res.usage.outputTokens;
       state.usage.totalTokens += res.usage.totalTokens;
