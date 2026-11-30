@@ -69,14 +69,15 @@ test('RisuAI preset HTTP import, variable toggle update, preview, and injection 
   try {
     const { csrfToken } = await (await origFetch(`${baseUrl}/api/session`)).json() as { csrfToken: string };
 
-    // 1. Test JSON preset import + variable toggle + live preview
+    // 1. Test JSON preset import with beforeChat & afterChat roles + variable toggle + live preview
     const samplePresetJson = JSON.stringify({
       name: '테스트 리스 프리셋',
       customPromptTemplateToggle: 'style=스타일=select=달달,시리어스\nstrict=엄격모드\n',
       promptTemplate: [
         { type: 'plain', role: 'system', name: '스타일', text: '{{#if_pure {{? {{getglobalvar::toggle_style}} == 0}}}}SWEET_MODE{{/if}}{{#if_pure {{? {{getglobalvar::toggle_style}} == 1}}}}SERIOUS_MODE{{/if}}' },
-        { type: 'plain', role: 'system', name: '엄격', text: '{{#if {{equal::{{getglobalvar::toggle_strict}}::1}}}}STRICT_ON{{/if}}' },
+        { type: 'plain', role: 'assistant', name: '사전응답', text: 'ASSISTANT_PRE_BLOCK' },
         { type: 'chat', name: '과거 챗' },
+        { type: 'plain', role: 'user', name: '후위지시', text: '{{#if {{equal::{{getglobalvar::toggle_strict}}::1}}}}STRICT_POST_CHAT{{/if}}' },
       ],
     });
     const form = new FormData();
@@ -101,19 +102,19 @@ test('RisuAI preset HTTP import, variable toggle update, preview, and injection 
 
     const preview = await (await origFetch(`${baseUrl}/api/llm/risu-presets/${created.id}/preview`)).json() as { rendered: string; activeBlockCount: number };
     assert.ok(preview.rendered.includes('SERIOUS_MODE'));
-    assert.ok(preview.rendered.includes('STRICT_ON'));
+    assert.ok(preview.rendered.includes('STRICT_POST_CHAT'));
     assert.equal(preview.rendered.includes('SWEET_MODE'), false);
 
-    // 2. Verify active Risu preset is automatically prepended into built-in agent system prompt
+    // 2. Verify active Risu preset preserves exact roles & beforeChat/afterChat positions AND official API params
     const profile = store.addLlmProfile({
       name: 'MockLLM', provider: 'openai-compatible', baseUrl: 'https://mock.risup.local/v1', model: 'gpt-risup', apiKey: 'sk-risup-1234',
+      topP: 0.95, maxTokens: 4096, frequencyPenalty: 0.2, presencePenalty: 0.1,
     });
-    let capturedSystem = '';
+    let capturedBody: { messages?: Array<{ role: string; content: string }>; top_p?: number; max_tokens?: number; frequency_penalty?: number; presence_penalty?: number } = {};
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       if (url.startsWith(baseUrl)) return origFetch(input, init);
-      const body = JSON.parse(String(init?.body ?? '{}')) as { messages: Array<{ role: string; content: string }> };
-      capturedSystem = body.messages[0]?.content ?? '';
+      capturedBody = JSON.parse(String(init?.body ?? '{}'));
       return new Response(JSON.stringify({
         choices: [{ message: { role: 'assistant', content: '리스 프리셋 확인 완료!' } }],
         usage: { prompt_tokens: 50, completion_tokens: 15, total_tokens: 65 },
@@ -133,8 +134,49 @@ test('RisuAI preset HTTP import, variable toggle update, preview, and injection 
       finished = await (await origFetch(`${baseUrl}/api/llm/runs/${started.id}`)).json() as LlmRunState;
     }
     assert.equal(finished.status, 'completed');
-    assert.ok(capturedSystem.includes('SERIOUS_MODE'));
-    assert.ok(capturedSystem.includes('STRICT_ON'));
+    const msgs = capturedBody.messages ?? [];
+    // Order: [0]=studio system, [1]=risu system(SERIOUS_MODE), [2]=risu assistant(ASSISTANT_PRE_BLOCK), [3]=user('안녕'), [4]=risu afterChat user(STRICT_POST_CHAT)
+    assert.ok(msgs.some(m => m.role === 'system' && m.content.includes('SERIOUS_MODE')));
+    assert.ok(msgs.some(m => m.role === 'assistant' && m.content.includes('ASSISTANT_PRE_BLOCK')));
+    const userIdx = msgs.findIndex(m => m.role === 'user' && m.content === '안녕');
+    const postIdx = msgs.findIndex(m => m.role === 'user' && m.content.includes('STRICT_POST_CHAT'));
+    assert.ok(userIdx > 0 && postIdx > userIdx, 'afterChat block must appear after conversation user message');
+    assert.equal(capturedBody.top_p, 0.95);
+    assert.equal(capturedBody.max_tokens, 4096);
+    assert.equal(capturedBody.frequency_penalty, 0.2);
+    assert.equal(capturedBody.presence_penalty, 0.1);
+
+    // 2b. Verify Gemini official safetySettings + topP + maxOutputTokens
+    const gemProfile = store.addLlmProfile({
+      name: 'MockGemini', provider: 'gemini', baseUrl: 'https://mock.gem.local/v1beta', model: 'gemini-2.5-pro', apiKey: 'AIza-gem-1234',
+      topP: 0.9, maxTokens: 8192, geminiSafetyThreshold: 'BLOCK_ONLY_HIGH',
+    });
+    let capturedGemBody: { generationConfig?: { topP?: number; maxOutputTokens?: number }; safetySettings?: Array<{ category: string; threshold: string }> } = {};
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith(baseUrl)) return origFetch(input, init);
+      capturedGemBody = JSON.parse(String(init?.body ?? '{}'));
+      return new Response(JSON.stringify({
+        candidates: [{ content: { role: 'model', parts: [{ text: 'Gemini OK' }] } }],
+        usageMetadata: { promptTokenCount: 40, candidatesTokenCount: 10, totalTokenCount: 50 },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    const gemStart = await (await origFetch(`${baseUrl}/api/llm/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ profileId: gemProfile.id, mode: 'chat', instruction: '제미나이 확인' }),
+    })).json() as LlmRunState;
+    let gemDone = gemStart;
+    for (let i = 0; i < 40 && gemDone.status === 'running'; i++) {
+      await new Promise(r => setTimeout(r, 25));
+      gemDone = await (await origFetch(`${baseUrl}/api/llm/runs/${gemStart.id}`)).json() as LlmRunState;
+    }
+    assert.equal(gemDone.status, 'completed');
+    assert.equal(capturedGemBody.generationConfig?.topP, 0.9);
+    assert.equal(capturedGemBody.generationConfig?.maxOutputTokens, 8192);
+    assert.equal(capturedGemBody.safetySettings?.length, 4);
+    assert.equal(capturedGemBody.safetySettings?.[0]?.threshold, 'BLOCK_ONLY_HIGH');
 
     // 3. Also verify real .risup binary file if present locally
     const realRisup = 'c:\\Users\\di007\\Downloads\\바드 프롬프트 젬4 1.1.risup';

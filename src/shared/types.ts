@@ -49,6 +49,7 @@ export interface ProjectSnapshot {
 export type LlmProviderKind = 'openai-compatible' | 'gemini' | 'anthropic';
 export type LlmServiceTier = 'auto' | 'flex';
 export type LlmReasoningEffort = 'default' | 'none' | 'low' | 'medium' | 'high';
+export type GeminiSafetyThreshold = 'default' | 'BLOCK_MEDIUM_AND_ABOVE' | 'BLOCK_ONLY_HIGH' | 'BLOCK_NONE' | 'OFF';
 export interface LlmProfile {
   id: string;
   name: string;
@@ -59,7 +60,12 @@ export interface LlmProfile {
   maxTurns: number;
   serviceTier?: LlmServiceTier;
   temperature?: number | null;
+  topP?: number | null;
+  maxTokens?: number | null;
+  frequencyPenalty?: number | null;
+  presencePenalty?: number | null;
   reasoningEffort?: LlmReasoningEffort;
+  geminiSafetyThreshold?: GeminiSafetyThreshold;
   isDefault: boolean;
   createdAt: string;
   updatedAt: string;

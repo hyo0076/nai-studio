@@ -526,23 +526,79 @@ export function evaluateCbs(
   return processText(template, 0).replace(/\n{3,}/g, '\n\n').trim();
 }
 
+export interface RisuStructuredMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+
+function normalizeBlockRole(raw?: string): 'system' | 'user' | 'assistant' {
+  const r = (raw ?? '').toLowerCase();
+  if (r === 'user') return 'user';
+  if (r === 'assistant' || r === 'bot' || r === 'model' || r === 'char') return 'assistant';
+  return 'system';
+}
+
+function mergeAdjacentMessages(items: RisuStructuredMessage[]): RisuStructuredMessage[] {
+  const out: RisuStructuredMessage[] = [];
+  for (const item of items) {
+    const content = item.content.trim();
+    if (!content) continue;
+    const prev = out[out.length - 1];
+    if (prev && prev.role === item.role) {
+      prev.content = `${prev.content}\n\n${content}`;
+    } else {
+      out.push({ role: item.role, content });
+    }
+  }
+  return out;
+}
+
+/**
+ * Render a RisuAI preset preserving each block's exact role (system/user/assistant)
+ * and exact placement relative to the `chat` placeholder (beforeChat vs afterChat),
+ * closely matching RisuAI's native multi-message prompt template layout.
+ */
+export function renderRisuPresetMessages(
+  preset: RisuPromptPreset,
+  ctx: { char?: string; user?: string; userInput?: string } = {},
+) {
+  const rawBefore: RisuStructuredMessage[] = [];
+  const rawAfter: RisuStructuredMessage[] = [];
+  let seenChat = false;
+  let activeBlockCount = 0;
+  let totalBlockCount = 0;
+
+  for (const block of preset.blocks) {
+    if (block.type === 'chat') {
+      seenChat = true;
+      continue;
+    }
+    if (block.type !== 'plain' || !block.text?.trim()) continue;
+    totalBlockCount++;
+    const evaluated = evaluateCbs(block.text, preset.variables, ctx);
+    if (!evaluated) continue;
+    activeBlockCount++;
+    const entry: RisuStructuredMessage = { role: normalizeBlockRole(block.role), content: evaluated };
+    if (seenChat) rawAfter.push(entry);
+    else rawBefore.push(entry);
+  }
+
+  const beforeChat = mergeAdjacentMessages(rawBefore);
+  const afterChat = mergeAdjacentMessages(rawAfter);
+  const rendered = [...beforeChat, ...afterChat].map(m => `[${m.role}]\n${m.content}`).join('\n\n');
+  return {
+    beforeChat,
+    afterChat,
+    rendered,
+    activeBlockCount,
+    totalBlockCount,
+    charCount: rendered.length,
+  };
+}
+
 export function renderRisuPresetPrompt(
   preset: RisuPromptPreset,
   ctx: { char?: string; user?: string; userInput?: string } = {},
 ) {
-  const renderedBlocks: string[] = [];
-  let plainTotal = 0;
-  for (const block of preset.blocks) {
-    if (block.type !== 'plain' || !block.text?.trim()) continue;
-    plainTotal++;
-    const evaluated = evaluateCbs(block.text, preset.variables, ctx);
-    if (evaluated) renderedBlocks.push(evaluated);
-  }
-  const rendered = renderedBlocks.join('\n\n');
-  return {
-    rendered,
-    activeBlockCount: renderedBlocks.length,
-    totalBlockCount: plainTotal,
-    charCount: rendered.length,
-  };
+  return renderRisuPresetMessages(preset, ctx);
 }

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { GuideModule, Job, LlmProfile, LlmProviderKind, LlmReasoningEffort, LlmRunState, LlmRunStep, LlmServiceTier, Project } from '../shared/types.js';
+import type { GeminiSafetyThreshold, GuideModule, Job, LlmProfile, LlmProviderKind, LlmReasoningEffort, LlmRunState, LlmRunStep, LlmServiceTier, Project } from '../shared/types.js';
 import { Studio, StudioError } from './studio.js';
 import { id, now } from './store.js';
 import { buildDesignBrief, DESIGN_WORKFLOW } from './design-workflow.js';
@@ -7,11 +7,15 @@ import { inlineToolSchema, mcpFolderId } from './mcp-schema.js';
 import { agentPlanSchema, batchSchema, exportSchema, folderListSchema, folderSchema, moveProjectsSchema, projectCreateSchema, readModuleSchema, setPresetSeedSchema, updateStylePromptsSchema, validateAgentTags } from './validation.js';
 import { lookupPromptTags, tagLookupSchema } from './tag-lookup.js';
 import { inspectPromptPlan } from './prompt-policy.js';
-import { renderRisuPresetPrompt } from './risup.js';
+import { renderRisuPresetMessages, type RisuStructuredMessage } from './risup.js';
 
 const serviceTierSchema = z.enum(['auto', 'flex']);
 const reasoningEffortSchema = z.enum(['default', 'none', 'low', 'medium', 'high']);
+const geminiSafetyThresholdSchema = z.enum(['default', 'BLOCK_MEDIUM_AND_ABOVE', 'BLOCK_ONLY_HIGH', 'BLOCK_NONE', 'OFF']);
 const temperatureSchema = z.number().min(0).max(2).nullable();
+const topPSchema = z.number().min(0).max(1).nullable();
+const maxTokensSchema = z.number().int().min(256).max(65536).nullable();
+const penaltySchema = z.number().min(-2).max(2).nullable();
 
 export const llmProfileCreateSchema = z.object({
   name: z.string().trim().min(1).max(120),
@@ -24,7 +28,12 @@ export const llmProfileCreateSchema = z.object({
   maxTurns: z.number().int().min(1).max(20).optional(),
   serviceTier: serviceTierSchema.optional(),
   temperature: temperatureSchema.optional(),
+  topP: topPSchema.optional(),
+  maxTokens: maxTokensSchema.optional(),
+  frequencyPenalty: penaltySchema.optional(),
+  presencePenalty: penaltySchema.optional(),
   reasoningEffort: reasoningEffortSchema.optional(),
+  geminiSafetyThreshold: geminiSafetyThresholdSchema.optional(),
   isDefault: z.boolean().optional(),
 }).strict();
 
@@ -39,7 +48,12 @@ export const llmProfilePatchSchema = z.object({
   maxTurns: z.number().int().min(1).max(20).optional(),
   serviceTier: serviceTierSchema.optional(),
   temperature: temperatureSchema.optional(),
+  topP: topPSchema.optional(),
+  maxTokens: maxTokensSchema.optional(),
+  frequencyPenalty: penaltySchema.optional(),
+  presencePenalty: penaltySchema.optional(),
   reasoningEffort: reasoningEffortSchema.optional(),
+  geminiSafetyThreshold: geminiSafetyThresholdSchema.optional(),
   isDefault: z.boolean().optional(),
 }).strict();
 
@@ -54,7 +68,12 @@ export const llmRunStartSchema = z.object({
   concurrency: z.number().int().min(1).max(4).optional(),
   serviceTier: serviceTierSchema.optional(),
   temperature: temperatureSchema.optional(),
+  topP: topPSchema.optional(),
+  maxTokens: maxTokensSchema.optional(),
+  frequencyPenalty: penaltySchema.optional(),
+  presencePenalty: penaltySchema.optional(),
   reasoningEffort: reasoningEffortSchema.optional(),
+  geminiSafetyThreshold: geminiSafetyThresholdSchema.optional(),
 }).strict();
 
 export const llmRunMessageSchema = z.object({
@@ -63,13 +82,23 @@ export const llmRunMessageSchema = z.object({
   allowQueueGeneration: z.boolean().optional(),
   serviceTier: serviceTierSchema.optional(),
   temperature: temperatureSchema.optional(),
+  topP: topPSchema.optional(),
+  maxTokens: maxTokensSchema.optional(),
+  frequencyPenalty: penaltySchema.optional(),
+  presencePenalty: penaltySchema.optional(),
   reasoningEffort: reasoningEffortSchema.optional(),
+  geminiSafetyThreshold: geminiSafetyThresholdSchema.optional(),
 }).strict();
 
 interface TurnTuningOptions {
   serviceTier?: LlmServiceTier;
   temperature?: number | null;
+  topP?: number | null;
+  maxTokens?: number | null;
+  frequencyPenalty?: number | null;
+  presencePenalty?: number | null;
   reasoningEffort?: LlmReasoningEffort;
+  geminiSafetyThreshold?: GeminiSafetyThreshold;
 }
 
 interface ToolDef {
@@ -179,7 +208,12 @@ async function callProviderTurn(
   const timeoutSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
   const root = baseUrl.replace(/\/+$/, '');
   const temp = tuning.temperature !== undefined && tuning.temperature !== null ? tuning.temperature : undefined;
+  const topP = tuning.topP !== undefined && tuning.topP !== null ? tuning.topP : undefined;
+  const maxTokens = tuning.maxTokens !== undefined && tuning.maxTokens !== null ? tuning.maxTokens : undefined;
+  const freqPen = tuning.frequencyPenalty !== undefined && tuning.frequencyPenalty !== null ? tuning.frequencyPenalty : undefined;
+  const presPen = tuning.presencePenalty !== undefined && tuning.presencePenalty !== null ? tuning.presencePenalty : undefined;
   const effort = tuning.reasoningEffort && tuning.reasoningEffort !== 'default' ? tuning.reasoningEffort : undefined;
+  const safetyThreshold = tuning.geminiSafetyThreshold && tuning.geminiSafetyThreshold !== 'default' ? tuning.geminiSafetyThreshold : undefined;
 
   if (provider === 'openai-compatible') {
     const endpoint = root.endsWith('/chat/completions') ? root : `${root}/chat/completions`;
@@ -188,6 +222,10 @@ async function callProviderTurn(
       messages: [{ role: 'system', content: systemPrompt }, ...messages],
       ...(tuning.serviceTier === 'flex' ? { service_tier: 'flex' } : {}),
       ...(temp !== undefined ? { temperature: temp } : {}),
+      ...(topP !== undefined ? { top_p: topP } : {}),
+      ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
+      ...(freqPen !== undefined ? { frequency_penalty: freqPen } : {}),
+      ...(presPen !== undefined ? { presence_penalty: presPen } : {}),
       ...(effort ? { reasoning_effort: effort } : {}),
       ...(tools.length ? {
         tools: tools.map(t => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } })),
@@ -236,16 +274,27 @@ async function callProviderTurn(
     const endpoint = `${root}/models/${encodeURIComponent(model)}:generateContent`;
     const generationConfig: Record<string, unknown> = {
       ...(temp !== undefined ? { temperature: temp } : {}),
+      ...(topP !== undefined ? { topP } : {}),
+      ...(maxTokens !== undefined ? { maxOutputTokens: maxTokens } : {}),
       ...(effort ? {
         thinkingConfig: {
           thinkingBudget: effort === 'none' ? 0 : effort === 'low' ? 1024 : effort === 'medium' ? 4096 : 16384,
         },
       } : {}),
     };
+    const safetySettings = safetyThreshold
+      ? [
+          { category: 'HARM_CATEGORY_HARASSMENT', threshold: safetyThreshold },
+          { category: 'HARM_CATEGORY_HATE_SPEECH', threshold: safetyThreshold },
+          { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: safetyThreshold },
+          { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: safetyThreshold },
+        ]
+      : undefined;
     const body: Record<string, unknown> = {
       system_instruction: { parts: [{ text: systemPrompt }] },
       contents: messages,
       ...(Object.keys(generationConfig).length ? { generationConfig } : {}),
+      ...(safetySettings ? { safetySettings } : {}),
       ...(tools.length ? {
         tools: [{ functionDeclarations: tools.map(t => ({ name: t.name, description: t.description, parameters: cleanGeminiSchema(t.parameters) })) }],
       } : {}),
@@ -290,12 +339,12 @@ async function callProviderTurn(
   const useClaudeThinking = effort && effort !== 'none';
   const body: Record<string, unknown> = {
     model,
-    max_tokens: 8192,
+    max_tokens: maxTokens ?? 8192,
     system: systemPrompt,
     messages,
     ...(useClaudeThinking
       ? { thinking: { type: 'enabled', budget_tokens: effort === 'low' ? 1024 : effort === 'medium' ? 2048 : 4096 } }
-      : (temp !== undefined ? { temperature: temp } : {})),
+      : { ...(temp !== undefined ? { temperature: temp } : {}), ...(topP !== undefined ? { top_p: topP } : {}) }),
     ...(tools.length ? {
       tools: tools.map(t => ({ name: t.name, description: t.description, input_schema: t.parameters })),
     } : {}),
@@ -333,16 +382,89 @@ async function callProviderTurn(
   };
 }
 
+function extractTuning(profile: LlmProfile): TurnTuningOptions {
+  return {
+    serviceTier: profile.serviceTier,
+    temperature: profile.temperature,
+    topP: profile.topP,
+    maxTokens: profile.maxTokens,
+    frequencyPenalty: profile.frequencyPenalty,
+    presencePenalty: profile.presencePenalty,
+    reasoningEffort: profile.reasoningEffort,
+    geminiSafetyThreshold: profile.geminiSafetyThreshold,
+  };
+}
+
 function prependTopSystemPrompt(studio: Studio, body: string): string {
-  const parts: string[] = [];
   const top = studio.store.settings.agentSystemPrompt?.trim();
-  if (top) parts.push(top);
+  return top ? `${top}\n\n---\n\n${body}` : body;
+}
+
+/**
+ * Assemble provider-native `systemPrompt` and `messages[]` preserving the active RisuAI preset's
+ * native multi-message role (`system` / `user` / `assistant`) and placement (`beforeChat` / `afterChat`),
+ * while normalizing adjacent same-role turns for Gemini and Anthropic API compatibility.
+ */
+function buildStructuredMessagesWithRisu(
+  provider: LlmProviderKind,
+  studio: Studio,
+  baseSystemPrompt: string,
+  conversation: Array<{ role: 'user' | 'assistant'; content: string }>,
+): { systemPrompt: string; messages: unknown[] } {
   const activeRisu = studio.store.getActiveRisuPreset();
-  if (activeRisu) {
-    const rendered = renderRisuPresetPrompt(activeRisu).rendered.trim();
-    if (rendered) parts.push(`[RisuAI Preset: ${activeRisu.name}]\n${rendered}`);
+  const risu = activeRisu ? renderRisuPresetMessages(activeRisu) : null;
+  const before: RisuStructuredMessage[] = risu ? [...risu.beforeChat] : [];
+  const after: RisuStructuredMessage[] = risu ? [...risu.afterChat] : [];
+
+  // Pull leading system blocks into top systemPrompt for Gemini/Anthropic (and keep remaining exact roles)
+  const leadingSystems: string[] = [];
+  if (provider !== 'openai-compatible') {
+    while (before.length > 0 && before[0]!.role === 'system') {
+      leadingSystems.push(before.shift()!.content);
+    }
   }
-  return parts.length ? `${parts.join('\n\n---\n\n')}\n\n---\n\n${body}` : body;
+  const systemPrompt = leadingSystems.length
+    ? `${leadingSystems.join('\n\n')}\n\n---\n\n${baseSystemPrompt}`
+    : baseSystemPrompt;
+
+  const combined: RisuStructuredMessage[] = [
+    ...before,
+    ...conversation.map(m => ({ role: m.role, content: m.content })),
+    ...after,
+  ];
+
+  if (provider === 'openai-compatible') {
+    return {
+      systemPrompt,
+      messages: combined.map(m => ({ role: m.role, content: m.content })),
+    };
+  }
+
+  // Gemini & Anthropic require strictly user / assistant(model) roles in messages/contents
+  const mapped: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+  for (const item of combined) {
+    const role: 'user' | 'assistant' = item.role === 'assistant' ? 'assistant' : 'user';
+    const prev = mapped[mapped.length - 1];
+    if (prev && prev.role === role) {
+      prev.content = `${prev.content}\n\n${item.content}`;
+    } else {
+      mapped.push({ role, content: item.content });
+    }
+  }
+  if (mapped.length > 0 && mapped[0]!.role !== 'user') {
+    mapped.unshift({ role: 'user', content: 'Continue.' });
+  }
+
+  if (provider === 'gemini') {
+    return {
+      systemPrompt,
+      messages: mapped.map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] })),
+    };
+  }
+  return {
+    systemPrompt,
+    messages: mapped.map(m => ({ role: m.role, content: m.content })),
+  };
 }
 
 function buildCompactBriefForAgent(studio: Studio, project: Project) {
@@ -682,7 +804,7 @@ export class LlmAgentManager {
       profile.provider, profile.baseUrl, profile.model, apiKey,
       'You are a connectivity test. Reply briefly with OK.',
       initMessages, [], AbortSignal.timeout(25_000),
-      { serviceTier: profile.serviceTier, temperature: profile.temperature, reasoningEffort: profile.reasoningEffort },
+      extractTuning(profile),
     );
     return { ok: true as const, reply: result.text.trim() || 'OK', usage: result.usage };
   }
@@ -698,7 +820,12 @@ export class LlmAgentManager {
       ...baseProfile,
       ...(input.serviceTier !== undefined ? { serviceTier: input.serviceTier } : {}),
       ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
+      ...(input.topP !== undefined ? { topP: input.topP } : {}),
+      ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+      ...(input.frequencyPenalty !== undefined ? { frequencyPenalty: input.frequencyPenalty } : {}),
+      ...(input.presencePenalty !== undefined ? { presencePenalty: input.presencePenalty } : {}),
       ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
+      ...(input.geminiSafetyThreshold !== undefined ? { geminiSafetyThreshold: input.geminiSafetyThreshold } : {}),
     };
     const apiKey = studio.store.llmApiKey(profile.id);
 
@@ -797,7 +924,12 @@ export class LlmAgentManager {
       ...baseProfile,
       ...(input.serviceTier !== undefined ? { serviceTier: input.serviceTier } : {}),
       ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
+      ...(input.topP !== undefined ? { topP: input.topP } : {}),
+      ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+      ...(input.frequencyPenalty !== undefined ? { frequencyPenalty: input.frequencyPenalty } : {}),
+      ...(input.presencePenalty !== undefined ? { presencePenalty: input.presencePenalty } : {}),
       ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
+      ...(input.geminiSafetyThreshold !== undefined ? { geminiSafetyThreshold: input.geminiSafetyThreshold } : {}),
     };
     const apiKey = studio.store.llmApiKey(profile.id);
 
@@ -841,13 +973,14 @@ export class LlmAgentManager {
     signal: AbortSignal,
   ) {
     try {
-      const systemPrompt = buildChatSystemPrompt(studio, { folderId: state.folderId, projectId: state.projectId });
+      const baseSystemPrompt = buildChatSystemPrompt(studio, { folderId: state.folderId, projectId: state.projectId });
       const tools = buildAgentTools(studio, state.allowQueueGeneration, 'chat');
       const history = state.messages ?? [{ role: 'user' as const, content: state.instruction, at: state.startedAt }];
-      const messages: unknown[] = history.map(m =>
-        profile.provider === 'gemini'
-          ? { role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] }
-          : { role: m.role, content: m.content },
+      const { systemPrompt, messages } = buildStructuredMessagesWithRisu(
+        profile.provider,
+        studio,
+        baseSystemPrompt,
+        history.map(m => ({ role: m.role, content: m.content })),
       );
 
       let finalReply = '';
@@ -1010,7 +1143,7 @@ export class LlmAgentManager {
       try {
         return await callProviderTurn(
           profile.provider, profile.baseUrl, profile.model, apiKey, systemPrompt, messages, tools, signal,
-          { serviceTier: profile.serviceTier, temperature: profile.temperature, reasoningEffort: profile.reasoningEffort },
+          extractTuning(profile),
         );
       } catch (error) {
         if (signal.aborted) throw error;
@@ -1060,12 +1193,15 @@ export class LlmAgentManager {
     signal: AbortSignal,
   ): Promise<string> {
     const freshProject = studio.project(project.id);
-    const { systemPrompt, compactBrief } = buildCompactBriefForAgent(studio, freshProject);
+    const { systemPrompt: baseSystemPrompt, compactBrief } = buildCompactBriefForAgent(studio, freshProject);
     const tools = buildAgentTools(studio, allowQueueGeneration);
     const userText = `사용자 지시:\n${instruction}\n\n대상 캐릭터 작업 브리프(JSON):\n${JSON.stringify(compactBrief)}`;
-    const messages: unknown[] = profile.provider === 'gemini'
-      ? [{ role: 'user', parts: [{ text: userText }] }]
-      : [{ role: 'user', content: userText }];
+    const { systemPrompt, messages } = buildStructuredMessagesWithRisu(
+      profile.provider,
+      studio,
+      baseSystemPrompt,
+      [{ role: 'user', content: userText }],
+    );
 
     let finalReply = '';
     for (let turn = 1; turn <= profile.maxTurns; turn++) {

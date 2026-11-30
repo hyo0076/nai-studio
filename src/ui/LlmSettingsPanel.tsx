@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { AlertTriangle, Bot, Check, Pencil, PlugZap, Plus, ShieldCheck, Star, Trash2, X } from 'lucide-react';
-import type { LlmProfile, LlmProviderKind, LlmReasoningEffort, LlmServiceTier, StudioState } from '../shared/types';
+import type { GeminiSafetyThreshold, LlmProfile, LlmProviderKind, LlmReasoningEffort, LlmServiceTier, StudioState } from '../shared/types';
 import { api, errorMessage } from './api';
 import { Button, EmptyState, ErrorNotice, Field, IconButton, Toggle, useTask } from './components';
 import { RisuPresetPanel } from './RisuPresetPanel';
@@ -63,7 +63,12 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
   const [maxTurns, setMaxTurns] = useState(8);
   const [serviceTier, setServiceTier] = useState<LlmServiceTier>('auto');
   const [temperature, setTemperature] = useState<number | null>(null);
+  const [topP, setTopP] = useState<number | null>(null);
+  const [maxTokens, setMaxTokens] = useState<number | null>(null);
+  const [frequencyPenalty, setFrequencyPenalty] = useState<number | null>(null);
+  const [presencePenalty, setPresencePenalty] = useState<number | null>(null);
   const [reasoningEffort, setReasoningEffort] = useState<LlmReasoningEffort>('default');
+  const [geminiSafetyThreshold, setGeminiSafetyThreshold] = useState<GeminiSafetyThreshold>('default');
   const [isDefault, setIsDefault] = useState(true);
   const [showTosWarning, setShowTosWarning] = useState(false);
   const [topSystemPrompt, setTopSystemPrompt] = useState(() => state.settings.agentSystemPrompt ?? '');
@@ -98,7 +103,12 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
     setMaxTurns(8);
     setServiceTier('auto');
     setTemperature(null);
+    setTopP(null);
+    setMaxTokens(null);
+    setFrequencyPenalty(null);
+    setPresencePenalty(null);
     setReasoningEffort('default');
+    setGeminiSafetyThreshold('default');
     setIsDefault(profiles.length === 0);
     setShowTosWarning(false);
   };
@@ -122,7 +132,12 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
     setMaxTurns(profile.maxTurns);
     setServiceTier(profile.serviceTier ?? 'auto');
     setTemperature(profile.temperature ?? null);
+    setTopP(profile.topP ?? null);
+    setMaxTokens(profile.maxTokens ?? null);
+    setFrequencyPenalty(profile.frequencyPenalty ?? null);
+    setPresencePenalty(profile.presencePenalty ?? null);
     setReasoningEffort(profile.reasoningEffort ?? 'default');
+    setGeminiSafetyThreshold(profile.geminiSafetyThreshold ?? 'default');
     setIsDefault(profile.isDefault);
     setShowTosWarning(/github|copilot/i.test(profile.baseUrl));
   };
@@ -131,17 +146,25 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
     event.preventDefault();
     await task.run(async () => {
       const clampedTurns = Math.min(20, Math.max(1, Math.round(maxTurns || 8)));
+      const sharedTuning = {
+        maxTurns: clampedTurns,
+        serviceTier,
+        temperature,
+        topP,
+        maxTokens,
+        frequencyPenalty,
+        presencePenalty,
+        reasoningEffort,
+        geminiSafetyThreshold,
+        isDefault,
+      };
       if (editingId) {
         const body: Record<string, unknown> = {
           name: name.trim(),
           provider,
           baseUrl: baseUrl.trim(),
           model: model.trim(),
-          maxTurns: clampedTurns,
-          serviceTier,
-          temperature,
-          reasoningEffort,
-          isDefault,
+          ...sharedTuning,
         };
         if (apiKey.trim()) body.apiKey = apiKey.trim();
         await api(`/api/llm/profiles/${editingId}`, 'PATCH', body);
@@ -152,11 +175,7 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
           baseUrl: baseUrl.trim(),
           model: model.trim(),
           apiKey: apiKey.trim(),
-          maxTurns: clampedTurns,
-          serviceTier,
-          temperature,
-          reasoningEffort,
-          isDefault,
+          ...sharedTuning,
         });
       }
       await loadProfiles();
@@ -399,6 +418,35 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
           />
         </div>
       </div>
+
+      <details className="risu-group">
+        <summary>고급 API 공식 파라미터 (Top-P · 최대 출력 토큰 · 패널티 · Gemini Safety 설정)</summary>
+        <div className="risu-controls-grid">
+          <Field label="Top-P (0 ~ 1)" hint="비워 두면 모델 기본값 사용">
+            <input type="number" min={0} max={1} step={0.05} placeholder="모델 기본" value={topP ?? ''} onChange={e => setTopP(e.target.value === '' ? null : Number(e.target.value))} />
+          </Field>
+          <Field label="최대 출력 토큰 (max_tokens)" hint="256 ~ 65536 · 비워 두면 기본값">
+            <input type="number" min={256} max={65536} step={256} placeholder="모델 기본" value={maxTokens ?? ''} onChange={e => setMaxTokens(e.target.value === '' ? null : Number(e.target.value))} />
+          </Field>
+          <Field label="Frequency Penalty (-2 ~ 2)" hint="OpenAI 호환 API 표준">
+            <input type="number" min={-2} max={2} step={0.1} placeholder="모델 기본" value={frequencyPenalty ?? ''} onChange={e => setFrequencyPenalty(e.target.value === '' ? null : Number(e.target.value))} />
+          </Field>
+          <Field label="Presence Penalty (-2 ~ 2)" hint="OpenAI 호환 API 표준">
+            <input type="number" min={-2} max={2} step={0.1} placeholder="모델 기본" value={presencePenalty ?? ''} onChange={e => setPresencePenalty(e.target.value === '' ? null : Number(e.target.value))} />
+          </Field>
+          {provider === 'gemini' && (
+            <Field label="Gemini 공식 Safety Settings 임계값" hint="Google Gemini API 공식 safetySettings 파라미터">
+              <select value={geminiSafetyThreshold} onChange={e => setGeminiSafetyThreshold(e.target.value as GeminiSafetyThreshold)}>
+                <option value="default">API 기본값 (미지정)</option>
+                <option value="BLOCK_MEDIUM_AND_ABOVE">BLOCK_MEDIUM_AND_ABOVE</option>
+                <option value="BLOCK_ONLY_HIGH">BLOCK_ONLY_HIGH</option>
+                <option value="BLOCK_NONE">BLOCK_NONE</option>
+                <option value="OFF">OFF</option>
+              </select>
+            </Field>
+          )}
+        </div>
+      </details>
 
       <Toggle label="기본 AI API 프로필로 사용" checked={isDefault} onChange={setIsDefault} />
 
