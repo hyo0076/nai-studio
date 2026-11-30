@@ -506,3 +506,91 @@ test('Background modes: white, transparent, custom user tags, and AI per-preset 
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });
+
+test('A-to-Z chat mode prepends custom top system prompt, runs full Studio tools, continues multi-turn, and deletes runs', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-llm-chat-'));
+  const store = new Store(dir, randomBytes(32));
+  const studio = new Studio(store, { startWorker: false });
+  const app = createApp(studio, { llmAgent: new LlmAgentManager({ retryDelaysMs: [5, 5] }) });
+  const { server, baseUrl } = await listenServer(app);
+  const origFetch = globalThis.fetch;
+
+  try {
+    const { csrfToken } = await (await origFetch(`${baseUrl}/api/session`)).json() as { csrfToken: string };
+    studio.saveSettings({ agentSystemPrompt: 'TOP_CUSTOM_DIRECTIVE: Always prioritize Nyoru rules.' });
+    const profile = store.addLlmProfile({
+      name: 'ChatGPT', provider: 'openai-compatible', baseUrl: 'https://mock.chat.local/v1', model: 'gpt-chat', apiKey: 'sk-chat-1234',
+    });
+
+    let callCount = 0;
+    const seenSystems: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith(baseUrl)) return origFetch(input, init);
+      callCount++;
+      const body = JSON.parse(String(init?.body ?? '{}')) as { messages: Array<{ role: string; content?: string }> };
+      seenSystems.push(body.messages[0]?.content ?? '');
+
+      if (callCount === 1) {
+        return new Response(JSON.stringify({
+          choices: [{
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [{ id: 'f1', type: 'function', function: { name: 'create_folder', arguments: JSON.stringify({ name: 'AtoZ 폴더' }) } }],
+            },
+          }],
+          usage: { prompt_tokens: 100, completion_tokens: 30, total_tokens: 130 },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (callCount === 2) {
+        return new Response(JSON.stringify({
+          choices: [{ message: { role: 'assistant', content: 'AtoZ 폴더를 만들었어요!' } }],
+          usage: { prompt_tokens: 120, completion_tokens: 20, total_tokens: 140 },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: 'assistant', content: '후속 요청도 확인했어요!' } }],
+        usage: { prompt_tokens: 150, completion_tokens: 20, total_tokens: 170 },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    // 1. Start A-to-Z chat run
+    const started = await (await origFetch(`${baseUrl}/api/llm/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ profileId: profile.id, mode: 'chat', instruction: '새 폴더 만들어 줘' }),
+    })).json() as LlmRunState;
+    const firstDone = await waitForRunDone(baseUrl, started.id);
+    assert.equal(firstDone.status, 'completed');
+    assert.ok(seenSystems[0]?.startsWith('TOP_CUSTOM_DIRECTIVE: Always prioritize Nyoru rules.'));
+    assert.ok(studio.listFolders().some(f => f.name === 'AtoZ 폴더'));
+    assert.equal(firstDone.messages?.length, 2);
+
+    // 2. Follow-up message continues the same conversation
+    const followRes = await origFetch(`${baseUrl}/api/llm/runs/${started.id}/message`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ message: '고마워, 다음 단계 진행해 줘' }),
+    });
+    assert.equal(followRes.status, 200);
+    const secondDone = await waitForRunDone(baseUrl, started.id);
+    assert.equal(secondDone.status, 'completed');
+    assert.equal(secondDone.messages?.length, 4);
+    assert.ok(secondDone.reply.includes('후속 요청'));
+
+    // 3. Delete run removes it from memory and SQLite
+    const delRes = await origFetch(`${baseUrl}/api/llm/runs/${started.id}`, {
+      method: 'DELETE',
+      headers: { 'x-studio-csrf': csrfToken },
+    });
+    assert.equal(delRes.status, 200);
+    const listAfter = await (await origFetch(`${baseUrl}/api/llm/runs`)).json() as LlmRunState[];
+    assert.equal(listAfter.some(r => r.id === started.id), false);
+  } finally {
+    globalThis.fetch = origFetch;
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    store.close();
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});

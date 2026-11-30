@@ -253,5 +253,16 @@ export class Store {
     const row = this.db.prepare('SELECT value FROM llm_runs WHERE id=?').get(runId) as { value: string } | undefined;
     return row ? JSON.parse(row.value) as LlmRunState : undefined;
   }
+  deleteLlmRun(runId: string) {
+    this.db.prepare('DELETE FROM llm_runs WHERE id=?').run(runId);
+  }
+  clearLlmRuns(keepIds: readonly string[] = []) {
+    if (!keepIds.length) {
+      this.db.prepare('DELETE FROM llm_runs').run();
+      return;
+    }
+    const placeholders = keepIds.map(() => '?').join(',');
+    this.db.prepare(`DELETE FROM llm_runs WHERE id NOT IN (${placeholders})`).run(...keepIds);
+  }
   close() { this.db.close(); }
 }

@@ -2,7 +2,7 @@ export type Model = 'v4.5-full' | 'v4.5-curated' | 'v5-full' | 'v5-curated';
 export type Framing = 'full_body' | 'cowboy_shot' | 'upper_body';
 export type BackgroundMode = 'white' | 'transparent' | 'custom' | 'ai';
 export interface Settings {
-  stylePrompt: string; qualityPrompt: string; suffixPrompt: string; negativePrompt: string; addQualityTags: boolean; allowAiStyleEdit: boolean; allowMcpAgentCall?: boolean;
+  stylePrompt: string; qualityPrompt: string; suffixPrompt: string; negativePrompt: string; addQualityTags: boolean; allowAiStyleEdit: boolean; allowMcpAgentCall?: boolean; agentSystemPrompt?: string;
   model: Model; framing: Framing; background: BackgroundMode; backgroundPrompt?: string; width: number; height: number;
   steps: number; guidance: number; cfgRescale: number; sampler: string; seed: number | null;
   delayMs: number; autoSwitchAccounts: boolean; minQuotaPercent: number; allowAnlas: boolean;
@@ -72,9 +72,15 @@ export interface LlmRunStep {
   tool?: string;
   summary: string;
 }
+export interface LlmChatMessage {
+  role: 'user' | 'assistant';
+  content: string;
+  at: string;
+}
 export interface LlmRunState {
   id: string;
-  mode: 'single' | 'folder';
+  mode: 'chat' | 'single' | 'folder';
+  title?: string;
   profileId: string;
   profileName: string;
   model: string;
@@ -82,6 +88,8 @@ export interface LlmRunState {
   startedAt: string;
   completedAt?: string;
   instruction: string;
+  folderId?: string | null;
+  projectId?: string;
   allowQueueGeneration: boolean;
   concurrency: number;
   targetProjectIds: string[];
@@ -92,6 +100,7 @@ export interface LlmRunState {
   completedProjects: number;
   failedProjects: number;
   usage: { inputTokens: number; outputTokens: number; totalTokens: number };
+  messages?: LlmChatMessage[];
   steps: LlmRunStep[];
   reply: string;
   error?: string;

@@ -65,10 +65,14 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
   const [reasoningEffort, setReasoningEffort] = useState<LlmReasoningEffort>('default');
   const [isDefault, setIsDefault] = useState(true);
   const [showTosWarning, setShowTosWarning] = useState(false);
+  const [topSystemPrompt, setTopSystemPrompt] = useState(() => state.settings.agentSystemPrompt ?? '');
+  const [topPromptSaved, setTopPromptSaved] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; text: string }>>({});
   const task = useTask(refresh);
   const allowMcpAgentCall = Boolean(state.settings.allowMcpAgentCall);
+
+  useEffect(() => { setTopSystemPrompt(state.settings.agentSystemPrompt ?? ''); }, [state.settings.agentSystemPrompt]);
 
   const loadProfiles = async () => {
     setLoading(true);
@@ -95,10 +99,12 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
     setTemperature(null);
     setReasoningEffort('default');
     setIsDefault(profiles.length === 0);
+    setShowTosWarning(false);
   };
 
   const applyPreset = (preset: QuickPreset) => {
-    if (!editingId && !name.trim()) setName(preset.name);
+    const isAutoPresetName = !name.trim() || PROVIDER_PRESETS.some(p => p.name === name.trim());
+    if (!editingId && isAutoPresetName) setName(preset.name);
     setProvider(preset.provider);
     setBaseUrl(preset.baseUrl);
     setModel(preset.model);
@@ -117,6 +123,7 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
     setTemperature(profile.temperature ?? null);
     setReasoningEffort(profile.reasoningEffort ?? 'default');
     setIsDefault(profile.isDefault);
+    setShowTosWarning(/github|copilot/i.test(profile.baseUrl));
   };
 
   const handleSubmit = async (event: React.FormEvent) => {
@@ -175,7 +182,7 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
     }
   };
 
-  const isTosWarnTarget = showTosWarning || /github|copilot/i.test(baseUrl) || /github|copilot/i.test(name);
+  const isTosWarnTarget = showTosWarning || /github|copilot/i.test(baseUrl);
 
   return <div className="settings-content">
     <div className={`ai-style-permission-box ${allowMcpAgentCall ? 'unlocked' : ''}`}>
@@ -203,6 +210,34 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
         })}
       />
     </div>
+
+    <section className="form-section">
+      <h3>최상단 시스템 프롬프트 (모든 API 호출 맨 위에 포함)</h3>
+      <Field
+        label="내장 AI 에이전트 최상단 지시문"
+        hint="여기에 적은 내용은 자유 대화·일괄 설계 등 모든 내장 API 호출의 시스템 프롬프트 맨 위에 최우선으로 전달돼요."
+      >
+        <textarea
+          rows={4}
+          value={topSystemPrompt}
+          onChange={event => { setTopPromptSaved(false); setTopSystemPrompt(event.target.value); }}
+          placeholder="예: 모든 캐릭터는 애니메이션풍 성인 체형으로 일관되게 설계하고, 한국어로 작업 결과를 간결하게 보고해 줘."
+        />
+      </Field>
+      <div className="button-row">
+        <Button
+          variant="primary"
+          busy={task.busy}
+          onClick={() => void task.run(async () => {
+            await api('/api/settings', 'POST', { ...state.settings, agentSystemPrompt: topSystemPrompt });
+            setTopPromptSaved(true);
+          })}
+        >
+          <Check size={15} />최상단 프롬프트 저장
+        </Button>
+        {topPromptSaved && <span className="llm-test-ok">저장됨</span>}
+      </div>
+    </section>
 
     <ErrorNotice message={task.error} onDismiss={() => task.setError(null)} />
 

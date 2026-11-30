@@ -1,10 +1,10 @@
 import { z } from 'zod';
-import type { GuideModule, LlmProfile, LlmProviderKind, LlmReasoningEffort, LlmRunState, LlmRunStep, LlmServiceTier, Project } from '../shared/types.js';
+import type { GuideModule, Job, LlmProfile, LlmProviderKind, LlmReasoningEffort, LlmRunState, LlmRunStep, LlmServiceTier, Project } from '../shared/types.js';
 import { Studio, StudioError } from './studio.js';
 import { id, now } from './store.js';
-import { buildDesignBrief } from './design-workflow.js';
-import { inlineToolSchema } from './mcp-schema.js';
-import { agentPlanSchema, batchSchema, readModuleSchema, updateStylePromptsSchema } from './validation.js';
+import { buildDesignBrief, DESIGN_WORKFLOW } from './design-workflow.js';
+import { inlineToolSchema, mcpFolderId } from './mcp-schema.js';
+import { agentPlanSchema, batchSchema, exportSchema, folderListSchema, folderSchema, moveProjectsSchema, projectCreateSchema, readModuleSchema, setPresetSeedSchema, updateStylePromptsSchema, validateAgentTags } from './validation.js';
 import { lookupPromptTags, tagLookupSchema } from './tag-lookup.js';
 import { inspectPromptPlan } from './prompt-policy.js';
 
@@ -44,12 +44,22 @@ export const llmProfilePatchSchema = z.object({
 
 export const llmRunStartSchema = z.object({
   profileId: z.string().trim().min(1).max(160).optional(),
-  mode: z.enum(['single', 'folder']),
+  mode: z.enum(['chat', 'single', 'folder']),
   projectId: z.string().trim().min(1).max(160).optional(),
+  folderId: z.string().nullable().optional(),
   projectIds: z.array(z.string().trim().min(1).max(160)).min(1).max(200).optional(),
   instruction: z.string().trim().min(1).max(10000),
   allowQueueGeneration: z.boolean().optional(),
   concurrency: z.number().int().min(1).max(4).optional(),
+  serviceTier: serviceTierSchema.optional(),
+  temperature: temperatureSchema.optional(),
+  reasoningEffort: reasoningEffortSchema.optional(),
+}).strict();
+
+export const llmRunMessageSchema = z.object({
+  message: z.string().trim().min(1).max(10000),
+  profileId: z.string().trim().min(1).max(160).optional(),
+  allowQueueGeneration: z.boolean().optional(),
   serviceTier: serviceTierSchema.optional(),
   temperature: temperatureSchema.optional(),
   reasoningEffort: reasoningEffortSchema.optional(),
@@ -322,12 +332,20 @@ async function callProviderTurn(
   };
 }
 
+function prependTopSystemPrompt(studio: Studio, body: string): string {
+  const top = studio.store.settings.agentSystemPrompt?.trim();
+  return top ? `${top}\n\n---\n\n${body}` : body;
+}
+
 function buildCompactBriefForAgent(studio: Studio, project: Project) {
   const settings = studio.resolveProjectSettings(project);
   const style = studio.resolveProjectStyle(project);
   const brief = buildDesignBrief(project, settings, studio.store.list<GuideModule>('modules'), style ? { id: style.id, name: style.name } : null);
   return {
-    systemPrompt: `${brief.instructions}\n\n[Model Prompt Rules (${brief.targetModel})]\n- Mode: ${brief.promptPolicy.mode}\n- Tag rules: ${brief.promptPolicy.tagRules.join(' ')}\n- Natural language: ${JSON.stringify(brief.promptPolicy.naturalLanguage)}\n- Eyes: ${brief.promptPolicy.eyes.join(' ')}\n\nYou are running inside NAI Studio's fast built-in agent. The target character's complete brief is ALREADY provided in the user message — do NOT waste turns calling list_characters/get_design_brief unless the user asks about a different character. Call read_module only when requested or relevant, lookup_prompt_tags only for uncertain tags, and submit the full design in one apply_character_plan call. Reply concisely in Korean when done.`,
+    systemPrompt: prependTopSystemPrompt(
+      studio,
+      `${brief.instructions}\n\n[Model Prompt Rules (${brief.targetModel})]\n- Mode: ${brief.promptPolicy.mode}\n- Tag rules: ${brief.promptPolicy.tagRules.join(' ')}\n- Natural language: ${JSON.stringify(brief.promptPolicy.naturalLanguage)}\n- Eyes: ${brief.promptPolicy.eyes.join(' ')}\n\nYou are running inside Nyoru Studio's fast built-in agent. The target character's complete brief is ALREADY provided in the user message — do NOT waste turns calling list_characters/get_design_brief unless the user asks about a different character. Call read_module only when requested or relevant, lookup_prompt_tags only for uncertain tags, and submit the full design in one apply_character_plan call. Reply concisely in Korean when done.`,
+    ),
     compactBrief: {
       projectId: brief.projectId,
       name: brief.name,
@@ -357,11 +375,41 @@ function buildCompactBriefForAgent(studio: Studio, project: Project) {
   };
 }
 
-function buildAgentTools(studio: Studio, allowQueueGeneration: boolean): ToolDef[] {
+function buildChatSystemPrompt(studio: Studio, context: { folderId?: string | null; projectId?: string }) {
+  const settings = studio.store.settings;
+  const enabledModules = studio.listEnabledModules();
+  const activeFolder = context.folderId ? studio.listFolders().find(f => f.id === context.folderId) : null;
+  let activeProjectSummary = '없음';
+  if (context.projectId) {
+    try {
+      const p = studio.project(context.projectId);
+      activeProjectSummary = `${p.name} (projectId: ${p.id}, folderId: ${p.folderId ?? 'unfiled'})`;
+    } catch { /* ignore */ }
+  }
+  const body = `You are Nyoru Studio's full-capability built-in AI Agent (like Codex/Antigravity). You can handle end-to-end A-to-Z requests across folders, characters, designs, presets, modules, styles, generation queue, and exports using the provided tools.
+
+[Core Design Rules]
+${DESIGN_WORKFLOW}
+
+[Current Studio Context]
+- Model: ${settings.model} (${settings.model.startsWith('v5') ? 'V5: tags + separate naturalLanguage' : 'V4.5: tags-only'})
+- Background mode: ${settings.background}${settings.background === 'custom' ? ` (${settings.backgroundPrompt ?? ''})` : ''}
+- Recommended size: ${settings.width}x${settings.height} · Allow Anlas: ${settings.allowAnlas}
+- AI Style Edit Allowed: ${settings.allowAiStyleEdit}
+- Currently open folder: ${activeFolder ? `${activeFolder.name} (folderId: ${activeFolder.id})` : '미분류 (unfiled)'}
+- Currently selected character: ${activeProjectSummary}
+- Enabled (ON) guide modules: ${enabledModules.length ? enabledModules.map(m => `${m.name} (${m.id}): ${m.description}`).join(' | ') : '없음'}
+
+Always read get_design_brief before calling apply_character_plan for any character so sourceRevision/sourceFingerprint/promptContextFingerprint are fresh. Reply clearly and concisely in Korean.`;
+  return prependTopSystemPrompt(studio, body);
+}
+
+function buildAgentTools(studio: Studio, allowQueueGeneration: boolean, mode: 'chat' | 'single' | 'folder' = 'single'): ToolDef[] {
+  const empty = z.object({}).strict();
   const tools: ToolDef[] = [
     {
       name: 'apply_character_plan',
-      description: '캐릭터 디자인(7개 외형 블록·성격·자연어)과 모든 활성 감정 프리셋(구도·해상도·태그·자연어)을 한 번에 저장',
+      description: '캐릭터 디자인(7개 외형 블록·성격·자연어)과 모든 활성 감정 프리셋(구도·배경·해상도·태그·자연어)을 한 번에 저장',
       parameters: inlineToolSchema(agentPlanSchema),
     },
     {
@@ -371,21 +419,41 @@ function buildAgentTools(studio: Studio, allowQueueGeneration: boolean): ToolDef
     },
     {
       name: 'read_character',
-      description: '다른 캐릭터의 시트·외형 태그·프리셋을 참고해야 할 때만 조회',
+      description: '캐릭터의 시트·외형 태그·프리셋 전체 조회',
       parameters: inlineToolSchema(z.object({ projectId: z.string() }).strict()),
     },
     {
       name: 'list_characters',
-      description: '다른 캐릭터 ID를 찾아야 할 때만 요약 목록 조회',
-      parameters: inlineToolSchema(z.object({}).strict()),
+      description: '캐릭터 ID·이름·폴더·설계 상태 요약 목록 조회 (folderId 생략 시 전체, 미분류는 unfiled)',
+      parameters: inlineToolSchema(folderListSchema.extend({ folderId: mcpFolderId.optional() })),
     },
   ];
+  if (mode === 'chat') {
+    tools.unshift(
+      { name: 'list_folders', description: '폴더 목록과 캐릭터 수 조회', parameters: inlineToolSchema(empty) },
+      { name: 'create_folder', description: '새 폴더 만들기', parameters: inlineToolSchema(folderSchema) },
+      { name: 'move_characters', description: '지정한 캐릭터들을 폴더(또는 unfiled)로 이동', parameters: inlineToolSchema(moveProjectsSchema.extend({ folderId: mcpFolderId })) },
+      { name: 'create_character', description: '새 캐릭터 생성 (이름·시트·폴더 지정 가능)', parameters: inlineToolSchema(projectCreateSchema.extend({ folderId: mcpFolderId.optional() })) },
+      { name: 'get_design_brief', description: '특정 캐릭터의 시트·모델 규칙·지문·활성 프리셋·ON 모듈 목록 조회 (apply_character_plan 전 필수)', parameters: inlineToolSchema(z.object({ projectId: z.string() }).strict()) },
+      { name: 'set_preset_seed', description: '사용자가 요청한 경우 특정 프리셋 시드 고정/해제', parameters: inlineToolSchema(setPresetSeedSchema) },
+      { name: 'get_generation_settings', description: '현재 스튜디오 생성 설정·화풍·모델 확인', parameters: inlineToolSchema(empty) },
+      { name: 'get_queue_status', description: '생성 대기열·계정 잔량 상태 조회', parameters: inlineToolSchema(empty) },
+      { name: 'export_assets', description: '완성된 에셋 WebP ZIP 내보내기', parameters: inlineToolSchema(exportSchema) },
+    );
+  }
   if (studio.listEnabledModules().length > 0) {
-    tools.unshift({
-      name: 'read_module',
-      description: 'availableModules에 표시된 ON 가이드 모듈 1개의 본문 읽기 (OFF 모듈은 차단됨)',
-      parameters: inlineToolSchema(readModuleSchema),
-    });
+    tools.unshift(
+      {
+        name: 'read_module',
+        description: 'ON 가이드 모듈 1개의 본문 읽기 (OFF 모듈은 차단됨)',
+        parameters: inlineToolSchema(readModuleSchema),
+      },
+      ...(mode === 'chat' ? [{
+        name: 'list_modules',
+        description: '현재 ON(활성) 상태인 가이드 모듈 목록 조회',
+        parameters: inlineToolSchema(empty),
+      }] : []),
+    );
   }
   if (studio.store.settings.allowAiStyleEdit) {
     tools.push({
@@ -400,6 +468,12 @@ function buildAgentTools(studio: Studio, allowQueueGeneration: boolean): ToolDef
       description: '사용자가 자동 생성 예약을 허용한 경우 빈 프리셋 생성 예약',
       parameters: inlineToolSchema(batchSchema),
     });
+    if (mode === 'chat') {
+      tools.push(
+        { name: 'pause_generation', description: '생성 대기열 일시정지', parameters: inlineToolSchema(empty) },
+        { name: 'resume_generation', description: '생성 대기열 재개', parameters: inlineToolSchema(empty) },
+      );
+    }
   }
   return tools;
 }
@@ -407,6 +481,31 @@ function buildAgentTools(studio: Studio, allowQueueGeneration: boolean): ToolDef
 async function executeAgentTool(studio: Studio, tool: string, args: Record<string, unknown>, allowQueueGeneration: boolean): Promise<{ ok: boolean; body: unknown }> {
   try {
     switch (tool) {
+      case 'list_folders':
+        return { ok: true, body: studio.listFolders() };
+      case 'create_folder':
+        return { ok: true, body: studio.createFolder(args) };
+      case 'move_characters': {
+        const parsed = moveProjectsSchema.extend({ folderId: mcpFolderId }).parse(args);
+        return { ok: true, body: studio.moveProjects(parsed) };
+      }
+      case 'create_character': {
+        const spec = projectCreateSchema.extend({ folderId: mcpFolderId.optional() }).parse(args);
+        validateAgentTags(spec.characterTags ?? '');
+        validateAgentTags(spec.negativeTags ?? '');
+        validateAgentTags(spec.characterNaturalLanguage ?? '');
+        return { ok: true, body: studio.createProject(spec) };
+      }
+      case 'get_design_brief': {
+        const { projectId } = z.object({ projectId: z.string().min(1) }).strict().parse(args);
+        const proj = studio.project(projectId);
+        const st = studio.resolveProjectStyle(proj);
+        return { ok: true, body: buildDesignBrief(proj, studio.resolveProjectSettings(proj), studio.store.list<GuideModule>('modules'), st ? { id: st.id, name: st.name } : null) };
+      }
+      case 'set_preset_seed':
+        return { ok: true, body: studio.setPresetSeed(args) };
+      case 'list_modules':
+        return { ok: true, body: { modules: studio.listEnabledModules() } };
       case 'read_module':
         return { ok: true, body: studio.readEnabledModule(args) };
       case 'lookup_prompt_tags':
@@ -419,15 +518,32 @@ async function executeAgentTool(studio: Studio, tool: string, args: Record<strin
       case 'read_character': {
         const { projectId } = z.object({ projectId: z.string().min(1) }).strict().parse(args);
         const p = studio.project(projectId);
-        return { ok: true, body: { id: p.id, name: p.name, sheet: p.sheet, characterTags: p.characterTags, characterNaturalLanguage: p.characterNaturalLanguage, negativeTags: p.negativeTags, design: p.design } };
+        return { ok: true, body: { id: p.id, name: p.name, folderId: p.folderId ?? null, sheet: p.sheet, characterTags: p.characterTags, characterNaturalLanguage: p.characterNaturalLanguage, negativeTags: p.negativeTags, design: p.design, presets: p.presets.map(s => ({ id: s.id, key: s.key, label: s.label, enabled: s.enabled, hasImage: !!s.resultAssetId, framing: s.framing ?? '', background: s.background ?? '', prompt: s.prompt })) } };
       }
-      case 'list_characters':
-        return { ok: true, body: studio.store.list<Project>('projects').map(p => ({ id: p.id, name: p.name, folderId: p.folderId ?? null })) };
+      case 'list_characters': {
+        const input = folderListSchema.extend({ folderId: mcpFolderId.optional() }).parse(args ?? {});
+        const matching = studio.store.list<Project>('projects').filter(p => input.folderId === undefined || (p.folderId ?? null) === input.folderId);
+        const offset = input.offset ?? 0;
+        const sliced = matching.slice(offset, input.limit === undefined ? undefined : offset + input.limit);
+        return { ok: true, body: sliced.map(p => ({ id: p.id, name: p.name, folderId: p.folderId ?? null, presetCount: p.presets.length, imageCount: p.presets.filter(s => s.resultAssetId).length })) };
+      }
+      case 'get_generation_settings':
+        return { ok: true, body: studio.store.settings };
+      case 'get_queue_status':
+        return { ok: true, body: { paused: studio.store.paused, jobs: studio.store.list<Job>('jobs').slice(-30).map(j => ({ id: j.id, projectName: j.projectName, presetLabel: j.presetLabel, status: j.status, error: j.error })) } };
       case 'update_style_prompts':
         return { ok: true, body: studio.updateStylePromptsByAgent(args) };
       case 'queue_generation':
         if (!allowQueueGeneration) throw new StudioError('사용자가 자동 생성 예약을 허용하지 않았습니다.', 403);
         return { ok: true, body: studio.enqueueAgent(batchSchema.parse(args)) };
+      case 'pause_generation':
+        if (!allowQueueGeneration) throw new StudioError('사용자가 자동 생성 제어를 허용하지 않았습니다.', 403);
+        return { ok: true, body: studio.pause() };
+      case 'resume_generation':
+        if (!allowQueueGeneration) throw new StudioError('사용자가 자동 생성 제어를 허용하지 않았습니다.', 403);
+        return { ok: true, body: studio.resume() };
+      case 'export_assets':
+        return { ok: true, body: await studio.export(exportSchema.parse(args)) };
       default:
         throw new StudioError(`내장 에이전트에서 허용되지 않는 도구입니다: ${tool}`, 403);
     }
@@ -484,10 +600,34 @@ export class LlmAgentManager {
     if (entry.state.status === 'running') {
       entry.state.status = 'cancelled';
       entry.state.completedAt = now();
-      this.pushStep(entry.state, { kind: 'info', summary: '사용자가 작업을 중단했어요. 남은 캐릭터는 ‘이어서 진행’으로 재개할 수 있어요.' });
+      this.pushStep(entry.state, {
+        kind: 'info',
+        summary: entry.state.mode === 'chat'
+          ? '사용자가 작업을 중단했어요. 아래 입력창에서 이어서 지시하거나 이 대화를 삭제할 수 있어요.'
+          : '사용자가 작업을 중단했어요. 남은 캐릭터는 ‘이어서 진행’으로 재개하거나 기록을 삭제할 수 있어요.',
+      });
       this.persist(studio, entry.state);
     }
     return entry.state;
+  }
+
+  deleteRun(studio: Studio, runId: string) {
+    const entry = this.runs.get(runId);
+    if (entry) {
+      entry.abort.abort();
+      this.runs.delete(runId);
+    }
+    studio.store.deleteLlmRun(runId);
+  }
+
+  clearRuns(studio: Studio) {
+    const runningIds: string[] = [];
+    for (const [idKey, entry] of this.runs.entries()) {
+      if (entry.state.status === 'running') runningIds.push(idKey);
+      else this.runs.delete(idKey);
+    }
+    studio.store.clearLlmRuns(runningIds);
+    return { ok: true as const, keptRunning: runningIds.length };
   }
 
   async testProfile(studio: Studio, profileId: string) {
@@ -521,6 +661,44 @@ export class LlmAgentManager {
     };
     const apiKey = studio.store.llmApiKey(profile.id);
 
+    const runId = id();
+    const abort = new AbortController();
+
+    if (input.mode === 'chat') {
+      const ts = now();
+      const title = input.instruction.replace(/\s+/g, ' ').slice(0, 36);
+      const state: LlmRunState = {
+        id: runId,
+        mode: 'chat',
+        title,
+        profileId: profile.id,
+        profileName: profile.name,
+        model: profile.model,
+        status: 'running',
+        startedAt: ts,
+        instruction: input.instruction,
+        folderId: input.folderId ?? null,
+        projectId: input.projectId,
+        allowQueueGeneration: input.allowQueueGeneration === true,
+        concurrency: 1,
+        targetProjectIds: [],
+        completedProjectIds: [],
+        failedProjectIds: [],
+        resumable: false,
+        totalProjects: 0,
+        completedProjects: 0,
+        failedProjects: 0,
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+        messages: [{ role: 'user', content: input.instruction, at: ts }],
+        steps: [{ at: ts, kind: 'info', summary: `${profile.name} (${profile.model})로 자유 에이전트 대화를 시작했어요.` }],
+        reply: '',
+      };
+      this.runs.set(runId, { state, abort });
+      this.persist(studio, state);
+      void this.executeChatTurn(studio, profile, apiKey, state, abort.signal);
+      return state;
+    }
+
     const targetIds = input.mode === 'single'
       ? (input.projectId ? [input.projectId] : [])
       : (input.projectIds ?? []);
@@ -528,12 +706,11 @@ export class LlmAgentManager {
     const uniqueIds = [...new Set(targetIds)];
     const targets = uniqueIds.map(pid => studio.project(pid));
 
-    const runId = id();
-    const abort = new AbortController();
     const concurrency = input.mode === 'folder' ? Math.min(input.concurrency ?? 2, 4) : 1;
     const state: LlmRunState = {
       id: runId,
       mode: input.mode,
+      title: targets.length === 1 ? targets[0]!.name : `${targets[0]!.name} 외 ${targets.length - 1}명`,
       profileId: profile.id,
       profileName: profile.name,
       model: profile.model,
@@ -562,6 +739,136 @@ export class LlmAgentManager {
 
     void this.executeRun(studio, profile, apiKey, targets, state, abort.signal);
     return state;
+  }
+
+  sendMessage(studio: Studio, runId: string, rawInput: unknown): LlmRunState {
+    const input = llmRunMessageSchema.parse(rawInput);
+    const existing = this.getRun(studio, runId);
+    if (existing.status === 'running') throw new StudioError('이미 응답을 생성 중입니다. 완료되거나 중단한 뒤 이어서 보내 주세요.', 409);
+
+    const profiles = studio.store.listLlmProfiles();
+    const baseProfile = (input.profileId ? profiles.find(p => p.id === input.profileId) : undefined)
+      ?? profiles.find(p => p.id === existing.profileId)
+      ?? profiles.find(p => p.isDefault)
+      ?? profiles[0];
+    if (!baseProfile) throw new StudioError('먼저 [설정 → 내장 AI API]에서 사용할 API 프로필을 등록해 주세요.');
+    const profile: LlmProfile = {
+      ...baseProfile,
+      ...(input.serviceTier !== undefined ? { serviceTier: input.serviceTier } : {}),
+      ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
+      ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
+    };
+    const apiKey = studio.store.llmApiKey(profile.id);
+
+    const ts = now();
+    const prevMessages = existing.messages?.length
+      ? [...existing.messages]
+      : [
+          { role: 'user' as const, content: existing.instruction, at: existing.startedAt },
+          ...(existing.reply ? [{ role: 'assistant' as const, content: existing.reply, at: existing.completedAt ?? ts }] : []),
+        ];
+    prevMessages.push({ role: 'user', content: input.message, at: ts });
+
+    const abort = new AbortController();
+    const state: LlmRunState = {
+      ...existing,
+      mode: 'chat',
+      profileId: profile.id,
+      profileName: profile.name,
+      model: profile.model,
+      status: 'running',
+      completedAt: undefined,
+      error: undefined,
+      instruction: input.message,
+      allowQueueGeneration: input.allowQueueGeneration ?? existing.allowQueueGeneration,
+      messages: prevMessages,
+      resumable: false,
+    };
+    this.pushStep(state, { kind: 'info', summary: `후속 지시 전송 (${profile.name} · ${profile.model})` });
+    this.runs.set(runId, { state, abort });
+    this.persist(studio, state);
+
+    void this.executeChatTurn(studio, profile, apiKey, state, abort.signal);
+    return state;
+  }
+
+  private async executeChatTurn(
+    studio: Studio,
+    profile: LlmProfile,
+    apiKey: string,
+    state: LlmRunState,
+    signal: AbortSignal,
+  ) {
+    try {
+      const systemPrompt = buildChatSystemPrompt(studio, { folderId: state.folderId, projectId: state.projectId });
+      const tools = buildAgentTools(studio, state.allowQueueGeneration, 'chat');
+      const history = state.messages ?? [{ role: 'user' as const, content: state.instruction, at: state.startedAt }];
+      const messages: unknown[] = history.map(m =>
+        profile.provider === 'gemini'
+          ? { role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] }
+          : { role: m.role, content: m.content },
+      );
+
+      let finalReply = '';
+      const maxTurns = Math.max(profile.maxTurns, 12);
+      for (let turn = 1; turn <= maxTurns; turn++) {
+        if (signal.aborted) throw new Error('작업이 중단되었습니다.');
+        const res = await this.callTurnWithSleepRetry(studio, profile, apiKey, undefined, systemPrompt, messages, tools, state, signal);
+        state.usage.inputTokens += res.usage.inputTokens;
+        state.usage.outputTokens += res.usage.outputTokens;
+        state.usage.totalTokens += res.usage.totalTokens;
+        messages.push(res.rawAssistantMessage);
+
+        if (res.text.trim()) finalReply = res.text.trim();
+        if (!res.toolCalls.length) break;
+
+        const geminiResponses: unknown[] = [];
+        const anthropicResponses: unknown[] = [];
+        for (const tc of res.toolCalls) {
+          if (signal.aborted) throw new Error('작업이 중단되었습니다.');
+          this.pushStep(state, { kind: 'tool_call', tool: tc.name, summary: `${tc.name} 호출` });
+          this.persist(studio, state);
+          const result = await executeAgentTool(studio, tc.name, tc.args, state.allowQueueGeneration);
+          const resultJson = JSON.stringify(result.body);
+          this.pushStep(state, {
+            kind: result.ok ? 'tool_result' : 'error',
+            tool: tc.name,
+            summary: result.ok ? `${tc.name} 완료` : `${tc.name} 오류: ${String((result.body as { error?: string }).error ?? '')}`,
+          });
+          this.persist(studio, state);
+          if (profile.provider === 'openai-compatible') {
+            messages.push({ role: 'tool', tool_call_id: tc.id, content: resultJson });
+          } else if (profile.provider === 'gemini') {
+            geminiResponses.push({ functionResponse: { name: tc.name, response: result.ok ? { result: result.body } : result.body } });
+          } else {
+            anthropicResponses.push({ type: 'tool_result', tool_use_id: tc.id, content: resultJson, ...(result.ok ? {} : { is_error: true }) });
+          }
+        }
+        if (profile.provider === 'gemini') messages.push({ role: 'user', parts: geminiResponses });
+        if (profile.provider === 'anthropic') messages.push({ role: 'user', content: anthropicResponses });
+      }
+
+      if (signal.aborted) {
+        state.status = 'cancelled';
+      } else {
+        const replyText = finalReply || '요청하신 작업을 마쳤어요.';
+        state.reply = replyText;
+        state.messages = [...(state.messages ?? []), { role: 'assistant', content: replyText, at: now() }];
+        state.status = 'completed';
+        this.pushStep(state, { kind: 'assistant', summary: replyText.slice(0, 140) });
+      }
+    } catch (error) {
+      if (signal.aborted) {
+        state.status = 'cancelled';
+      } else {
+        state.status = 'failed';
+        state.error = sanitizeMessage(error instanceof Error ? error.message : '에이전트 실행 실패', apiKey);
+        this.pushStep(state, { kind: 'error', summary: state.error });
+      }
+    } finally {
+      state.completedAt = now();
+      this.persist(studio, state);
+    }
   }
 
   resumeRun(studio: Studio, runId: string): LlmRunState {
@@ -619,7 +926,7 @@ export class LlmAgentManager {
     studio: Studio,
     profile: LlmProfile,
     apiKey: string,
-    project: Project,
+    project: { id: string; name: string } | undefined,
     systemPrompt: string,
     messages: unknown[],
     tools: ToolDef[],
@@ -650,8 +957,7 @@ export class LlmAgentManager {
           delayMs = this.retryDelaysMs[0] ?? 3000;
           this.pushStep(state, {
             kind: 'info',
-            projectId: project.id,
-            projectName: project.name,
+            ...(project ? { projectId: project.id, projectName: project.name } : {}),
             summary: `절전 모드 복귀가 감지되었어요. 네트워크 복구를 기다린 뒤 이어서 진행해요 (${Math.max(1, Math.round(delayMs / 1000))}초 후 재시도)…`,
           });
           this.persist(studio, state);
@@ -665,8 +971,7 @@ export class LlmAgentManager {
         const reason = sanitizeMessage(error instanceof Error ? error.message : '연결 끊김', apiKey);
         this.pushStep(state, {
           kind: 'info',
-          projectId: project.id,
-          projectName: project.name,
+          ...(project ? { projectId: project.id, projectName: project.name } : {}),
           summary: `연결 끊김·일시 오류 복구 중 (${retryIndex}/${this.retryDelaysMs.length} · ${Math.max(1, Math.round(delayMs / 1000))}초 후 재시도): ${reason.slice(0, 120)}`,
         });
         this.persist(studio, state);

@@ -122,8 +122,11 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.delete('/api/llm/profiles/:id',(req,res)=>{studio.store.deleteLlmProfile(String(req.params.id));res.json({ok:true});});
   app.post('/api/llm/profiles/:id/test',async(req,res)=>res.json(await llmAgent.testProfile(studio,String(req.params.id))));
   app.get('/api/llm/runs',(_req,res)=>res.json(llmAgent.listRuns(studio)));
+  app.delete('/api/llm/runs',(_req,res)=>res.json(llmAgent.clearRuns(studio)));
   app.post('/api/llm/runs',(req,res)=>res.status(201).json(llmAgent.startRun(studio,req.body)));
   app.get('/api/llm/runs/:id',(req,res)=>res.json(llmAgent.getRun(studio,String(req.params.id))));
+  app.delete('/api/llm/runs/:id',(req,res)=>{llmAgent.deleteRun(studio,String(req.params.id));res.json({ok:true});});
+  app.post('/api/llm/runs/:id/message',(req,res)=>res.json(llmAgent.sendMessage(studio,String(req.params.id),req.body)));
   app.post('/api/llm/runs/:id/cancel',(req,res)=>res.json(llmAgent.cancelRun(studio,String(req.params.id))));
   app.post('/api/llm/runs/:id/resume',(req,res)=>res.json(llmAgent.resumeRun(studio,String(req.params.id))));
   const uploadTotals=new WeakMap<Request,number>();
