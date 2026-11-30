@@ -52,9 +52,23 @@ test('default guide modules seed, edit, toggle, and flow into get_design_brief',
 
     const brief = buildDesignBrief(project, store.settings, store.list<GuideModule>('modules'));
     assert.ok(brief.instructions.startsWith('CUSTOM_WORKFLOW_RULE'));
-    assert.ok(brief.instructions.includes('guideModules'));
-    assert.ok(brief.guideModules.some(m => m.id === 'custom-pose-guide' && m.content.includes('specific_tag_a')));
-    assert.ok(!brief.guideModules.some(m => m.id === 'custom-disabled'));
+    assert.ok(brief.instructions.includes('read_module'));
+    // On-demand: availableModules exposes ONLY enabled modules' id/name/description without preloading content
+    const listedMod = brief.availableModules.find(m => m.id === 'custom-pose-guide');
+    assert.ok(listedMod);
+    assert.equal('content' in listedMod, false);
+    assert.ok(!brief.availableModules.some(m => m.id === 'custom-disabled'));
+
+    // list_modules / read_module allow ON modules (by id or name) and strictly block OFF modules
+    const onList = studio.listEnabledModules();
+    assert.ok(onList.some(m => m.id === 'custom-pose-guide'));
+    assert.ok(!onList.some(m => m.id === 'custom-disabled'));
+    const readById = studio.readEnabledModule({ moduleId: 'custom-pose-guide' });
+    assert.ok(readById.content.includes('specific_tag_a'));
+    const readByName = studio.readEnabledModule({ moduleId: '구도·태그 가이드' });
+    assert.equal(readByName.id, 'custom-pose-guide');
+    assert.throws(() => studio.readEnabledModule({ moduleId: 'custom-disabled' }), /비활성화\(OFF\)/);
+    assert.throws(() => studio.readEnabledModule({ moduleId: '비활성 모듈' }), /비활성화\(OFF\)/);
 
     // Resetting built-in restores DESIGN_WORKFLOW
     const def = DEFAULT_GUIDE_MODULES.find(m => m.id === BUILTIN_WORKFLOW_MODULE_ID)!;
@@ -275,6 +289,92 @@ test('studio allows V5 precise references (including outfit and strength up to 5
     assert.equal(updatedStyle.settings.stylePrompt, 'artist:pastel, soft shading');
     assert.equal(updatedStyle.savedPreset?.name, 'AI 추천 파스텔 화풍');
     assert.equal(updatedStyle.savedPreset?.generation?.cfgRescale, 0.25);
+
+    store.close();
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('per-character and per-folder style presets respect overwrite flag, and rollback works for preset, character, and folder', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-style-rollback-'));
+  try {
+    const store = new Store(dir, randomBytes(32));
+    const studio = new Studio(store, { startWorker: false });
+    const styleA = store.put('styles', {
+      id: 'style-a', name: '개별 파스텔', stylePrompt: 'artist:alpha', qualityPrompt: 'best quality', suffixPrompt: '', negativePrompt: 'ugly',
+      generation: { model: 'v5-full', width: 832, height: 1216, steps: 28, guidance: 5, cfgRescale: 0.2, sampler: 'k_euler_ancestral' },
+    });
+    const styleB = store.put('styles', {
+      id: 'style-b', name: '폴더 수채화', stylePrompt: 'artist:beta', qualityPrompt: 'amazing quality', suffixPrompt: '', negativePrompt: 'blurry',
+      generation: { model: 'v4.5-full', width: 1024, height: 1024, steps: 24, guidance: 6, cfgRescale: 0, sampler: 'k_euler_ancestral' },
+    });
+
+    const folder = studio.createFolder({ name: '화풍 테스트 폴더' });
+    const p1 = studio.createProject({ name: '캐릭터 1', folderId: folder.id, sheet: '원본 시트 1', characterTags: '1girl, blue eyes' });
+    const p2 = studio.createProject({ name: '캐릭터 2', folderId: folder.id, sheet: '원본 시트 2', characterTags: '1girl, red eyes' });
+
+    // Assign styleA to p1 individually
+    studio.updateProject(p1.id, { stylePresetId: styleA.id });
+    assert.equal(studio.resolveProjectSettings(studio.project(p1.id)).stylePrompt, 'artist:alpha');
+
+    // Folder style without overwrite skips p1 (already has styleA) and applies styleB to p2 only
+    const firstApply = studio.applyFolderStyle(folder.id, { stylePresetId: styleB.id, overwriteExisting: false });
+    assert.equal(firstApply.updated, 1);
+    assert.equal(firstApply.skipped, 1);
+    assert.equal(studio.project(p1.id).stylePresetId, styleA.id);
+    assert.equal(studio.project(p2.id).stylePresetId, styleB.id);
+
+    // Enqueue uses each character's own resolved style preset
+    studio.updatePreset(p1.id, studio.project(p1.id).presets[0]!.id, { prompt: 'calm smile' });
+    studio.updatePreset(p2.id, studio.project(p2.id).presets[0]!.id, { prompt: 'bright smile' });
+    studio.enqueue({ projectIds: [p1.id, p2.id], presetIds: [studio.project(p1.id).presets[0]!.id, studio.project(p2.id).presets[0]!.id] });
+    const jobs = store.list<Job>('jobs');
+    assert.ok(jobs.find(j => j.projectId === p1.id)!.prompt.includes('artist:alpha'));
+    assert.ok(jobs.find(j => j.projectId === p2.id)!.prompt.includes('artist:beta'));
+
+    // Folder style WITH overwrite overwrites p1 as well
+    const secondApply = studio.applyFolderStyle(folder.id, { stylePresetId: styleB.id, overwriteExisting: true });
+    assert.equal(secondApply.updated, 1);
+    assert.equal(studio.project(p1.id).stylePresetId, styleB.id);
+
+    // Simulate AI plans mutating p1 and p2 (which saves automatic ai-plan snapshots!)
+    const curP1 = studio.project(p1.id);
+    const curP2 = studio.project(p2.id);
+    const beforeP1Tags = curP1.characterTags;
+    const beforeP2Tags = curP2.characterTags;
+    const plan1 = mechanicalPlan(curP1, studio.resolveProjectSettings(curP1));
+    plan1.design.identity.hair.tags = 'green hair';
+    plan1.presets[0] = { ...plan1.presets[0]!, prompt: 'ai messed up neutral' };
+    plan1.presets[1] = { ...plan1.presets[1]!, prompt: 'ai messed up happy' };
+    studio.saveAgentPlan(plan1);
+
+    const plan2 = mechanicalPlan(curP2, studio.resolveProjectSettings(curP2));
+    plan2.design.identity.hair.tags = 'yellow hair';
+    studio.saveAgentPlan(plan2);
+
+    assert.ok(studio.project(p1.id).characterTags.includes('green hair'));
+    assert.equal(studio.project(p1.id).presets[0]!.prompt, 'ai messed up neutral');
+
+    // 1) Preset-only rollback on p1 restores ONLY preset[0] (neutral) while keeping happy & characterTags
+    const aiSnap1 = studio.listProjectSnapshots(p1.id).find(s => s.source === 'ai-plan')!;
+    studio.rollbackProject(p1.id, { snapshotId: aiSnap1.id, presetKey: curP1.presets[0]!.key });
+    assert.equal(studio.project(p1.id).presets[0]!.prompt, 'calm smile');
+    assert.equal(studio.project(p1.id).presets[1]!.prompt, 'ai messed up happy');
+    assert.ok(studio.project(p1.id).characterTags.includes('green hair'));
+
+    // 2) Folder-wide last-AI rollback restores BOTH p1 and p2 back to pre-AI state!
+    const summary = studio.listFolderRollbackSummary(folder.id);
+    assert.equal(summary.lastAiEligible.length, 2);
+    const rolledFolder = studio.rollbackFolder(folder.id, { mode: 'last-ai' });
+    assert.equal(rolledFolder.restored, 2);
+    assert.equal(studio.project(p1.id).characterTags, beforeP1Tags);
+    assert.equal(studio.project(p2.id).characterTags, beforeP2Tags);
+
+    // 3) Undo the rollback via the auto-created pre-rollback batch snapshot!
+    const undone = studio.rollbackFolder(folder.id, { mode: 'batch', batchId: rolledFolder.backupBatchId });
+    assert.equal(undone.restored, 2);
+    assert.ok(studio.project(p2.id).characterTags.includes('yellow hair'));
 
     store.close();
   } finally {

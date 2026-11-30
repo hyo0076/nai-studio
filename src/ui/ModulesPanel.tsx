@@ -37,7 +37,7 @@ export function ModulesPanel({ state, refresh }: { state: StudioState; refresh: 
   return <div className="settings-content">
     <div className="inline-note">
       <BookOpen size={20} />
-      <p>AI가 캐릭터와 프리셋을 설계할 때 함께 읽는 <strong>로어북·가이드북 모듈</strong>이에요. 내장 지침을 직접 고치거나, NSFW 태그 조합·특수 구도·표현 규칙을 새 모듈로 추가해 켜고 끌 수 있어요.</p>
+      <p><strong>ON</strong> 상태인 모듈만 AI가 이름·설명 목록(<code>list_modules</code>)에서 보고, 주인님이 요청하거나 필요하다고 판단할 때 <code>read_module</code>로 직접 꺼내 읽어요. <strong>OFF</strong>로 꺼 둔 모듈은 AI에게 존재조차 보이지 않고 읽을 수 없어요.</p>
     </div>
     <ErrorNotice message={task.error} onDismiss={() => task.setError(null)} />
 
@@ -109,7 +109,7 @@ export function ModulesPanel({ state, refresh }: { state: StudioState; refresh: 
             </div>
             {mod.description && <p className="module-card-desc">{mod.description}</p>}
             <pre className="module-card-preview">{mod.content.length > 260 ? `${mod.content.slice(0, 260)}…` : mod.content}</pre>
-            <Toggle label={mod.enabled ? 'AI 설계 시 이 모듈을 함께 읽어요' : '비활성화됨 (AI가 읽지 않음)'} checked={mod.enabled} onChange={enabled => void task.run(() => api(`/api/modules/${mod.id}`, 'PATCH', { enabled }))} />
+            <Toggle label={mod.enabled ? 'ON · AI가 필요할 때 이 모듈을 읽을 수 있어요' : 'OFF · 숨김 및 읽기 차단 (AI가 볼 수 없음)'} checked={mod.enabled} onChange={enabled => void task.run(() => api(`/api/modules/${mod.id}`, 'PATCH', { enabled }))} />
           </>}
         </div>;
       })}

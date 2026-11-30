@@ -3,8 +3,9 @@ import { readFile, writeFile, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
 import { Store, id, now } from './store.js';
-import { EMOTIONS, type Project, type ProjectFolder, type Preset, type Settings, type Asset, type Job, type Reference, type ExportOptions, type Account, type StylePreset } from '../shared/types.js';
-import { settingsSchema, projectCreateSchema, projectPatchSchema, presetSchema, batchSchema, uiBatchSchema, addReferencesFromAssetsSchema, exportSchema, agentPlanSchema, setPresetSeedSchema, updateStylePromptsSchema, validateAgentTags, folderSchema, folderIdSchema, moveProjectsSchema } from './validation.js';
+import { EMOTIONS, type Project, type ProjectFolder, type ProjectSnapshot, type SnapshotSource, type Preset, type Settings, type Asset, type Job, type Reference, type ExportOptions, type Account, type StylePreset, type GuideModule } from '../shared/types.js';
+import { settingsSchema, projectCreateSchema, projectPatchSchema, presetSchema, batchSchema, uiBatchSchema, addReferencesFromAssetsSchema, exportSchema, agentPlanSchema, setPresetSeedSchema, updateStylePromptsSchema, folderStyleSchema, readModuleSchema, checkpointSchema, rollbackProjectSchema, rollbackFolderSchema, validateAgentTags, folderSchema, folderIdSchema, moveProjectsSchema } from './validation.js';
+import { BUILTIN_WORKFLOW_MODULE_ID } from './design-workflow.js';
 import { fetchSubscription, generateImage, NovelAIError, isFreeEligible } from './novelai.js';
 import { parseImport } from './imports.js';
 import { createExport } from './exports.js';
@@ -79,15 +80,233 @@ export class Studio {
     });
   }
   preset(project: Project, presetId: string) { const p = project.presets.find(p => p.id === presetId); if (!p) throw new StudioError('프리셋을 찾을 수 없습니다.', 404); return p; }
+  resolveProjectStyle(project: Project): StylePreset | null {
+    return project.stylePresetId ? this.store.get<StylePreset>('styles', project.stylePresetId) ?? null : null;
+  }
+  resolveProjectSettings(project: Project): Settings {
+    const base = this.store.settings;
+    const style = this.resolveProjectStyle(project);
+    if (!style) return base;
+    return {
+      ...base,
+      ...(style.generation ?? {}),
+      stylePrompt: style.stylePrompt,
+      qualityPrompt: style.qualityPrompt,
+      suffixPrompt: style.suffixPrompt,
+      negativePrompt: style.negativePrompt,
+    };
+  }
+  listEnabledModules() {
+    return this.store.list<GuideModule>('modules')
+      .filter(mod => mod.enabled && mod.id !== BUILTIN_WORKFLOW_MODULE_ID && mod.content.trim())
+      .map(mod => ({ id: mod.id, name: mod.name, description: mod.description }));
+  }
+  readEnabledModule(input: unknown) {
+    const { moduleId } = readModuleSchema.parse(input);
+    const key = moduleId.trim();
+    const all = this.store.list<GuideModule>('modules');
+    const mod = all.find(m => m.id === key) ?? all.find(m => m.name.trim().toLowerCase() === key.toLowerCase());
+    if (!mod || !mod.enabled) {
+      throw new StudioError('비활성화(OFF)되었거나 존재하지 않는 모듈입니다. 사용자가 켠(ON) 모듈만 읽을 수 있습니다.', 403);
+    }
+    return { id: mod.id, name: mod.name, description: mod.description, content: mod.content };
+  }
+  private recordSnapshot(project: Project, source: SnapshotSource, label: string, batchId?: string | null): ProjectSnapshot {
+    return this.store.addSnapshot({
+      id: id(),
+      projectId: project.id,
+      folderId: project.folderId ?? null,
+      batchId: batchId ?? null,
+      source,
+      label,
+      createdAt: now(),
+      project: structuredClone(project),
+    });
+  }
+  applyFolderStyle(folderId: string | null, input: unknown) {
+    const data = folderStyleSchema.parse(input);
+    const folder = folderId ? this.folder(folderId) : null;
+    const style = data.stylePresetId ? this.store.get<StylePreset>('styles', data.stylePresetId) : null;
+    if (data.stylePresetId && !style) throw new StudioError('그림체 프리셋을 찾을 수 없습니다.', 404);
+    const overwriteExisting = data.overwriteExisting === true;
+    const label = style ? `폴더 화풍 ‘${style.name}’ 일괄 적용 전` : '폴더 화풍 기본값 초기화 전';
+    return this.store.transaction(() => {
+      const timestamp = now();
+      if (folder) this.store.put<ProjectFolder>('folders', { ...folder, stylePresetId: data.stylePresetId, updatedAt: timestamp });
+      const scoped = this.store.list<Project>('projects').filter(p => (p.folderId ?? null) === folderId);
+      const batchId = id();
+      let updated = 0, skipped = 0;
+      for (const p of scoped) {
+        const hasValidStyle = !!p.stylePresetId && !!this.store.get<StylePreset>('styles', p.stylePresetId);
+        if (!overwriteExisting && hasValidStyle) { skipped++; continue; }
+        if ((p.stylePresetId ?? null) === data.stylePresetId) { skipped++; continue; }
+        this.recordSnapshot(p, 'folder-style', label, batchId);
+        this.store.put<Project>('projects', { ...p, stylePresetId: data.stylePresetId, revision: p.revision + 1, updatedAt: timestamp });
+        updated++;
+      }
+      return { ok: true as const, folderId, stylePresetId: data.stylePresetId, updated, skipped, batchId: updated > 0 ? batchId : null };
+    });
+  }
+  listProjectSnapshots(projectId: string) {
+    this.project(projectId);
+    return this.store.listProjectSnapshots(projectId);
+  }
+  createProjectCheckpoint(projectId: string, input?: unknown) {
+    const data = checkpointSchema.parse(input ?? {});
+    const p = this.project(projectId);
+    return this.recordSnapshot(p, 'checkpoint', data.label || `수동 백업 (rev ${p.revision})`);
+  }
+  createFolderCheckpoint(folderId: string | null, input?: unknown) {
+    const data = checkpointSchema.parse(input ?? {});
+    const folder = folderId ? this.folder(folderId) : null;
+    const scoped = this.store.list<Project>('projects').filter(p => (p.folderId ?? null) === folderId);
+    if (!scoped.length) throw new StudioError('백업할 캐릭터가 이 폴더에 없습니다.');
+    const batchId = id();
+    const label = data.label || `${folder ? folder.name : '미분류'} 폴더 백업`;
+    return this.store.transaction(() => {
+      for (const p of scoped) this.recordSnapshot(p, 'checkpoint', label, batchId);
+      return { ok: true as const, batchId, label, count: scoped.length, createdAt: now() };
+    });
+  }
+  listFolderRollbackSummary(folderId: string | null) {
+    if (folderId) this.folder(folderId);
+    const scoped = this.store.list<Project>('projects').filter(p => (p.folderId ?? null) === folderId);
+    const ids = scoped.map(p => p.id);
+    const allSnaps = this.store.listSnapshotsByProjectIds(ids);
+    const lastAiByProject = new Map<string, ProjectSnapshot>();
+    const batches = new Map<string, { batchId: string; label: string; source: SnapshotSource; createdAt: string; count: number; projectNames: string[] }>();
+    for (const snap of allSnaps) {
+      if (snap.source === 'ai-plan' && !lastAiByProject.has(snap.projectId)) lastAiByProject.set(snap.projectId, snap);
+      if (snap.batchId) {
+        const existing = batches.get(snap.batchId);
+        if (existing) {
+          existing.count++;
+          if (!existing.projectNames.includes(snap.project.name)) existing.projectNames.push(snap.project.name);
+        } else {
+          batches.set(snap.batchId, { batchId: snap.batchId, label: snap.label, source: snap.source, createdAt: snap.createdAt, count: 1, projectNames: [snap.project.name] });
+        }
+      }
+    }
+    return {
+      projectCount: scoped.length,
+      lastAiEligible: [...lastAiByProject.values()].map(s => ({ projectId: s.projectId, projectName: s.project.name, snapshotId: s.id, createdAt: s.createdAt })),
+      batches: [...batches.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+    };
+  }
+  private restoreProjectFromSnapshot(current: Project, snap: ProjectSnapshot, restoreImageSelections: boolean): Project {
+    const validAssets = new Set(this.store.list<Asset>('assets').filter(a => a.projectId === current.id).map(a => a.id));
+    const currentByKey = new Map(current.presets.map(p => [p.key, p]));
+    const restoredPresets: Preset[] = snap.project.presets.map(sp => {
+      const cur = currentByKey.get(sp.key);
+      const keepResult = restoreImageSelections
+        ? (sp.resultAssetId && validAssets.has(sp.resultAssetId) ? sp.resultAssetId : cur?.resultAssetId ?? null)
+        : (cur?.resultAssetId ?? (sp.resultAssetId && validAssets.has(sp.resultAssetId) ? sp.resultAssetId : null));
+      return {
+        ...structuredClone(sp),
+        id: cur?.id ?? sp.id,
+        resultAssetId: keepResult,
+        revision: Math.max(cur?.revision ?? 0, sp.revision) + 1,
+      };
+    });
+    const stylePresetId = snap.project.stylePresetId && this.store.get<StylePreset>('styles', snap.project.stylePresetId)
+      ? snap.project.stylePresetId
+      : null;
+    const references = snap.project.references.filter(r => validAssets.has(r.assetId)).map(r => ({ ...r }));
+    return this.store.put<Project>('projects', {
+      ...current,
+      name: snap.project.name,
+      exportName: snap.project.exportName,
+      sheet: snap.project.sheet,
+      characterTags: snap.project.characterTags,
+      characterNaturalLanguage: snap.project.characterNaturalLanguage ?? '',
+      negativeTags: snap.project.negativeTags,
+      design: snap.project.design ? structuredClone(snap.project.design) : undefined,
+      stylePresetId,
+      references,
+      presets: restoredPresets,
+      revision: current.revision + 1,
+      updatedAt: now(),
+    });
+  }
+  rollbackProject(projectId: string, input: unknown) {
+    const data = rollbackProjectSchema.parse(input);
+    const snap = this.store.getSnapshot(data.snapshotId);
+    if (!snap || snap.projectId !== projectId) throw new StudioError('롤백할 스냅샷을 찾을 수 없습니다.', 404);
+    const restoreImageSelections = data.restoreImageSelections === true;
+    return this.store.transaction(() => {
+      const current = this.project(projectId);
+      const backup = this.recordSnapshot(current, 'pre-rollback', data.presetKey ? `프리셋 ‘${data.presetKey}’ 롤백 직전 자동 백업` : '캐릭터 롤백 직전 자동 백업');
+      if (data.presetKey) {
+        const snapPreset = snap.project.presets.find(p => p.key === data.presetKey);
+        if (!snapPreset) throw new StudioError('해당 스냅샷에 선택한 프리셋이 존재하지 않습니다.', 404);
+        const validAssets = new Set(this.store.list<Asset>('assets').filter(a => a.projectId === current.id).map(a => a.id));
+        const existingIdx = current.presets.findIndex(p => p.key === data.presetKey);
+        const cur = existingIdx >= 0 ? current.presets[existingIdx]! : undefined;
+        const keepResult = restoreImageSelections
+          ? (snapPreset.resultAssetId && validAssets.has(snapPreset.resultAssetId) ? snapPreset.resultAssetId : cur?.resultAssetId ?? null)
+          : (cur?.resultAssetId ?? (snapPreset.resultAssetId && validAssets.has(snapPreset.resultAssetId) ? snapPreset.resultAssetId : null));
+        const restoredPreset: Preset = {
+          ...structuredClone(snapPreset),
+          id: cur?.id ?? snapPreset.id,
+          resultAssetId: keepResult,
+          revision: Math.max(cur?.revision ?? 0, snapPreset.revision) + 1,
+        };
+        const nextPresets = existingIdx >= 0
+          ? current.presets.map((p, i) => i === existingIdx ? restoredPreset : p)
+          : [...current.presets, restoredPreset];
+        const updated = this.store.put<Project>('projects', { ...current, presets: nextPresets, revision: current.revision + 1, updatedAt: now() });
+        return { project: updated, backupSnapshotId: backup.id, presetKey: data.presetKey };
+      }
+      const updated = this.restoreProjectFromSnapshot(current, snap, restoreImageSelections);
+      return { project: updated, backupSnapshotId: backup.id };
+    });
+  }
+  rollbackFolder(folderId: string | null, input: unknown) {
+    const data = rollbackFolderSchema.parse(input);
+    if (folderId) this.folder(folderId);
+    const restoreImageSelections = data.restoreImageSelections === true;
+    return this.store.transaction(() => {
+      const scoped = this.store.list<Project>('projects').filter(p => (p.folderId ?? null) === folderId);
+      const targets: { project: Project; snap: ProjectSnapshot }[] = [];
+      if (data.mode === 'last-ai') {
+        const allSnaps = this.store.listSnapshotsByProjectIds(scoped.map(p => p.id));
+        const latestAi = new Map<string, ProjectSnapshot>();
+        for (const s of allSnaps) if (s.source === 'ai-plan' && !latestAi.has(s.projectId)) latestAi.set(s.projectId, s);
+        for (const p of scoped) {
+          const snap = latestAi.get(p.id);
+          if (snap) targets.push({ project: p, snap });
+        }
+      } else {
+        if (!data.batchId) throw new StudioError('롤백할 폴더 백업 시점을 선택하세요.');
+        const batchSnaps = this.store.listBatchSnapshots(data.batchId);
+        const byProject = new Map(batchSnaps.map(s => [s.projectId, s]));
+        for (const p of scoped) {
+          const snap = byProject.get(p.id);
+          if (snap) targets.push({ project: p, snap });
+        }
+      }
+      if (!targets.length) throw new StudioError('이 폴더에서 롤백할 수 있는 스냅샷 기록이 없습니다.');
+      const backupBatchId = id();
+      for (const { project } of targets) this.recordSnapshot(project, 'pre-rollback', '폴더 롤백 직전 자동 백업', backupBatchId);
+      for (const { project, snap } of targets) this.restoreProjectFromSnapshot(project, snap, restoreImageSelections);
+      return { ok: true as const, restored: targets.length, skipped: scoped.length - targets.length, backupBatchId };
+    });
+  }
   createProject(input: unknown): Project {
     const data = projectCreateSchema.parse(input);
-    if (data.folderId) this.folder(data.folderId);
-    const p: Project = { id: id(), name: data.name, exportName: data.exportName ?? data.name, folderId: data.folderId ?? null, sheet: data.sheet ?? '', characterTags: data.characterTags ?? '', characterNaturalLanguage: data.characterNaturalLanguage ?? '', negativeTags: data.negativeTags ?? '', presets: EMOTIONS.map(([key,label]) => makePreset(key,label,'')), references: [], revision: 1, createdAt: now(), updatedAt: now() };
+    const folder = data.folderId ? this.folder(data.folderId) : null;
+    const inheritedStyle = folder?.stylePresetId && this.store.get<StylePreset>('styles', folder.stylePresetId) ? folder.stylePresetId : null;
+    const p: Project = { id: id(), name: data.name, exportName: data.exportName ?? data.name, folderId: data.folderId ?? null, stylePresetId: inheritedStyle, sheet: data.sheet ?? '', characterTags: data.characterTags ?? '', characterNaturalLanguage: data.characterNaturalLanguage ?? '', negativeTags: data.negativeTags ?? '', presets: EMOTIONS.map(([key,label]) => makePreset(key,label,'')), references: [], revision: 1, createdAt: now(), updatedAt: now() };
     return this.store.put('projects', p);
   }
   updateProject(projectId: string, input: unknown) {
     const data = projectPatchSchema.parse(input), p = this.project(projectId);
+    if (data.stylePresetId) {
+      const style = this.store.get<StylePreset>('styles', data.stylePresetId);
+      if (!style) throw new StudioError('선택한 화풍 프리셋을 찾을 수 없습니다.', 404);
+    }
     if (data.references) for (const ref of data.references) { const a = this.store.get<Asset>('assets', ref.assetId); if (!a || a.projectId !== projectId) throw new StudioError('이 캐릭터에 등록한 이미지로 레퍼런스를 선택하세요.'); }
+    this.recordSnapshot(p, 'manual', '캐릭터 수정 전');
     return this.store.put('projects', { ...p, ...data, revision: p.revision + 1, updatedAt: now() });
   }
   async addReferencesFromAssets(projectId: string, input: unknown) {
@@ -124,6 +343,7 @@ export class Studio {
     this.project(projectId);
     for (const j of this.store.list<Job>('jobs')) if (j.projectId === projectId && ['queued','waiting','running'].includes(j.status)) this.cancelJob(j.id);
     this.store.remove('projects', projectId);
+    this.store.deleteProjectSnapshots(projectId);
   }
   addPreset(projectId: string, input: unknown) {
     const data = presetSchema.parse(input), p = this.project(projectId);
@@ -134,10 +354,12 @@ export class Studio {
   updatePreset(projectId: string, presetId: string, input: unknown) {
     const data = presetSchema.partial().parse(input), p = this.project(projectId), preset = this.preset(p, presetId);
     if (data.key && p.presets.some(x => x.id !== presetId && x.key === data.key)) throw new StudioError('이미 존재하는 감정 키입니다.');
+    this.recordSnapshot(p, 'manual', `프리셋 ‘${preset.label}’ 수정 전`);
     Object.assign(preset, data, { revision: preset.revision + 1 }); p.updatedAt = now(); this.store.put('projects', p); return preset;
   }
   deletePreset(projectId: string, presetId: string) {
-    const p = this.project(projectId); this.preset(p,presetId);
+    const p = this.project(projectId), preset = this.preset(p,presetId);
+    this.recordSnapshot(p, 'manual', `프리셋 ‘${preset.label}’ 삭제 전`);
     for (const j of this.store.list<Job>('jobs')) if (j.presetId === presetId && ['queued','waiting','running'].includes(j.status)) this.cancelJob(j.id);
     p.presets = p.presets.filter(x => x.id !== presetId); p.updatedAt = now(); this.store.put('projects', p);
   }
@@ -145,7 +367,8 @@ export class Studio {
   applyStyle(styleId: string) { const s = this.store.get<StylePreset>('styles',styleId); if (!s) throw new StudioError('그림체 프리셋을 찾을 수 없습니다.',404); return this.saveSettings({ ...(s.generation ?? {}), stylePrompt: s.stylePrompt, qualityPrompt: s.qualityPrompt, suffixPrompt: s.suffixPrompt, negativePrompt: s.negativePrompt }); }
   saveAgentPlan(input: unknown) {
     const plan = agentPlanSchema.parse(input);
-    const settings = this.store.settings;
+    const initialProject = this.project(plan.projectId);
+    const settings = this.resolveProjectSettings(initialProject);
     if (plan.targetModel !== settings.model || plan.promptContextFingerprint !== promptContextFingerprint(settings)) throw new StudioError('설계 중 모델 또는 생성 설정이 수정되었습니다. 최신 모델별 설계 자료를 다시 읽고 반영하세요.',409);
     validatePromptPlan(plan, settings);
     if (plan.negativeTags !== undefined) validateAgentTags(plan.negativeTags);
@@ -172,6 +395,7 @@ export class Studio {
         const existing = project.presets.find(preset => preset.key === spec.key);
         if (existing?.enabled && spec.enabled === false) throw new StudioError(`${existing.label}: 활성 감정을 끄는 방식으로 설계를 건너뛸 수 없습니다.`);
       }
+      this.recordSnapshot(project, 'ai-plan', `AI 디자인 적용 전 (rev ${project.revision})`);
       const timestamp = now();
       project.characterTags = characterTags;
       project.characterNaturalLanguage = plan.design.naturalLanguage ?? '';
@@ -233,7 +457,8 @@ export class Studio {
     const data = batchSchema.parse(input);
     const projects = data.projectIds ? [...new Set(data.projectIds)].map(projectId => this.project(projectId)) : this.store.list<Project>('projects');
     for (const project of projects) {
-      const status = designStatus(project, this.store.settings.model);
+      const projectSettings = this.resolveProjectSettings(project);
+      const status = designStatus(project, projectSettings.model);
       if (status === 'missing') throw new StudioError(`${project.name}: 시트를 읽고 캐릭터 디자인과 모든 활성 감정 프리셋을 설계한 뒤 생성하세요.`);
       if (status === 'outdated') throw new StudioError(`${project.name}: 시트가 바뀌었거나 아직 해석하지 않은 감정, 모델·프롬프트 작성 기준 변경이 있습니다. 최신 자료로 디자인을 보완한 뒤 생성하세요.`);
       for (const preset of project.presets.filter(preset => preset.enabled && (!data.presetIds || data.presetIds.includes(preset.id)))) {
@@ -243,17 +468,18 @@ export class Studio {
     return this.enqueue(data);
   }
   enqueue(input: unknown) {
-    const data = uiBatchSchema.parse(input), settings = this.store.settings;
-    if (settings.background === 'transparent' && !settings.model.startsWith('v5')) throw new StudioError('투명 생성은 V5에서 지원됩니다. 모델 또는 배경 설정을 바꿔 주세요.');
-    if (settings.model.startsWith('v5') && (settings.guidance>10||settings.sampler==='ddim_v3')) throw new StudioError('V5는 Guidance 0~10을 사용하며 ddim_v3 샘플러는 지원하지 않습니다. 생성 설정을 수정해 주세요.');
+    const data = uiBatchSchema.parse(input);
     const projects = data.projectIds ? [...new Set(data.projectIds)].map(pid => this.project(pid)) : this.store.list<Project>('projects');
     if (!projects.length) throw new StudioError('먼저 캐릭터를 추가하세요.');
     const active = this.store.list<Job>('jobs').filter(j => ['queued','running','waiting'].includes(j.status));
-    const candidates: { p: Project; preset: Preset; refs: Reference[] }[] = [];
+    const candidates: { p: Project; preset: Preset; refs: Reference[]; projectSettings: Settings }[] = [];
     for (const p of projects) {
+      const projectSettings = this.resolveProjectSettings(p);
+      if (projectSettings.background === 'transparent' && !projectSettings.model.startsWith('v5')) throw new StudioError(`${p.name}: 투명 생성은 V5에서 지원됩니다. 모델 또는 배경 설정을 바꿔 주세요.`);
+      if (projectSettings.model.startsWith('v5') && (projectSettings.guidance>10||projectSettings.sampler==='ddim_v3')) throw new StudioError(`${p.name}: V5는 Guidance 0~10을 사용하며 ddim_v3 샘플러는 지원하지 않습니다. 생성 설정을 수정해 주세요.`);
       const refs = p.references.filter(x => x.enabled);
       if(refs.length>8)throw new StudioError(`${p.name}: 동시에 사용할 수 있는 참고 이미지는 최대 8개입니다.`);
-      if (!settings.model.startsWith('v5')) {
+      if (!projectSettings.model.startsWith('v5')) {
         if (refs.some(r => r.mode === 'outfit')) throw new StudioError(`${p.name}: 의상(Outfit) 레퍼런스는 V5에서만 지원됩니다. 모델을 V5로 바꾸거나 참조 유형을 변경하세요.`);
         if (refs.some(r => r.strength > 1)) throw new StudioError(`${p.name}: V4.5에서 참조 강도는 최대 1까지 사용할 수 있습니다. 모델을 V5로 바꾸거나 강도를 1 이하로 낮추세요.`);
       }
@@ -263,19 +489,19 @@ export class Studio {
         if (active.some(j => j.projectId === p.id && j.presetId === preset.id)) continue;
         if (!p.characterTags.trim()) throw new StudioError(`${p.name}: 캐릭터 외형 태그가 비어 있습니다. 시트로 디자인을 설계하거나 외형 태그를 직접 작성하세요.`);
         if (!preset.prompt.trim()) throw new StudioError(`${p.name} · ${preset.label}: 감정 프리셋이 아직 비어 있습니다. 캐릭터에 맞는 표정·행동을 설계하거나 직접 작성하세요.`);
-        candidates.push({ p,preset,refs });
+        candidates.push({ p,preset,refs,projectSettings });
       }
     }
     if (!candidates.length) return { batchId: null, queued: 0, message: '추가할 작업이 없습니다. 기존 이미지는 직접 재생성할 수 있습니다.' };
-    const resolveSettings = (preset: Preset): Settings => ({ ...settings, width: preset.width ?? settings.width, height: preset.height ?? settings.height });
-    for (const { preset } of candidates) { const s = resolveSettings(preset); if (s.width * s.height > 4194304) throw new StudioError(`${preset.label}: 이미지 크기는 최대 4 메가픽셀입니다.`); }
-    if (candidates.some(x => !isFreeEligible(resolveSettings(x.preset), false)) && !settings.allowAnlas) throw new StudioError('현재 해상도·스텝 설정은 Anlas를 사용할 수 있습니다. 무료 조건으로 바꾸거나 설정에서 Anlas 사용을 켜 주세요.');
-    if (candidates.some(x => x.refs.length > 0) && !settings.allowAnlas && !data.confirmReferenceAnlas) throw new StudioError('레퍼런스 생성에는 Anlas가 사용됩니다. 확인 후 진행하거나 설정에서 Anlas 사용을 켜 주세요.');
+    const resolveSettings = (base: Settings, preset: Preset): Settings => ({ ...base, width: preset.width ?? base.width, height: preset.height ?? base.height });
+    for (const { preset, projectSettings } of candidates) { const s = resolveSettings(projectSettings, preset); if (s.width * s.height > 4194304) throw new StudioError(`${preset.label}: 이미지 크기는 최대 4 메가픽셀입니다.`); }
+    if (candidates.some(x => !isFreeEligible(resolveSettings(x.projectSettings, x.preset), false) && !x.projectSettings.allowAnlas)) throw new StudioError('현재 해상도·스텝 설정은 Anlas를 사용할 수 있습니다. 무료 조건으로 바꾸거나 설정에서 Anlas 사용을 켜 주세요.');
+    if (candidates.some(x => x.refs.length > 0 && !x.projectSettings.allowAnlas) && !data.confirmReferenceAnlas) throw new StudioError('레퍼런스 생성에는 Anlas가 사용됩니다. 확인 후 진행하거나 설정에서 Anlas 사용을 켜 주세요.');
     const batchId = id();
-    this.store.transaction(() => { for (const { p,preset,refs } of candidates) {
+    this.store.transaction(() => { for (const { p,preset,refs,projectSettings } of candidates) {
       if (data.force && preset.suppressed) { preset.suppressed = false; this.store.put('projects',p); }
-      const jobSettings: Settings = { ...resolveSettings(preset), ...(refs.length > 0 && data.confirmReferenceAnlas ? { allowAnlas: true } : {}) };
-      this.store.put<Job>('jobs',{ id: id(), batchId, projectId:p.id,presetId:preset.id,projectName:p.name,presetLabel:preset.label,status:'queued',createdAt:now(),projectRevision:p.revision,presetRevision:preset.revision,settings:jobSettings,...composePrompt(jobSettings,p,preset),references:refs.map(r=>({...r})),seed:preset.seed ?? settings.seed ?? randomInt(0,4294967296) });
+      const jobSettings: Settings = { ...resolveSettings(projectSettings, preset), ...(refs.length > 0 && data.confirmReferenceAnlas ? { allowAnlas: true } : {}) };
+      this.store.put<Job>('jobs',{ id: id(), batchId, projectId:p.id,presetId:preset.id,projectName:p.name,presetLabel:preset.label,status:'queued',createdAt:now(),projectRevision:p.revision,presetRevision:preset.revision,settings:jobSettings,...composePrompt(jobSettings,p,preset),references:refs.map(r=>({...r})),seed:preset.seed ?? projectSettings.seed ?? randomInt(0,4294967296) });
     } this.store.paused = false; });
     return { batchId, queued: candidates.length };
   }

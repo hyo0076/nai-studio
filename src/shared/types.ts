@@ -29,11 +29,22 @@ export interface Preset {
 }
 export interface Project {
   id: string; name: string; exportName: string; sheet: string; characterTags: string; negativeTags: string; characterNaturalLanguage?: string;
-  folderId?: string | null;
+  folderId?: string | null; stylePresetId?: string | null;
   presets: Preset[]; references: Reference[]; revision: number; createdAt: string; updatedAt: string;
   source?: string; importWarnings?: string[]; design?: CharacterDesign;
 }
-export interface ProjectFolder { id: string; name: string; createdAt: string; updatedAt: string }
+export interface ProjectFolder { id: string; name: string; stylePresetId?: string | null; createdAt: string; updatedAt: string }
+export type SnapshotSource = 'ai-plan' | 'manual' | 'folder-style' | 'checkpoint' | 'pre-rollback';
+export interface ProjectSnapshot {
+  id: string;
+  projectId: string;
+  folderId: string | null;
+  batchId?: string | null;
+  source: SnapshotSource;
+  label: string;
+  createdAt: string;
+  project: Project;
+}
 export interface Asset {
   id: string; projectId: string; presetId: string | null; filename: string; mime: string;
   width: number; height: number; size: number; createdAt: string;

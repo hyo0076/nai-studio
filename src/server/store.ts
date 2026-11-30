@@ -3,7 +3,7 @@ import { randomUUID, randomBytes, createCipheriv, createDecipheriv } from 'node:
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_SETTINGS, type Settings, type Account, type Project, type ProjectFolder, type Asset, type Job, type StylePreset, type GuideModule, type StudioState } from '../shared/types.js';
+import { DEFAULT_SETTINGS, type Settings, type Account, type Project, type ProjectFolder, type ProjectSnapshot, type Asset, type Job, type StylePreset, type GuideModule, type StudioState } from '../shared/types.js';
 import { DEFAULT_GUIDE_MODULES } from './design-workflow.js';
 
 type Table = 'projects' | 'folders' | 'assets' | 'jobs' | 'accounts' | 'styles' | 'modules';
@@ -39,12 +39,18 @@ export class Store {
     this.db = new DatabaseSync(path.join(dataDir, 'studio.sqlite'));
     this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);');
     for (const t of tables) this.db.exec(`CREATE TABLE IF NOT EXISTS ${t} (id TEXT PRIMARY KEY, value TEXT NOT NULL)`);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS snapshots (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, folder_id TEXT, batch_id TEXT, source TEXT NOT NULL, created_at TEXT NOT NULL, value TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS idx_snapshots_project ON snapshots(project_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_snapshots_batch ON snapshots(batch_id);`);
     if (!this.meta('settings')) this.setMeta('settings', DEFAULT_SETTINGS);
     if (this.meta('paused') === undefined) this.setMeta('paused', true);
     for (const def of DEFAULT_GUIDE_MODULES) {
-      if (!this.get<GuideModule>('modules', def.id)) {
+      const existing = this.get<GuideModule>('modules', def.id);
+      if (!existing) {
         const ts = now();
         this.put<GuideModule>('modules', { ...def, createdAt: ts, updatedAt: ts });
+      } else if (def.id === 'builtin-design-workflow' && existing.content.includes("Preserve the user's chosen style and framing.")) {
+        this.put<GuideModule>('modules', { ...existing, content: existing.content.replace("Preserve the user's chosen style and framing.", "Preserve the user's chosen style and background, while choosing framing and image dimensions individually per preset via presets[].framing, presets[].width, and presets[].height."), updatedAt: now() });
       }
     }
     for (const j of this.list<Job>('jobs')) if (j.status === 'running') this.put('jobs', { ...j, status: 'uncertain', error: '앱이 종료되어 생성 결과를 확인하지 못했습니다. 확인 후 직접 재시도하세요.' });
@@ -73,5 +79,39 @@ export class Store {
   accounts(): Account[] { return this.list<StoredAccount>('accounts').map(({ encryptedToken: _, ...a }) => a); }
   state(): StudioState { return { settings: this.settings, projects: this.list<Project>('projects'), folders: this.list<ProjectFolder>('folders'), assets: this.list<Asset>('assets'), jobs: this.list<Job>('jobs'), accounts: this.accounts(), styles: this.list<StylePreset>('styles').map(({ raw: _, ...s }) => s), modules: this.list<GuideModule>('modules'), paused: this.paused, activeAccountId: this.meta<string>('activeAccountId') ?? null }; }
   serializedState(): string { if (!this.cachedStateJson) this.cachedStateJson = JSON.stringify(this.state()); return this.cachedStateJson; }
+  addSnapshot(snap: ProjectSnapshot, maxPerProject = 25) {
+    this.db.prepare('INSERT INTO snapshots(id,project_id,folder_id,batch_id,source,created_at,value) VALUES(?,?,?,?,?,?,?)')
+      .run(snap.id, snap.projectId, snap.folderId ?? null, snap.batchId ?? null, snap.source, snap.createdAt, JSON.stringify(snap));
+    // Keep up to maxPerProject recent snapshots per character (prioritizing latest ai-plan/checkpoint if trimming)
+    const rows = this.db.prepare('SELECT id, source FROM snapshots WHERE project_id=? ORDER BY created_at DESC, rowid DESC').all(snap.projectId) as { id: string; source: string }[];
+    if (rows.length > maxPerProject) {
+      const keep = new Set(rows.slice(0, maxPerProject).map(r => r.id));
+      const latestAi = rows.find(r => r.source === 'ai-plan');
+      if (latestAi) keep.add(latestAi.id);
+      for (const row of rows) if (!keep.has(row.id)) this.db.prepare('DELETE FROM snapshots WHERE id=?').run(row.id);
+    }
+    return snap;
+  }
+  getSnapshot(snapshotId: string): ProjectSnapshot | undefined {
+    const row = this.db.prepare('SELECT value FROM snapshots WHERE id=?').get(snapshotId) as { value: string } | undefined;
+    return row ? JSON.parse(row.value) as ProjectSnapshot : undefined;
+  }
+  listProjectSnapshots(projectId: string): ProjectSnapshot[] {
+    return (this.db.prepare('SELECT value FROM snapshots WHERE project_id=? ORDER BY created_at DESC, rowid DESC').all(projectId) as { value: string }[])
+      .map(r => JSON.parse(r.value) as ProjectSnapshot);
+  }
+  listBatchSnapshots(batchId: string): ProjectSnapshot[] {
+    return (this.db.prepare('SELECT value FROM snapshots WHERE batch_id=? ORDER BY created_at DESC, rowid DESC').all(batchId) as { value: string }[])
+      .map(r => JSON.parse(r.value) as ProjectSnapshot);
+  }
+  listSnapshotsByProjectIds(projectIds: readonly string[]): ProjectSnapshot[] {
+    if (!projectIds.length) return [];
+    const placeholders = projectIds.map(() => '?').join(',');
+    return (this.db.prepare(`SELECT value FROM snapshots WHERE project_id IN (${placeholders}) ORDER BY created_at DESC, rowid DESC`).all(...projectIds) as { value: string }[])
+      .map(r => JSON.parse(r.value) as ProjectSnapshot);
+  }
+  deleteProjectSnapshots(projectId: string) {
+    this.db.prepare('DELETE FROM snapshots WHERE project_id=?').run(projectId);
+  }
   close() { this.db.close(); }
 }
