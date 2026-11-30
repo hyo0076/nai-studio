@@ -126,6 +126,9 @@ export function ReferenceDialog({ project, state, refresh, onClose }: {
   const [drafts, setDrafts] = useState<Reference[]>(() => project.references.map(r => ({ ...r })));
   const [dirty, setDirty] = useState(false);
   const [showPicker, setShowPicker] = useState(false);
+  const [pickerProjectId, setPickerProjectId] = useState<string>(project.id);
+  const [pickerSearch, setPickerSearch] = useState('');
+  const [pickerMode, setPickerMode] = useState<Reference['mode']>('character');
   const [drag, setDrag] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const task = useTask(refresh);
@@ -135,12 +138,30 @@ export function ReferenceDialog({ project, state, refresh, onClose }: {
   }, [project.revision, dirty]);
 
   const assetMap = useMemo(() => new Map(state.assets.map(a => [a.id, a])), [state.assets]);
-  const presetAssets = useMemo(() => project.presets.flatMap(preset => {
-    const asset = preset.resultAssetId ? assetMap.get(preset.resultAssetId) : undefined;
-    return asset ? [{ preset, asset }] : [];
-  }), [project.presets, assetMap]);
+  const folderNameMap = useMemo(() => new Map((state.folders ?? []).map(f => [f.id, f.name])), [state.folders]);
+  const pickerProjects = useMemo(() => {
+    const q = pickerSearch.trim().toLowerCase();
+    return [...state.projects]
+      .sort((a, b) => (a.id === project.id ? -1 : b.id === project.id ? 1 : (a.folderId === project.folderId ? -1 : b.folderId === project.folderId ? 1 : a.name.localeCompare(b.name, 'ko'))))
+      .filter(p => !q || p.name.toLowerCase().includes(q) || (p.folderId && (folderNameMap.get(p.folderId) ?? '').toLowerCase().includes(q)));
+  }, [state.projects, project.id, project.folderId, pickerSearch, folderNameMap]);
+  const sourceProject = state.projects.find(p => p.id === pickerProjectId) ?? project;
+  const pickerAssets = useMemo(() => {
+    const items: Array<{ key: string; label: string; asset: Asset }> = [];
+    const seen = new Set<string>();
+    for (const ref of sourceProject.references) {
+      const a = assetMap.get(ref.assetId);
+      if (a && !seen.has(a.id)) { seen.add(a.id); items.push({ key: `ref-${a.id}`, label: `참고 · ${ref.mode}`, asset: a }); }
+    }
+    for (const preset of sourceProject.presets) {
+      const a = preset.resultAssetId ? assetMap.get(preset.resultAssetId) : undefined;
+      if (a && !seen.has(a.id)) { seen.add(a.id); items.push({ key: `preset-${preset.id}`, label: preset.label, asset: a }); }
+    }
+    return items;
+  }, [sourceProject, assetMap]);
 
   const activeCount = drafts.filter(r => r.enabled).length;
+  const isV5 = state.settings.model.startsWith('v5');
   const modelLabel = state.settings.model.replace('v', 'V').replace('-', ' ');
 
   async function saveDrafts(nextDrafts = drafts) {
@@ -185,7 +206,7 @@ export function ReferenceDialog({ project, state, refresh, onClose }: {
   function addFromExistingAsset(assetId: string) {
     void task.run(async () => {
       if (dirty) await api(`/api/projects/${project.id}`, 'PATCH', { references: drafts });
-      const res = await api<{ project: Project }>(`/api/projects/${project.id}/references/from-assets`, 'POST', { assetIds: [assetId], mode: 'character' });
+      const res = await api<{ project: Project }>(`/api/projects/${project.id}/references/from-assets`, 'POST', { assetIds: [assetId], mode: !isV5 && pickerMode === 'outfit' ? 'character' : pickerMode });
       setDrafts(res.project.references.map(r => ({ ...r })));
       setDirty(false);
     });
@@ -210,26 +231,45 @@ export function ReferenceDialog({ project, state, refresh, onClose }: {
         <Button variant="primary" busy={task.busy} disabled={drafts.length >= 16} onClick={() => fileInput.current?.click()}>
           <Upload size={15} />파일에서 참고 그림 추가
         </Button>
-        <Button busy={task.busy} disabled={!presetAssets.length || drafts.length >= 16} onClick={() => setShowPicker(v => !v)}>
-          <Images size={15} />{showPicker ? '캐릭터 에셋 목록 접기' : `현재 캐릭터 이미지에서 선택 (${presetAssets.length})`}
+        <Button busy={task.busy} disabled={drafts.length >= 16} onClick={() => setShowPicker(v => !v)}>
+          <Images size={15} />{showPicker ? '가져오기 패널 접기' : '현재 · 다른 캐릭터에서 가져오기'}
         </Button>
         {dirty && <Button busy={task.busy} onClick={() => void task.run(() => saveDrafts())}><Save size={15} />지금 저장</Button>}
       </div>
 
-      {showPicker && presetAssets.length > 0 && (
+      {showPicker && (
         <div className="ref-asset-picker">
           <div className="section-heading">
-            <strong>클릭하면 참고 이미지로 복사·등록돼요 (에셋 보드에서 우클릭으로도 추가 가능!)</strong>
+            <strong>현재 캐릭터 또는 다른 캐릭터의 에셋·참고 이미지를 클릭해 복사·등록하세요</strong>
             <IconButton label="목록 닫기" onClick={() => setShowPicker(false)}><X size={15} /></IconButton>
           </div>
-          <div className="ref-asset-picker-grid">
-            {presetAssets.map(({ preset, asset }) => (
-              <button type="button" key={preset.id} className="ref-picker-tile" disabled={task.busy || drafts.length >= 16} onClick={() => addFromExistingAsset(asset.id)} title={`${preset.label} 이미지를 레퍼런스에 추가`}>
-                <img src={asset.url} alt={preset.label} loading="lazy" />
-                <span>{preset.label}</span>
-              </button>
-            ))}
+          <div className="ref-picker-filters">
+            <input value={pickerSearch} onChange={e => setPickerSearch(e.target.value)} placeholder="캐릭터 · 폴더 이름 검색" aria-label="가져올 캐릭터 검색" />
+            <select value={sourceProject.id} onChange={e => setPickerProjectId(e.target.value)} aria-label="가져올 캐릭터 선택">
+              {pickerProjects.map(p => {
+                const fLabel = p.folderId ? folderNameMap.get(p.folderId) : '미분류';
+                return <option key={p.id} value={p.id}>{p.id === project.id ? `★ 현재 캐릭터 · ${p.name}` : `[${fLabel}] ${p.name}`}</option>;
+              })}
+            </select>
+            <select value={!isV5 && pickerMode === 'outfit' ? 'character' : pickerMode} onChange={e => setPickerMode(e.target.value as Reference['mode'])} aria-label="추가할 참조 유형">
+              <option value="character">유형: 캐릭터</option>
+              <option value="style">유형: 화풍</option>
+              <option value="character&style">유형: 캐릭터 + 화풍</option>
+              <option value="outfit" disabled={!isV5}>유형: 의상 (V5)</option>
+            </select>
           </div>
+          {pickerAssets.length === 0 ? (
+            <p className="field-hint">선택한 캐릭터({sourceProject.name})에 등록된 에셋이나 참고 이미지가 아직 없어요.</p>
+          ) : (
+            <div className="ref-asset-picker-grid">
+              {pickerAssets.map(({ key, label, asset }) => (
+                <button type="button" key={key} className="ref-picker-tile" disabled={task.busy || drafts.length >= 16} onClick={() => addFromExistingAsset(asset.id)} title={`${sourceProject.name} · ${label} 이미지를 레퍼런스에 추가`}>
+                  <img src={asset.url} alt={label} loading="lazy" />
+                  <span>{label}</span>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
 

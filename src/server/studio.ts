@@ -316,7 +316,7 @@ export class Studio {
     if (p.references.length + uniqueIds.length > 16) throw new StudioError('참고 이미지는 캐릭터당 최대 16개까지 보관할 수 있습니다.');
     const sources = uniqueIds.map(assetId => {
       const a = this.store.get<Asset>('assets', assetId);
-      if (!a || a.projectId !== projectId) throw new StudioError('이 캐릭터에 속한 이미지만 레퍼런스에 추가할 수 있습니다.');
+      if (!a) throw new StudioError('레퍼런스에 추가할 이미지를 찾을 수 없습니다.', 404);
       return a;
     });
     const createdAssets: Asset[] = [];

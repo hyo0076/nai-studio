@@ -271,12 +271,18 @@ test('studio allows V5 precise references (including outfit and strength up to 5
     assert.equal((capturedRefs[0] as { mode: string; strength: number }).strength, 2.5);
     assert.equal((capturedRefs[1] as { preferSameOutfit?: boolean }).preferSameOutfit, true);
 
-    // Right-click addReferencesFromAssets clones preset image into standalone reference asset
+    // Right-click addReferencesFromAssets clones preset image (including from another character!) into standalone reference asset
     const genAsset = await studio.saveAsset(p.id, p.presets[1]!.id, png, 'generated', 'happy.png', true);
     const added = await studio.addReferencesFromAssets(p.id, { assetIds: [genAsset.id] });
     assert.equal(added.added, 1);
     assert.equal(added.project.references.length, 3);
     assert.notEqual(added.project.references[2]!.assetId, genAsset.id);
+
+    const other = studio.createProject({ name: '다른 캐릭터', characterTags: '1girl, black hair' });
+    const crossAdded = await studio.addReferencesFromAssets(other.id, { assetIds: [genAsset.id], mode: 'outfit' });
+    assert.equal(crossAdded.added, 1);
+    assert.equal(crossAdded.project.references[0]!.mode, 'outfit');
+    assert.equal(store.get('assets', crossAdded.project.references[0]!.assetId)?.id, crossAdded.project.references[0]!.assetId);
 
     // AI style edit permission box (allowAiStyleEdit) guards updateStylePromptsByAgent
     assert.throws(() => studio.updateStylePromptsByAgent({ stylePrompt: 'hijack' }), /잠겨 있습니다/);
