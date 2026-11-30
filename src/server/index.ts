@@ -87,6 +87,7 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.post('/api/projects/:id/references/from-assets',async(req,res)=>res.status(201).json(await studio.addReferencesFromAssets(String(req.params.id),req.body)));
   app.delete('/api/projects/:id',(req,res)=>{studio.deleteProject(String(req.params.id));res.json({ok:true});});
   app.post('/api/projects/:id/presets',(req,res)=>res.status(201).json(studio.addPreset(String(req.params.id),req.body)));
+  app.post('/api/projects/:id/presets/delete',(req,res)=>{const spec=z.object({all:z.boolean().optional(),presetIds:z.array(name).min(1).max(1000).optional()}).strict().refine(v=>v.all===true||(v.presetIds&&v.presetIds.length>0),'삭제할 프리셋을 지정하세요.').parse(req.body);res.json(studio.deletePresets(String(req.params.id),spec));});
   app.patch('/api/projects/:id/presets/:presetId',(req,res)=>res.json(studio.updatePreset(String(req.params.id),String(req.params.presetId),req.body)));
   app.delete('/api/projects/:id/presets/:presetId',(req,res)=>{studio.deletePreset(String(req.params.id),String(req.params.presetId));res.json({ok:true});});
   app.post('/api/generate',(req,res)=>res.json(studio.enqueue(req.body)));

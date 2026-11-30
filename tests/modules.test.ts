@@ -376,6 +376,18 @@ test('per-character and per-folder style presets respect overwrite flag, and rol
     assert.equal(undone.restored, 2);
     assert.ok(studio.project(p2.id).characterTags.includes('yellow hair'));
 
+    // 4) Bulk preset deletion (selected & all) saves a rollback snapshot so deleted presets can be restored
+    const p1BeforeDel = studio.project(p1.id);
+    const delSelected = studio.deletePresets(p1.id, { presetIds: [p1BeforeDel.presets[0]!.id, p1BeforeDel.presets[1]!.id] });
+    assert.equal(delSelected.deleted, 2);
+    assert.equal(studio.project(p1.id).presets.length, p1BeforeDel.presets.length - 2);
+    const delAll = studio.deletePresets(p1.id, { all: true });
+    assert.equal(delAll.deleted, p1BeforeDel.presets.length - 2);
+    assert.equal(studio.project(p1.id).presets.length, 0);
+    const preDelSnap = studio.listProjectSnapshots(p1.id)[0]!;
+    studio.rollbackProject(p1.id, { snapshotId: preDelSnap.id });
+    assert.equal(studio.project(p1.id).presets.length, p1BeforeDel.presets.length - 2);
+
     store.close();
   } finally {
     try { rmSync(dir, { recursive: true, force: true }); } catch {}

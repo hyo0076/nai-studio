@@ -361,7 +361,26 @@ export class Studio {
     const p = this.project(projectId), preset = this.preset(p,presetId);
     this.recordSnapshot(p, 'manual', `프리셋 ‘${preset.label}’ 삭제 전`);
     for (const j of this.store.list<Job>('jobs')) if (j.presetId === presetId && ['queued','waiting','running'].includes(j.status)) this.cancelJob(j.id);
-    p.presets = p.presets.filter(x => x.id !== presetId); p.updatedAt = now(); this.store.put('projects', p);
+    p.presets = p.presets.filter(x => x.id !== presetId); p.revision++; p.updatedAt = now(); this.store.put('projects', p);
+  }
+  deletePresets(projectId: string, options: { all?: boolean; presetIds?: string[] }) {
+    return this.store.transaction(() => {
+      const p = this.project(projectId);
+      const targets = options.all
+        ? [...p.presets]
+        : [...new Set(options.presetIds ?? [])].map(presetId => this.preset(p, presetId));
+      if (!targets.length) return { ok: true as const, deleted: 0 };
+      const targetIds = new Set(targets.map(t => t.id));
+      this.recordSnapshot(p, 'manual', options.all ? `프리셋 전체(${targets.length}개) 삭제 전` : `선택 프리셋 ${targets.length}개 삭제 전`);
+      for (const j of this.store.list<Job>('jobs')) {
+        if (j.projectId === projectId && targetIds.has(j.presetId) && ['queued', 'waiting', 'running'].includes(j.status)) this.cancelJob(j.id);
+      }
+      p.presets = p.presets.filter(x => !targetIds.has(x.id));
+      p.revision++;
+      p.updatedAt = now();
+      this.store.put('projects', p);
+      return { ok: true as const, deleted: targets.length };
+    });
   }
   saveSettings(input: unknown) { const settings = settingsSchema.parse({ ...this.store.settings, ...settingsSchema.partial().parse(input) }); if (settings.width * settings.height > 4194304) throw new StudioError('이미지 크기는 최대 4 메가픽셀입니다.'); this.store.setMeta('settings', settings); return settings; }
   applyStyle(styleId: string) { const s = this.store.get<StylePreset>('styles',styleId); if (!s) throw new StudioError('그림체 프리셋을 찾을 수 없습니다.',404); return this.saveSettings({ ...(s.generation ?? {}), stylePrompt: s.stylePrompt, qualityPrompt: s.qualityPrompt, suffixPrompt: s.suffixPrompt, negativePrompt: s.negativePrompt }); }

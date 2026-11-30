@@ -30,6 +30,7 @@ export function AssetBoard({ project, presets, state, inspectedId, tileSize = 'm
   const [historyPresetId, setHistoryPresetId] = useState<string | null>(null);
   const [lightboxPresetId, setLightboxPresetId] = useState<string | null>(null);
   const [notice, setNotice] = useState(''); const task = useTask(refresh);
+  const [confirmDeletePresets, setConfirmDeletePresets] = useState<string[] | null>(null);
   const [copyFallback, setCopyFallback] = useState<string | null>(null), [copying, setCopying] = useState(false);
   const onSelection = useRef(onAssetSelectionChange); onSelection.current = onAssetSelectionChange;
   const onPresetSel = useRef(onPresetSelectionChange); onPresetSel.current = onPresetSelectionChange;
@@ -132,6 +133,14 @@ export function AssetBoard({ project, presets, state, inspectedId, tileSize = 'm
     setMenu(null); setNotice(''); if (!ids.length) return;
     await task.run(async () => { const result = await api<{ count: number }>('/api/assets/delete', 'POST', { assetIds: ids }); setNotice(`${result.count}개 이미지를 삭제했어요. 감정 프리셋은 유지돼요.`); });
   }
+  async function removePresets(ids: string[]) {
+    setMenu(null); setNotice(''); setConfirmDeletePresets(null); if (!ids.length) return;
+    await task.run(async () => {
+      const result = await api<{ deleted: number }>(`/api/projects/${project.id}/presets/delete`, 'POST', { presetIds: ids });
+      updateSelection(new Set());
+      setNotice(`프리셋 ${result.deleted}개를 삭제했어요. 실수했다면 상단 ‘롤백’에서 바로 되돌릴 수 있어요.`);
+    });
+  }
   function exportImages(ids: string[]) { setMenu(null); onExport(ids); }
   function editImage(assetId: string) { const asset = assetMap.get(assetId); setMenu(null); if (asset) onEdit(asset); }
   async function requestCodex(ids: string[]) {
@@ -158,6 +167,7 @@ export function AssetBoard({ project, presets, state, inspectedId, tileSize = 'm
         <Button variant="ghost" disabled={!selectedAssetIds.length} onClick={() => exportImages(selectedAssetIds)}><ArrowDownToLine size={14} />WebP 내보내기</Button>
         <Button variant="ghost" busy={copying} disabled={!selectedAssetIds.length || task.busy} title="선택한 이미지의 수정 요청문을 복사해요. Codex 채팅에 붙여넣어 보내세요." onClick={() => void requestCodex(selectedAssetIds)}><Copy size={14} />Codex 수정</Button>
         <Button variant="danger" busy={task.busy} disabled={!selectedAssetIds.length} onClick={() => void removeImages(selectedAssetIds)}><Trash2 size={14} />이미지 삭제</Button>
+        <Button variant="danger" busy={task.busy} disabled={!selected.size} onClick={() => setConfirmDeletePresets([...selected])}><Trash2 size={14} />선택 프리셋 삭제 ({selected.size})</Button>
       </div>
     </div>}
     <ErrorNotice message={task.error} onDismiss={() => task.setError(null)} />{notice && <p className="selection-notice" role="status">{notice}</p>}
@@ -187,7 +197,11 @@ export function AssetBoard({ project, presets, state, inspectedId, tileSize = 'm
       <div className="quick-menu-rule" />
       <button role="menuitem" className="danger" disabled={task.busy || !menu.assetIds.length} onClick={() => void removeImages(menu.assetIds)}><Trash2 size={16} />이미지 {menu.assetIds.length}개 삭제 <kbd>Del</kbd></button>
       <p className="quick-menu-hint">이미지만 삭제하고 감정 프리셋은 유지해요.</p>
+      <button role="menuitem" className="danger" disabled={task.busy || !menu.presetIds.length} onClick={() => { const ids = [...menu.presetIds]; setMenu(null); setConfirmDeletePresets(ids); }}><Trash2 size={16} />프리셋 슬롯 {menu.presetIds.length}개 삭제</button>
     </AssetQuickMenu>}
+    {confirmDeletePresets && <Dialog title="프리셋 슬롯 삭제" subtitle={`선택한 프리셋 ${confirmDeletePresets.length}개의 슬롯과 프롬프트를 삭제할까요?`} onClose={() => setConfirmDeletePresets(null)} footer={<><Button onClick={() => setConfirmDeletePresets(null)}>취소</Button><Button variant="danger" busy={task.busy} onClick={() => void removePresets(confirmDeletePresets)}><Trash2 size={15} />프리셋 {confirmDeletePresets.length}개 삭제</Button></>}>
+      <p className="field-hint">삭제 직전 상태는 자동으로 롤백 스냅샷에 저장되므로, 실수해도 상단 ‘롤백’ 버튼에서 언제든 복원할 수 있어요.</p>
+    </Dialog>}
     {copyFallback !== null && <Dialog title="Codex에 요청" subtitle="클립보드에 접근할 수 없어 요청문을 표시했어요. 복사해서 Codex 채팅에 붙여넣어 보내세요." onClose={() => setCopyFallback(null)} footer={<><Button onClick={() => setCopyFallback(null)}>닫기</Button></>}>
       <label className="field"><span className="field-label">이미지 수정 요청문 · Ctrl/⌘+A 후 복사</span><textarea aria-label="Codex 이미지 수정 요청문" readOnly rows={14} value={copyFallback} onFocus={event => event.currentTarget.select()} /></label>
     </Dialog>}
