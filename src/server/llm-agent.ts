@@ -1035,13 +1035,6 @@ export class LlmAgentManager {
       let nudgedAfterEmpty = false;
       let executedAnyTool = false;
       const maxTurns = profile.maxTurns;
-      // Track heavy tool-result message slots so older briefs are automatically compacted to prevent token snowballing
-      const heavyToolRefs: Array<{ compact: () => void }> = [];
-      const compactOlderHeavyTools = () => {
-        while (heavyToolRefs.length > 2) {
-          heavyToolRefs.shift()!.compact();
-        }
-      };
 
       for (let turn = 1; turn <= maxTurns; turn++) {
         if (signal.aborted) throw new Error('작업이 중단되었습니다.');
@@ -1086,25 +1079,16 @@ export class LlmAgentManager {
             summary: result.ok ? `${tc.name} 완료` : `${tc.name} 오류: ${String((result.body as { error?: string }).error ?? '')}`,
           });
           this.persist(studio, state);
-          const isHeavy = (tc.name === 'get_design_brief' || tc.name === 'read_character') && resultJson.length > 1500;
-          const compactedStub = JSON.stringify({ compacted: true, tool: tc.name, projectId: tc.args.projectId ?? null, note: '토큰 절약을 위해 이전 조회 본문을 압축했습니다. 다시 필요하면 재호출하세요.' });
           if (profile.provider === 'openai-compatible') {
-            const msgObj = { role: 'tool', tool_call_id: tc.id, content: resultJson };
-            messages.push(msgObj);
-            if (isHeavy) heavyToolRefs.push({ compact: () => { msgObj.content = compactedStub; } });
+            messages.push({ role: 'tool', tool_call_id: tc.id, content: resultJson });
           } else if (profile.provider === 'gemini') {
-            const respObj = { functionResponse: { name: tc.name, response: result.ok ? { result: result.body } : result.body } };
-            geminiResponses.push(respObj);
-            if (isHeavy) heavyToolRefs.push({ compact: () => { respObj.functionResponse.response = { result: { compacted: true, tool: tc.name } }; } });
+            geminiResponses.push({ functionResponse: { name: tc.name, response: result.ok ? { result: result.body } : result.body } });
           } else {
-            const respObj = { type: 'tool_result', tool_use_id: tc.id, content: resultJson, ...(result.ok ? {} : { is_error: true }) };
-            anthropicResponses.push(respObj);
-            if (isHeavy) heavyToolRefs.push({ compact: () => { respObj.content = compactedStub; } });
+            anthropicResponses.push({ type: 'tool_result', tool_use_id: tc.id, content: resultJson, ...(result.ok ? {} : { is_error: true }) });
           }
         }
         if (profile.provider === 'gemini') messages.push({ role: 'user', parts: geminiResponses });
         if (profile.provider === 'anthropic') messages.push({ role: 'user', content: anthropicResponses });
-        compactOlderHeavyTools();
       }
 
       if (signal.aborted) {
