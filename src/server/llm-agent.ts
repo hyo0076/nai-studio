@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { GuideModule, LlmProfile, LlmProviderKind, LlmRunState, LlmRunStep, Project } from '../shared/types.js';
+import type { GuideModule, LlmProfile, LlmProviderKind, LlmReasoningEffort, LlmRunState, LlmRunStep, LlmServiceTier, Project } from '../shared/types.js';
 import { Studio, StudioError } from './studio.js';
 import { id, now } from './store.js';
 import { buildDesignBrief } from './design-workflow.js';
@@ -7,6 +7,10 @@ import { inlineToolSchema } from './mcp-schema.js';
 import { agentPlanSchema, batchSchema, readModuleSchema, updateStylePromptsSchema } from './validation.js';
 import { lookupPromptTags, tagLookupSchema } from './tag-lookup.js';
 import { inspectPromptPlan } from './prompt-policy.js';
+
+const serviceTierSchema = z.enum(['auto', 'flex']);
+const reasoningEffortSchema = z.enum(['default', 'none', 'low', 'medium', 'high']);
+const temperatureSchema = z.number().min(0).max(2).nullable();
 
 export const llmProfileCreateSchema = z.object({
   name: z.string().trim().min(1).max(120),
@@ -17,6 +21,9 @@ export const llmProfileCreateSchema = z.object({
   model: z.string().trim().min(1).max(200),
   apiKey: z.string().max(4096).default(''),
   maxTurns: z.number().int().min(1).max(20).optional(),
+  serviceTier: serviceTierSchema.optional(),
+  temperature: temperatureSchema.optional(),
+  reasoningEffort: reasoningEffortSchema.optional(),
   isDefault: z.boolean().optional(),
 }).strict();
 
@@ -29,6 +36,9 @@ export const llmProfilePatchSchema = z.object({
   model: z.string().trim().min(1).max(200).optional(),
   apiKey: z.string().max(4096).optional(),
   maxTurns: z.number().int().min(1).max(20).optional(),
+  serviceTier: serviceTierSchema.optional(),
+  temperature: temperatureSchema.optional(),
+  reasoningEffort: reasoningEffortSchema.optional(),
   isDefault: z.boolean().optional(),
 }).strict();
 
@@ -40,7 +50,16 @@ export const llmRunStartSchema = z.object({
   instruction: z.string().trim().min(1).max(10000),
   allowQueueGeneration: z.boolean().optional(),
   concurrency: z.number().int().min(1).max(4).optional(),
+  serviceTier: serviceTierSchema.optional(),
+  temperature: temperatureSchema.optional(),
+  reasoningEffort: reasoningEffortSchema.optional(),
 }).strict();
+
+interface TurnTuningOptions {
+  serviceTier?: LlmServiceTier;
+  temperature?: number | null;
+  reasoningEffort?: LlmReasoningEffort;
+}
 
 interface ToolDef {
   name: string;
@@ -143,15 +162,22 @@ async function callProviderTurn(
   messages: unknown[],
   tools: ToolDef[],
   signal: AbortSignal,
+  tuning: TurnTuningOptions = {},
 ): Promise<ProviderTurnResult> {
-  const timeoutSignal = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
+  const timeoutMs = tuning.serviceTier === 'flex' ? 300_000 : 120_000;
+  const timeoutSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
   const root = baseUrl.replace(/\/+$/, '');
+  const temp = tuning.temperature !== undefined && tuning.temperature !== null ? tuning.temperature : undefined;
+  const effort = tuning.reasoningEffort && tuning.reasoningEffort !== 'default' ? tuning.reasoningEffort : undefined;
 
   if (provider === 'openai-compatible') {
     const endpoint = root.endsWith('/chat/completions') ? root : `${root}/chat/completions`;
     const body: Record<string, unknown> = {
       model,
       messages: [{ role: 'system', content: systemPrompt }, ...messages],
+      ...(tuning.serviceTier === 'flex' ? { service_tier: 'flex' } : {}),
+      ...(temp !== undefined ? { temperature: temp } : {}),
+      ...(effort ? { reasoning_effort: effort } : {}),
       ...(tools.length ? {
         tools: tools.map(t => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } })),
         tool_choice: 'auto',
@@ -197,9 +223,18 @@ async function callProviderTurn(
 
   if (provider === 'gemini') {
     const endpoint = `${root}/models/${encodeURIComponent(model)}:generateContent`;
+    const generationConfig: Record<string, unknown> = {
+      ...(temp !== undefined ? { temperature: temp } : {}),
+      ...(effort ? {
+        thinkingConfig: {
+          thinkingBudget: effort === 'none' ? 0 : effort === 'low' ? 1024 : effort === 'medium' ? 4096 : 16384,
+        },
+      } : {}),
+    };
     const body: Record<string, unknown> = {
       system_instruction: { parts: [{ text: systemPrompt }] },
       contents: messages,
+      ...(Object.keys(generationConfig).length ? { generationConfig } : {}),
       ...(tools.length ? {
         tools: [{ functionDeclarations: tools.map(t => ({ name: t.name, description: t.description, parameters: cleanGeminiSchema(t.parameters) })) }],
       } : {}),
@@ -241,11 +276,15 @@ async function callProviderTurn(
 
   // anthropic
   const endpoint = root.endsWith('/messages') ? root : `${root}/messages`;
+  const useClaudeThinking = effort && effort !== 'none';
   const body: Record<string, unknown> = {
     model,
     max_tokens: 8192,
     system: systemPrompt,
     messages,
+    ...(useClaudeThinking
+      ? { thinking: { type: 'enabled', budget_tokens: effort === 'low' ? 1024 : effort === 'medium' ? 2048 : 4096 } }
+      : (temp !== undefined ? { temperature: temp } : {})),
     ...(tools.length ? {
       tools: tools.map(t => ({ name: t.name, description: t.description, input_schema: t.parameters })),
     } : {}),
@@ -462,6 +501,7 @@ export class LlmAgentManager {
       profile.provider, profile.baseUrl, profile.model, apiKey,
       'You are a connectivity test. Reply briefly with OK.',
       initMessages, [], AbortSignal.timeout(25_000),
+      { serviceTier: profile.serviceTier, temperature: profile.temperature, reasoningEffort: profile.reasoningEffort },
     );
     return { ok: true as const, reply: result.text.trim() || 'OK', usage: result.usage };
   }
@@ -469,10 +509,16 @@ export class LlmAgentManager {
   startRun(studio: Studio, rawInput: unknown): LlmRunState {
     const input = llmRunStartSchema.parse(rawInput);
     const profiles = studio.store.listLlmProfiles();
-    const profile: LlmProfile | undefined = input.profileId
+    const baseProfile: LlmProfile | undefined = input.profileId
       ? profiles.find(p => p.id === input.profileId)
       : (profiles.find(p => p.isDefault) ?? profiles[0]);
-    if (!profile) throw new StudioError('먼저 [설정 → 내장 AI API]에서 사용할 API 프로필을 등록해 주세요.');
+    if (!baseProfile) throw new StudioError('먼저 [설정 → 내장 AI API]에서 사용할 API 프로필을 등록해 주세요.');
+    const profile: LlmProfile = {
+      ...baseProfile,
+      ...(input.serviceTier !== undefined ? { serviceTier: input.serviceTier } : {}),
+      ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
+      ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
+    };
     const apiKey = studio.store.llmApiKey(profile.id);
 
     const targetIds = input.mode === 'single'
@@ -554,6 +600,16 @@ export class LlmAgentManager {
     return state;
   }
 
+  async waitForRun(studio: Studio, runId: string, timeoutMs = 110_000): Promise<LlmRunState> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const current = this.getRun(studio, runId);
+      if (current.status !== 'running') return current;
+      await new Promise(resolve => setTimeout(resolve, 80));
+    }
+    return this.getRun(studio, runId);
+  }
+
   private pushStep(state: LlmRunState, step: Omit<LlmRunStep, 'at'>) {
     state.steps.push({ at: now(), ...step });
     if (state.steps.length > 300) state.steps.splice(0, state.steps.length - 300);
@@ -578,7 +634,10 @@ export class LlmAgentManager {
       if (signal.aborted) throw new Error('작업이 중단되었습니다.');
       const attemptStartedMs = Date.now();
       try {
-        return await callProviderTurn(profile.provider, profile.baseUrl, profile.model, apiKey, systemPrompt, messages, tools, signal);
+        return await callProviderTurn(
+          profile.provider, profile.baseUrl, profile.model, apiKey, systemPrompt, messages, tools, signal,
+          { serviceTier: profile.serviceTier, temperature: profile.temperature, reasoningEffort: profile.reasoningEffort },
+        );
       } catch (error) {
         if (signal.aborted) throw error;
         const elapsedMs = Date.now() - attemptStartedMs;

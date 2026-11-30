@@ -156,7 +156,7 @@ test('HTTP MCP speaks the RisuAI JSON handshake without a protocol header and ad
   assert.equal(initialized.status, 202);
   const list = await f.rpc('tools/list');
   const names = list.result?.tools.map((tool: { name: string }) => tool.name) as string[];
-  assert.equal(names.length, 22);
+  assert.equal(names.length, 23);
   for (const name of ['list_folders', 'get_design_brief', 'apply_character_plan', 'queue_generation', 'export_assets', 'get_asset_for_edit']) assert.ok(names.includes(name), name);
   assert.equal((await fetch(f.url, { method: 'GET', headers: { Accept: 'text/event-stream' } })).status, 405);
   assert.equal((await fetch(f.url, { method: 'DELETE' })).status, 405);
@@ -186,7 +186,7 @@ test('HTTP MCP works with the SDK client and reports invalid tools or arguments 
   const client = new Client({ name: 'nai-http-mcp-test', version: '1' });
   t.after(() => client.close());
   await client.connect(new StreamableHTTPClientTransport(new URL(f.url)));
-  assert.equal((await client.listTools()).tools.length, 22);
+  assert.equal((await client.listTools()).tools.length, 23);
   const result = await client.callTool({ name: 'list_folders', arguments: {} });
   assert.notEqual(result.isError, true);
   assert.deepEqual(JSON.parse((result.content as Array<{ text: string }>)[0].text), []);
@@ -231,7 +231,7 @@ test('HTTP MCP allows named RisuAI origins and authenticated private-network pre
     assert.match(response.headers.get('access-control-allow-headers') ?? '', /content-type/i);
   }
   const result = await f.rpc('tools/list', undefined, { Origin: 'https://risuai.net' });
-  assert.equal(result.result?.tools.length, 22);
+  assert.equal(result.result?.tools.length, 23);
   for (const route of ['/api/session', '/api/integration', '/api/state']) assert.equal((await fetch(f.base + route, { headers: { Origin: 'https://risuai.net' } })).status, 403);
 });
 

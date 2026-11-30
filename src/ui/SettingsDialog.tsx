@@ -68,7 +68,7 @@ export function SettingsDialog({ state, theme, onSelectTheme, onClose, refresh, 
     </div>}
     {tab === 'theme' && <ThemePickerPanel current={theme} onSelect={onSelectTheme} />}
     {tab === 'modules' && <ModulesPanel state={state} refresh={refresh} />}
-    {tab === 'llm' && <LlmSettingsPanel />}
+    {tab === 'llm' && <LlmSettingsPanel state={state} refresh={refresh} />}
     {tab === 'accounts' && <AccountsPanel state={state} refresh={refresh} />}
     {tab === 'integration' && <IntegrationPanel />}
   </Dialog>;

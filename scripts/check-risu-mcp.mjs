@@ -80,7 +80,7 @@ try {
   assert.equal(info.protocolVersion, '2025-03-26');
   assert.equal(info.serverInfo.name, 'nai-studio');
   const tools = await client.getToolList();
-  assert.equal(tools.length, 22);
+  assert.equal(tools.length, 23);
   if (simplifySchema) {
     const converted = tools.map(tool => ({ ...tool, inputSchema: simplifySchema(structuredClone(tool.inputSchema)) }));
     const plan = converted.find(tool => tool.name === 'apply_character_plan').inputSchema;

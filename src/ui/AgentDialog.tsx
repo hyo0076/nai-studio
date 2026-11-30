@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Bot, CheckCircle2, FolderKanban, LoaderCircle, OctagonX, Play, RotateCcw, Settings2, ShieldCheck, Sparkles, User, Wrench, XCircle } from 'lucide-react';
-import type { LlmProfile, LlmRunState, Project, StudioState } from '../shared/types';
+import type { LlmProfile, LlmReasoningEffort, LlmRunState, LlmServiceTier, Project, StudioState } from '../shared/types';
 import { api, errorMessage } from './api';
 import { Button, Dialog, EmptyState, ErrorNotice, Field, Toggle, useTask } from './components';
+import { REASONING_EFFORT_OPTIONS, SERVICE_TIER_OPTIONS, TEMPERATURE_PRESETS } from './LlmSettingsPanel';
 
 const QUICK_INSTRUCTIONS = [
   {
@@ -48,12 +49,22 @@ export function AgentDialog({
   const [concurrency, setConcurrency] = useState(2);
   const [instruction, setInstruction] = useState(QUICK_INSTRUCTIONS[0].text);
   const [allowQueueGeneration, setAllowQueueGeneration] = useState(false);
+  const [serviceTier, setServiceTier] = useState<LlmServiceTier>('auto');
+  const [temperature, setTemperature] = useState<number | null>(null);
+  const [reasoningEffort, setReasoningEffort] = useState<LlmReasoningEffort>('default');
   const [activeRun, setActiveRun] = useState<LlmRunState | null>(null);
   const [recentRuns, setRecentRuns] = useState<LlmRunState[]>([]);
   const task = useTask();
   const prevStatusRef = useRef<string | null>(null);
 
   const enabledModules = useMemo(() => (state.modules ?? []).filter(m => m.enabled), [state.modules]);
+
+  const applyProfileTuning = (prof?: LlmProfile) => {
+    if (!prof) return;
+    setServiceTier(prof.serviceTier ?? 'auto');
+    setTemperature(prof.temperature ?? null);
+    setReasoningEffort(prof.reasoningEffort ?? 'default');
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -67,7 +78,10 @@ export function AgentDialog({
         if (cancelled) return;
         setProfiles(loadedProfiles);
         const def = loadedProfiles.find(p => p.isDefault) ?? loadedProfiles[0];
-        if (def) setProfileId(def.id);
+        if (def) {
+          setProfileId(def.id);
+          applyProfileTuning(def);
+        }
         setRecentRuns(loadedRuns);
         const ongoing = loadedRuns.find(r => r.status === 'running') ?? loadedRuns[0] ?? null;
         if (ongoing) {
@@ -127,6 +141,7 @@ export function AgentDialog({
   const startRun = async () => {
     if (!instruction.trim()) return;
     await task.run(async () => {
+      const tuning = { serviceTier, temperature, reasoningEffort };
       const payload = mode === 'single'
         ? {
             profileId: profileId || undefined,
@@ -134,6 +149,7 @@ export function AgentDialog({
             projectId: project?.id,
             instruction: instruction.trim(),
             allowQueueGeneration,
+            ...tuning,
           }
         : {
             profileId: profileId || undefined,
@@ -142,6 +158,7 @@ export function AgentDialog({
             instruction: instruction.trim(),
             allowQueueGeneration,
             concurrency,
+            ...tuning,
           };
       const started = await api<LlmRunState>('/api/llm/runs', 'POST', payload);
       prevStatusRef.current = started.status;
@@ -233,7 +250,11 @@ export function AgentDialog({
             </button>
           </div>
           <div className="agent-profile-picker">
-            <select aria-label="사용할 AI API 프로필" value={profileId} disabled={isRunning} onChange={event => setProfileId(event.target.value)}>
+            <select aria-label="사용할 AI API 프로필" value={profileId} disabled={isRunning} onChange={event => {
+              const id = event.target.value;
+              setProfileId(id);
+              applyProfileTuning(profiles.find(p => p.id === id));
+            }}>
               {profiles.map(p => <option key={p.id} value={p.id}>{p.name} · {p.model}</option>)}
             </select>
             <Button variant="ghost" onClick={onOpenLlmSettings}><Settings2 size={14} />API 관리</Button>
@@ -241,10 +262,37 @@ export function AgentDialog({
         </div>
 
         <div className="agent-context-strip">
-          <span><ShieldCheck size={13} />외부 MCP 격리</span>
+          <span><ShieldCheck size={13} />외부 MCP {state.settings.allowMcpAgentCall ? '호출 허용됨' : '완전 격리'}</span>
           <span><Sparkles size={13} />ON 모듈 {enabledModules.length}개 자동 참고 가능 (OFF 차단)</span>
           <span>절전 복구·자동 재시도</span>
           <span>화풍 {state.settings.allowAiStyleEdit ? '편집 허용됨' : '잠금 보호 중'}</span>
+        </div>
+
+        <div className="agent-tuning-bar">
+          <div className="agent-tuning-group">
+            <small>모드:</small>
+            {SERVICE_TIER_OPTIONS.map(([val, lbl]) => (
+              <button key={val} type="button" disabled={isRunning} className={`llm-preset-chip ${serviceTier === val ? 'active' : ''}`} onClick={() => setServiceTier(val)}>
+                {lbl}
+              </button>
+            ))}
+          </div>
+          <div className="agent-tuning-group">
+            <small>추론:</small>
+            {REASONING_EFFORT_OPTIONS.map(([val, lbl]) => (
+              <button key={val} type="button" disabled={isRunning} className={`llm-preset-chip ${reasoningEffort === val ? 'active' : ''}`} onClick={() => setReasoningEffort(val)}>
+                {lbl}
+              </button>
+            ))}
+          </div>
+          <div className="agent-tuning-group">
+            <small>온도:</small>
+            {TEMPERATURE_PRESETS.map(([val, lbl]) => (
+              <button key={lbl} type="button" disabled={isRunning} className={`llm-preset-chip ${temperature === val ? 'active' : ''}`} onClick={() => setTemperature(val)}>
+                {lbl}
+              </button>
+            ))}
+          </div>
         </div>
 
         {mode === 'folder' && (

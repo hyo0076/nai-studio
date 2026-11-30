@@ -1,8 +1,29 @@
 import { useEffect, useState } from 'react';
-import { Bot, Check, Pencil, PlugZap, Plus, ShieldCheck, Star, Trash2, X } from 'lucide-react';
-import type { LlmProfile, LlmProviderKind } from '../shared/types';
+import { AlertTriangle, Bot, Check, Pencil, PlugZap, Plus, ShieldCheck, Star, Trash2, X } from 'lucide-react';
+import type { LlmProfile, LlmProviderKind, LlmReasoningEffort, LlmServiceTier, StudioState } from '../shared/types';
 import { api, errorMessage } from './api';
 import { Button, EmptyState, ErrorNotice, Field, IconButton, Toggle, useTask } from './components';
+
+export const SERVICE_TIER_OPTIONS: Array<[LlmServiceTier, string]> = [
+  ['auto', '기본 (Standard)'],
+  ['flex', 'Flex (50% 반값·저속)'],
+];
+
+export const REASONING_EFFORT_OPTIONS: Array<[LlmReasoningEffort, string]> = [
+  ['default', '모델 기본'],
+  ['none', '끄기'],
+  ['low', '낮음 (Low)'],
+  ['medium', '중간 (Medium)'],
+  ['high', '높음 (High)'],
+];
+
+export const TEMPERATURE_PRESETS: Array<[number | null, string]> = [
+  [null, '모델 기본'],
+  [0.2, '0.2 (정확)'],
+  [0.5, '0.5 (균형)'],
+  [0.7, '0.7 (자연)'],
+  [1.0, '1.0 (창의)'],
+];
 
 interface QuickPreset {
   label: string;
@@ -10,6 +31,7 @@ interface QuickPreset {
   provider: LlmProviderKind;
   baseUrl: string;
   model: string;
+  warnTos?: boolean;
 }
 
 const PROVIDER_PRESETS: QuickPreset[] = [
@@ -17,6 +39,7 @@ const PROVIDER_PRESETS: QuickPreset[] = [
   { label: 'OpenRouter', name: 'OpenRouter', provider: 'openai-compatible', baseUrl: 'https://openrouter.ai/api/v1', model: 'anthropic/claude-sonnet-4' },
   { label: 'Google Gemini', name: 'Gemini', provider: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-2.5-pro' },
   { label: 'Anthropic Claude', name: 'Claude', provider: 'anthropic', baseUrl: 'https://api.anthropic.com/v1', model: 'claude-sonnet-4-20250514' },
+  { label: 'GitHub / 프록시', name: 'GitHub', provider: 'openai-compatible', baseUrl: 'https://models.github.ai/inference', model: 'openai/gpt-4.1', warnTos: true },
   { label: 'DeepSeek', name: 'DeepSeek', provider: 'openai-compatible', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
   { label: '로컬/프록시', name: '로컬 LLM', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' },
 ];
@@ -27,7 +50,7 @@ const PROVIDER_LABELS: Record<LlmProviderKind, string> = {
   anthropic: 'Anthropic Claude',
 };
 
-export function LlmSettingsPanel() {
+export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refresh: () => Promise<void> }) {
   const [profiles, setProfiles] = useState<LlmProfile[]>([]);
   const [loading, setLoading] = useState(true);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -37,10 +60,15 @@ export function LlmSettingsPanel() {
   const [model, setModel] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [maxTurns, setMaxTurns] = useState(8);
+  const [serviceTier, setServiceTier] = useState<LlmServiceTier>('auto');
+  const [temperature, setTemperature] = useState<number | null>(null);
+  const [reasoningEffort, setReasoningEffort] = useState<LlmReasoningEffort>('default');
   const [isDefault, setIsDefault] = useState(true);
+  const [showTosWarning, setShowTosWarning] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; text: string }>>({});
-  const task = useTask();
+  const task = useTask(refresh);
+  const allowMcpAgentCall = Boolean(state.settings.allowMcpAgentCall);
 
   const loadProfiles = async () => {
     setLoading(true);
@@ -63,6 +91,9 @@ export function LlmSettingsPanel() {
     setModel('');
     setApiKey('');
     setMaxTurns(8);
+    setServiceTier('auto');
+    setTemperature(null);
+    setReasoningEffort('default');
     setIsDefault(profiles.length === 0);
   };
 
@@ -71,6 +102,7 @@ export function LlmSettingsPanel() {
     setProvider(preset.provider);
     setBaseUrl(preset.baseUrl);
     setModel(preset.model);
+    setShowTosWarning(Boolean(preset.warnTos));
   };
 
   const startEdit = (profile: LlmProfile) => {
@@ -81,6 +113,9 @@ export function LlmSettingsPanel() {
     setModel(profile.model);
     setApiKey('');
     setMaxTurns(profile.maxTurns);
+    setServiceTier(profile.serviceTier ?? 'auto');
+    setTemperature(profile.temperature ?? null);
+    setReasoningEffort(profile.reasoningEffort ?? 'default');
     setIsDefault(profile.isDefault);
   };
 
@@ -95,6 +130,9 @@ export function LlmSettingsPanel() {
           baseUrl: baseUrl.trim(),
           model: model.trim(),
           maxTurns: clampedTurns,
+          serviceTier,
+          temperature,
+          reasoningEffort,
           isDefault,
         };
         if (apiKey.trim()) body.apiKey = apiKey.trim();
@@ -107,6 +145,9 @@ export function LlmSettingsPanel() {
           model: model.trim(),
           apiKey: apiKey.trim(),
           maxTurns: clampedTurns,
+          serviceTier,
+          temperature,
+          reasoningEffort,
           isDefault,
         });
       }
@@ -134,15 +175,33 @@ export function LlmSettingsPanel() {
     }
   };
 
+  const isTosWarnTarget = showTosWarning || /github|copilot/i.test(baseUrl) || /github|copilot/i.test(name);
+
   return <div className="settings-content">
-    <div className="ai-style-permission-box">
+    <div className={`ai-style-permission-box ${allowMcpAgentCall ? 'unlocked' : ''}`}>
       <div className="inline-note">
-        <ShieldCheck size={20} />
+        {allowMcpAgentCall ? <AlertTriangle size={20} /> : <ShieldCheck size={20} />}
         <p>
-          <strong>외부 AI(MCP) 완전 격리 &amp; 크레딧 보호</strong> — 등록한 API 키는 PC 내부에서 암호화(DPAPI + AES-256-GCM) 저장되며,
-          RisuAI·Codex·Antigravity 등 <strong>외부 AI는 이 API를 조회·수정·호출할 수 없어요.</strong> 오직 스튜디오 화면에서 직접 실행 버튼을 눌렀을 때만 동작합니다.
+          {allowMcpAgentCall ? (
+            <>
+              <strong>⚠️ 외부 AI(MCP)의 내장 AI API 대리 호출이 열려 있어요 (책임 안 짐니당~!)</strong> — RisuAI·Codex 등 외부 MCP AI가 <code>run_studio_agent</code> 도구로 내장 AI API를 호출해 토큰·크레딧을 소모할 수 있으며, 일부 API의 제3자 재호출 제한 약관에 저촉될 수 있어요. 크레딧 소모 및 약관 위반에 대한 모든 책임은 사용자에게 있습니다. <strong>(책임 안 짐니당~!)</strong> 단, 켜더라도 API 키 원문 조회·프로필 수정은 절대 불가능해요.
+            </>
+          ) : (
+            <>
+              <strong>외부 AI(MCP) 완전 격리 &amp; 크레딧 보호 중</strong> — 등록한 API 키는 PC 내부에서 암호화(DPAPI + AES-256-GCM) 저장되며, 기본 상태에서는 RisuAI·Codex 등 외부 AI가 이 API를 조회·수정·호출할 수 없어요.
+            </>
+          )}
         </p>
       </div>
+      <Toggle
+        label="외부 AI(MCP)가 내장 AI 에이전트를 호출할 수 있게 허용 (책임 안 짐니당~)"
+        hint="체크하면 외부 MCP AI가 run_studio_agent 도구로 캐릭터 설계를 위임할 수 있어요. 크레딧 소모·약관 책임은 전적으로 사용자에게 있어요."
+        checked={allowMcpAgentCall}
+        disabled={task.busy}
+        onChange={value => void task.run(async () => {
+          await api('/api/settings', 'POST', { ...state.settings, allowMcpAgentCall: value });
+        })}
+      />
     </div>
 
     <ErrorNotice message={task.error} onDismiss={() => task.setError(null)} />
@@ -168,6 +227,9 @@ export function LlmSettingsPanel() {
           <div className="account-summary">
             <span>키: {profile.keyHint}</span>
             <span>최대 {profile.maxTurns}턴</span>
+            {profile.serviceTier === 'flex' && <span className="tag accent">Flex</span>}
+            {profile.reasoningEffort && profile.reasoningEffort !== 'default' && <span>추론: {profile.reasoningEffort}</span>}
+            {profile.temperature != null && <span>온도: {profile.temperature}</span>}
             <span title={profile.baseUrl}>{profile.baseUrl}</span>
           </div>
           {result && <p className={result.ok ? 'llm-test-ok' : 'error-text'}>{result.text}</p>}
@@ -212,6 +274,15 @@ export function LlmSettingsPanel() {
         ))}
       </div>
 
+      {isTosWarnTarget && (
+        <div className="error-notice" role="alert">
+          <AlertTriangle size={17} aria-hidden="true" />
+          <span>
+            <strong>⚠️ 이용약관(ToS) 위반 및 계정 정지 경고:</strong> 비공식 우회 프록시나 약관상 외부 앱 호출이 제한된 토큰을 연결해 사용할 경우 해당 서비스의 이용약관 위반으로 계정이 정지될 수 있어요. 스튜디오는 표준 OpenAI 호환 요청만 전송하며, 사용으로 인한 불이익에 대해 일절 책임지지 않습니다. <strong>(책임 안 짐니당~!)</strong>
+          </span>
+        </div>
+      )}
+
       <div className="form-grid">
         <Field label="프로필 이름">
           <input value={name} onChange={event => setName(event.target.value)} placeholder="예: 내 Gemini Pro" required autoComplete="off" />
@@ -244,6 +315,51 @@ export function LlmSettingsPanel() {
         <Field label="캐릭터당 최대 턴 수 (1~20)" hint="토큰·크레딧 과다 소모를 막기 위한 상한선이에요 (기본 8).">
           <input type="number" min={1} max={20} value={maxTurns} onChange={event => setMaxTurns(Number(event.target.value))} />
         </Field>
+      </div>
+
+      <div className="field">
+        <span className="field-label">처리 모드 (Flex / 기본)</span>
+        <div className="llm-preset-chips" role="group" aria-label="처리 모드">
+          {SERVICE_TIER_OPTIONS.map(([val, lbl]) => (
+            <button type="button" key={val} className={`llm-preset-chip ${serviceTier === val ? 'active' : ''}`} onClick={() => setServiceTier(val)}>
+              {lbl}
+            </button>
+          ))}
+        </div>
+        <span className="field-hint">OpenAI 지원 모델에서 Flex를 켜면 속도는 느려지는 대신 요금이 약 50% 할인돼요.</span>
+      </div>
+
+      <div className="field">
+        <span className="field-label">추론 설정 (Reasoning Effort)</span>
+        <div className="llm-preset-chips" role="group" aria-label="추론 강도">
+          {REASONING_EFFORT_OPTIONS.map(([val, lbl]) => (
+            <button type="button" key={val} className={`llm-preset-chip ${reasoningEffort === val ? 'active' : ''}`} onClick={() => setReasoningEffort(val)}>
+              {lbl}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="field">
+        <span className="field-label">온도 (Temperature)</span>
+        <div className="llm-preset-chips" role="group" aria-label="온도 선택">
+          {TEMPERATURE_PRESETS.map(([val, lbl]) => (
+            <button type="button" key={lbl} className={`llm-preset-chip ${temperature === val ? 'active' : ''}`} onClick={() => setTemperature(val)}>
+              {lbl}
+            </button>
+          ))}
+          <input
+            type="number"
+            min={0}
+            max={2}
+            step={0.1}
+            aria-label="온도 직접 입력"
+            className="llm-temp-input"
+            placeholder="직접 입력"
+            value={temperature ?? ''}
+            onChange={event => setTemperature(event.target.value === '' ? null : Number(event.target.value))}
+          />
+        </div>
       </div>
 
       <Toggle label="기본 AI API 프로필로 사용" checked={isDefault} onChange={setIsDefault} />

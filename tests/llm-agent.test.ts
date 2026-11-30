@@ -82,7 +82,7 @@ test('LLM API keys are encrypted at rest, never leaked, CSRF-guarded, and strict
     const sqliteRaw = readFileSync(path.join(dir, 'studio.sqlite'));
     assert.equal(sqliteRaw.includes(Buffer.from(secretKey, 'utf8')), false);
 
-    // 5. External MCP has ZERO LLM tools and blocks any attempted invocation
+    // 5. External MCP has ZERO LLM profile/key management tools and blocks run_studio_agent by default
     const risuInfo = await (await origFetch(`${baseUrl}/api/integration/risuai`, {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken }, body: '{}',
     })).json() as { url: string };
@@ -93,9 +93,10 @@ test('LLM API keys are encrypted at rest, never leaked, CSRF-guarded, and strict
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
     });
     const mcpListText = await mcpListRes.text();
-    assert.equal(/llm|run_agent|api_key|llm_profile/i.test(mcpListText), false);
+    assert.equal(/api_key|llm_profile/i.test(mcpListText), false);
     await assert.rejects(() => runAutomation(studio, 'list_llm_profiles', {}), /허용되지 않습니다/);
     await assert.rejects(() => runAutomation(studio, 'run_llm_agent', {}), /허용되지 않습니다/);
+    await assert.rejects(() => runAutomation(studio, 'run_studio_agent', { mode: 'single', projectId: 'any', instruction: 'test' }), /잠겨 있습니다/);
 
     // 6. Error messages echoing upstream API key are redacted
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -149,11 +150,13 @@ test('OpenAI-compatible agent enforces ON/OFF modules, blocks unauthorized queue
 
     let turn = 0;
     const toolMessagesSeen: Array<{ tool_call_id?: string; content?: string }> = [];
+    let lastOpenAiBody: Record<string, unknown> = {};
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       if (url.startsWith(baseUrl)) return origFetch(input, init);
       turn++;
-      const reqBody = JSON.parse(String(init?.body ?? '{}')) as { messages: Array<{ role: string; tool_call_id?: string; content?: string }>; tools?: Array<{ function: { name: string } }> };
+      const reqBody = JSON.parse(String(init?.body ?? '{}')) as { messages: Array<{ role: string; tool_call_id?: string; content?: string }>; tools?: Array<{ function: { name: string } }> } & Record<string, unknown>;
+      lastOpenAiBody = reqBody;
       assert.equal(reqBody.tools?.some(t => t.function.name === 'queue_generation'), false);
       if (turn === 1) {
         return new Response(JSON.stringify({
@@ -182,13 +185,16 @@ test('OpenAI-compatible agent enforces ON/OFF modules, blocks unauthorized queue
     const startRes = await origFetch(`${baseUrl}/api/llm/runs`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
-      body: JSON.stringify({ profileId: profile.id, mode: 'single', projectId: project.id, instruction: '시트를 읽고 설계해 줘.' }),
+      body: JSON.stringify({ profileId: profile.id, mode: 'single', projectId: project.id, instruction: '시트를 읽고 설계해 줘.', serviceTier: 'flex', temperature: 0.7, reasoningEffort: 'high' }),
     });
     assert.equal(startRes.status, 201);
     const started = await startRes.json() as LlmRunState;
     const finished = await waitForRunDone(baseUrl, started.id);
 
     assert.equal(finished.status, 'completed');
+    assert.equal(lastOpenAiBody.service_tier, 'flex');
+    assert.equal(lastOpenAiBody.temperature, 0.7);
+    assert.equal(lastOpenAiBody.reasoning_effort, 'high');
     assert.equal(finished.completedProjects, 1);
     assert.equal(finished.usage.totalTokens, 1200);
     assert.ok(finished.reply.includes('완료'));
@@ -201,9 +207,21 @@ test('OpenAI-compatible agent enforces ON/OFF modules, blocks unauthorized queue
 
     // Verify plan actually persisted and rollback snapshot was created
     const updated = studio.project(project.id);
-    assert.ok(updated.characterTags.length > 0);
+    assert.equal(updated.characterTags.length > 0, true);
     assert.ok(updated.design);
     assert.ok(studio.listProjectSnapshots(project.id).length >= 1);
+
+    // When allowMcpAgentCall is enabled by user, MCP run_studio_agent delegates to the built-in agent
+    studio.saveSettings({ allowMcpAgentCall: true });
+    turn = 0;
+    const mcpDelegated = await runAutomation(studio, 'run_studio_agent', {
+      mode: 'single',
+      projectId: project.id,
+      instruction: 'MCP에서 내장 에이전트 호출 테스트',
+    }, new LlmAgentManager({ retryDelaysMs: [5, 5] })) as { status: string; completedProjects: number; reply: string };
+    assert.equal(mcpDelegated.status, 'completed');
+    assert.equal(mcpDelegated.completedProjects, 1);
+    assert.ok(mcpDelegated.reply.includes('완료'));
   } finally {
     globalThis.fetch = origFetch;
     await new Promise<void>(resolve => server.close(() => resolve()));

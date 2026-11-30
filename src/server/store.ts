@@ -3,7 +3,7 @@ import { randomUUID, randomBytes, createCipheriv, createDecipheriv } from 'node:
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_SETTINGS, type Settings, type Account, type Project, type ProjectFolder, type ProjectSnapshot, type LlmProfile, type LlmProviderKind, type LlmRunState, type Asset, type Job, type StylePreset, type GuideModule, type StudioState } from '../shared/types.js';
+import { DEFAULT_SETTINGS, type Settings, type Account, type Project, type ProjectFolder, type ProjectSnapshot, type LlmProfile, type LlmProviderKind, type LlmServiceTier, type LlmReasoningEffort, type LlmRunState, type Asset, type Job, type StylePreset, type GuideModule, type StudioState } from '../shared/types.js';
 import { DEFAULT_GUIDE_MODULES } from './design-workflow.js';
 
 type Table = 'projects' | 'folders' | 'assets' | 'jobs' | 'accounts' | 'styles' | 'modules';
@@ -166,7 +166,7 @@ export class Store {
     const stored = JSON.parse(row.value) as StoredLlmProfile;
     return stored.encryptedApiKey ? this.decrypt(stored.encryptedApiKey) : '';
   }
-  addLlmProfile(input: { name: string; provider: LlmProviderKind; baseUrl: string; model: string; apiKey: string; maxTurns?: number; isDefault?: boolean }): LlmProfile {
+  addLlmProfile(input: { name: string; provider: LlmProviderKind; baseUrl: string; model: string; apiKey: string; maxTurns?: number; serviceTier?: LlmServiceTier; temperature?: number | null; reasoningEffort?: LlmReasoningEffort; isDefault?: boolean }): LlmProfile {
     const existing = this.listLlmProfiles();
     const isDefault = input.isDefault === true || existing.length === 0;
     const ts = now();
@@ -179,6 +179,9 @@ export class Store {
       model: input.model.trim(),
       keyHint: key ? `••••${key.slice(-4)}` : '(키 없음)',
       maxTurns: Math.min(20, Math.max(1, Math.round(input.maxTurns ?? 8))),
+      serviceTier: input.serviceTier ?? 'auto',
+      temperature: input.temperature ?? null,
+      reasoningEffort: input.reasoningEffort ?? 'default',
       isDefault,
       createdAt: ts,
       updatedAt: ts,
@@ -196,7 +199,7 @@ export class Store {
     const { encryptedApiKey: _, ...pub } = profile;
     return pub;
   }
-  updateLlmProfile(profileId: string, patch: { name?: string; provider?: LlmProviderKind; baseUrl?: string; model?: string; apiKey?: string; maxTurns?: number; isDefault?: boolean }): LlmProfile {
+  updateLlmProfile(profileId: string, patch: { name?: string; provider?: LlmProviderKind; baseUrl?: string; model?: string; apiKey?: string; maxTurns?: number; serviceTier?: LlmServiceTier; temperature?: number | null; reasoningEffort?: LlmReasoningEffort; isDefault?: boolean }): LlmProfile {
     const row = this.db.prepare('SELECT value FROM llm_profiles WHERE id=?').get(profileId) as { value: string } | undefined;
     if (!row) throw new Error('AI API 프로필을 찾을 수 없습니다.');
     const cur = JSON.parse(row.value) as StoredLlmProfile;
@@ -208,6 +211,9 @@ export class Store {
       ...(patch.baseUrl !== undefined ? { baseUrl: patch.baseUrl.trim().replace(/\/+$/, '') } : {}),
       ...(patch.model !== undefined ? { model: patch.model.trim() } : {}),
       ...(patch.maxTurns !== undefined ? { maxTurns: Math.min(20, Math.max(1, Math.round(patch.maxTurns))) } : {}),
+      ...(patch.serviceTier !== undefined ? { serviceTier: patch.serviceTier } : {}),
+      ...(patch.temperature !== undefined ? { temperature: patch.temperature } : {}),
+      ...(patch.reasoningEffort !== undefined ? { reasoningEffort: patch.reasoningEffort } : {}),
       ...(patch.isDefault !== undefined ? { isDefault: patch.isDefault } : {}),
       ...(newKey !== undefined ? { keyHint: newKey ? `••••${newKey.slice(-4)}` : '(키 없음)', encryptedApiKey: newKey ? this.encrypt(newKey) : '' } : {}),
       updatedAt: now(),

@@ -68,7 +68,7 @@ try {
   const toolList = await client.listTools({}, { timeout: 10000 });
   const expected = [
     'list_characters', 'read_character', 'create_character', 'apply_character_plan', 'set_preset_seed', 'update_style_prompts',
-    'list_modules', 'read_module',
+    'list_modules', 'read_module', 'run_studio_agent',
     'get_generation_settings', 'queue_generation', 'get_queue_status', 'pause_generation',
     'resume_generation', 'export_assets', 'import_character_files', 'get_design_brief', 'lookup_prompt_tags',
     'get_asset_for_edit', 'import_edited_asset',

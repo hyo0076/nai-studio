@@ -1,7 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { ListToolsRequestSchema, type CallToolResult, type Tool } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import { agentPlanSchema, setPresetSeedSchema, updateStylePromptsSchema, readModuleSchema, projectCreateSchema, batchSchema, exportSchema, folderSchema, folderListSchema, moveProjectsSchema, importCharacterFilesSchema } from './validation.js';
+import { agentPlanSchema, setPresetSeedSchema, updateStylePromptsSchema, readModuleSchema, mcpRunAgentSchema, projectCreateSchema, batchSchema, exportSchema, folderSchema, folderListSchema, moveProjectsSchema, importCharacterFilesSchema } from './validation.js';
 import { DESIGN_WORKFLOW } from './design-workflow.js';
 import { tagLookupSchema } from './tag-lookup.js';
 import { CODEX_REPAIR_WORKFLOW, getAssetForEditSchema, importEditedAssetSchema } from './codex-repair.js';
@@ -38,6 +38,7 @@ export function createStudioMcpServer(call: StudioMcpHandler, transport: 'stdio'
     update_style_prompts:'사용자가 [설정 → 화풍·퀄리티]에서 AI 화풍 수정을 허용(allowAiStyleEdit=true)하고 화풍·그림체·퀄리티 태그 작성을 요청했을 때만 공통 화풍/퀄리티 프롬프트 수정 및 프리셋 보관함에 저장',
     list_modules:'현재 ON(활성) 상태인 가이드 모듈의 id·이름·설명 목록만 조회. OFF 모듈은 숨겨지며 읽을 수 없음. 본문이 필요하면 read_module로 개별 호출',
     read_module:'ON 상태인 가이드 모듈 1개의 본문을 읽음(id 또는 이름 지정). 사용자가 지시했거나 설명이 현재 작업에 맞을 때만 호출. OFF 모듈은 접근 차단됨',
+    run_studio_agent:'사용자가 [설정 → 내장 AI API → 외부 AI(MCP)에서 내장 AI 에이전트 호출 허용]을 켠 경우에만 스튜디오 내장 Direct API 에이전트에게 캐릭터 단일/폴더 일괄 설계를 위임. 기본 잠금 상태이며 API 키 조회·수정은 불가능',
     get_generation_settings:'생성 설정(화풍·모델·해상도·AI 화풍 수정 허용 여부 등)과 공통 감정 키 읽기',
     queue_generation:'현재 사용자 설정으로 프리셋당 한 장씩 생성 예약. force는 명시적인 재생성 요청에만 사용',
     get_queue_status:'생성 대기열·오류·계정 잔량 조회',
@@ -46,11 +47,11 @@ export function createStudioMcpServer(call: StudioMcpHandler, transport: 'stdio'
     export_assets:'현재 채택된 결과물을 캐릭터 영문명_감정키.webp로 내보내기',
     import_character_files:'절대 경로의 PNG/CHARX/텍스트 또는 SDStudio 파일 가져오기. folderId를 지정하면 가져온 캐릭터를 해당 폴더에 저장',
   };
-  const definitions=[['list_folders',empty],['create_folder',folderSchema],['move_characters',moveProjectsSchema.extend({folderId:mcpFolderId})],['get_asset_for_edit',getAssetForEditSchema],['import_edited_asset',importEditedAssetSchema],['lookup_prompt_tags',tagLookupSchema],['list_characters',folderListSchema.extend({folderId:mcpFolderId.optional()})],['read_character',z.object({projectId:z.string()}).strict()],['get_design_brief',z.object({projectId:z.string()}).strict()],['create_character',projectCreateSchema.extend({folderId:mcpFolderId.optional()})],['apply_character_plan',agentPlanSchema],['set_preset_seed',setPresetSeedSchema],['update_style_prompts',updateStylePromptsSchema],['list_modules',empty],['read_module',readModuleSchema],['get_generation_settings',empty],['queue_generation',batchSchema],['get_queue_status',empty],['pause_generation',empty],['resume_generation',empty],['export_assets',exportSchema],['import_character_files',importCharacterFilesSchema.extend({folderId:mcpFolderId.optional()})]] as const;
+  const definitions=[['list_folders',empty],['create_folder',folderSchema],['move_characters',moveProjectsSchema.extend({folderId:mcpFolderId})],['get_asset_for_edit',getAssetForEditSchema],['import_edited_asset',importEditedAssetSchema],['lookup_prompt_tags',tagLookupSchema],['list_characters',folderListSchema.extend({folderId:mcpFolderId.optional()})],['read_character',z.object({projectId:z.string()}).strict()],['get_design_brief',z.object({projectId:z.string()}).strict()],['create_character',projectCreateSchema.extend({folderId:mcpFolderId.optional()})],['apply_character_plan',agentPlanSchema],['set_preset_seed',setPresetSeedSchema],['update_style_prompts',updateStylePromptsSchema],['list_modules',empty],['read_module',readModuleSchema],['run_studio_agent',mcpRunAgentSchema],['get_generation_settings',empty],['queue_generation',batchSchema],['get_queue_status',empty],['pause_generation',empty],['resume_generation',empty],['export_assets',exportSchema],['import_character_files',importCharacterFilesSchema.extend({folderId:mcpFolderId.optional()})]] as const;
   const toolDeclarations: Tool[] = [];
   for(const [tool,schema] of definitions) {
     const description=descriptions[tool];
-    const annotations={readOnlyHint:['list_folders','get_asset_for_edit','lookup_prompt_tags','list_characters','read_character','get_design_brief','list_modules','read_module','get_generation_settings','get_queue_status'].includes(tool),destructiveHint:false,openWorldHint:tool==='lookup_prompt_tags'||tool==='queue_generation'||tool==='resume_generation'};
+    const annotations={readOnlyHint:['list_folders','get_asset_for_edit','lookup_prompt_tags','list_characters','read_character','get_design_brief','list_modules','read_module','get_generation_settings','get_queue_status'].includes(tool),destructiveHint:false,openWorldHint:tool==='lookup_prompt_tags'||tool==='queue_generation'||tool==='resume_generation'||tool==='run_studio_agent'};
     server.registerTool(tool,{description,inputSchema:schema,annotations},async(args:unknown)=>call(tool,args));
     toolDeclarations.push({name:tool,description,inputSchema:inlineToolSchema(schema),annotations});
   }

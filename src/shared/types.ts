@@ -2,7 +2,7 @@ export type Model = 'v4.5-full' | 'v4.5-curated' | 'v5-full' | 'v5-curated';
 export type Framing = 'full_body' | 'cowboy_shot' | 'upper_body';
 export type BackgroundMode = 'white' | 'transparent' | 'custom' | 'ai';
 export interface Settings {
-  stylePrompt: string; qualityPrompt: string; suffixPrompt: string; negativePrompt: string; addQualityTags: boolean; allowAiStyleEdit: boolean;
+  stylePrompt: string; qualityPrompt: string; suffixPrompt: string; negativePrompt: string; addQualityTags: boolean; allowAiStyleEdit: boolean; allowMcpAgentCall?: boolean;
   model: Model; framing: Framing; background: BackgroundMode; backgroundPrompt?: string; width: number; height: number;
   steps: number; guidance: number; cfgRescale: number; sampler: string; seed: number | null;
   delayMs: number; autoSwitchAccounts: boolean; minQuotaPercent: number; allowAnlas: boolean;
@@ -47,6 +47,8 @@ export interface ProjectSnapshot {
   project: Project;
 }
 export type LlmProviderKind = 'openai-compatible' | 'gemini' | 'anthropic';
+export type LlmServiceTier = 'auto' | 'flex';
+export type LlmReasoningEffort = 'default' | 'none' | 'low' | 'medium' | 'high';
 export interface LlmProfile {
   id: string;
   name: string;
@@ -55,6 +57,9 @@ export interface LlmProfile {
   model: string;
   keyHint: string;
   maxTurns: number;
+  serviceTier?: LlmServiceTier;
+  temperature?: number | null;
+  reasoningEffort?: LlmReasoningEffort;
   isDefault: boolean;
   createdAt: string;
   updatedAt: string;
@@ -122,7 +127,7 @@ export interface UpdateCheckResult {
   updateAvailable: boolean; releaseUrl: string | null; releaseNotes: string | null; publishedAt: string | null; error?: string;
 }
 export const DEFAULT_SETTINGS: Settings = {
-  stylePrompt: '', qualityPrompt: '', suffixPrompt: '', negativePrompt: '', addQualityTags: false, allowAiStyleEdit: false,
+  stylePrompt: '', qualityPrompt: '', suffixPrompt: '', negativePrompt: '', addQualityTags: false, allowAiStyleEdit: false, allowMcpAgentCall: false,
   model: 'v4.5-full', framing: 'upper_body', background: 'white', backgroundPrompt: '', width: 832, height: 1216,
   steps: 28, guidance: 5, cfgRescale: 0, sampler: 'k_euler_ancestral', seed: null,
   delayMs: 2000, autoSwitchAccounts: true, minQuotaPercent: 1, allowAnlas: false,

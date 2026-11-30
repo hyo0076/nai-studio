@@ -9,7 +9,7 @@ import { z, ZodError } from 'zod';
 import { Store } from './store.js';
 import { Studio, StudioError } from './studio.js';
 import { EMOTIONS, type Job, type Asset, type Project, type StylePreset, type GuideModule } from '../shared/types.js';
-import { name, settingsSchema, batchSchema, exportSchema, projectCreateSchema, agentPlanSchema, validateAgentTags, folderIdSchema, folderListSchema, importCharacterFilesSchema } from './validation.js';
+import { name, settingsSchema, batchSchema, exportSchema, projectCreateSchema, agentPlanSchema, mcpRunAgentSchema, validateAgentTags, folderIdSchema, folderListSchema, importCharacterFilesSchema } from './validation.js';
 import { buildDesignBrief, DEFAULT_GUIDE_MODULES } from './design-workflow.js';
 import { designStatus } from './design.js';
 import { lookupPromptTags, tagLookupSchema } from './tag-lookup.js';
@@ -39,8 +39,8 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   const tokenPath=path.join(studio.store.dataDir,'mcp-token');
   const automationToken=options.automationToken??(existsSync(tokenPath)?readFileSync(tokenPath,'utf8').trim():randomBytes(32).toString('hex'));
   if(!options.automationToken&&!existsSync(tokenPath))writeFileSync(tokenPath,automationToken,{mode:0o600,flag:'wx'});
-  const httpMcp=createHttpMcp(studio.store.dataDir,(tool,args)=>runAutomation(studio,tool,args));
   const llmAgent=options.llmAgent??new LlmAgentManager();
+  const httpMcp=createHttpMcp(studio.store.dataDir,(tool,args)=>runAutomation(studio,tool,args,llmAgent));
   app.disable('x-powered-by');
   app.use((req,res,next)=>{
     const host=/^(127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?$/i.exec(req.headers.host??'');
@@ -163,7 +163,7 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.use('/assets-store',express.static(studio.store.assetsDir,{dotfiles:'deny',maxAge:86400000,immutable:true}));
   app.post('/automation/:tool',async(req,res)=>{
     if(!sameSecret((req.get('authorization')??'').replace(/^Bearer /,''),automationToken))return res.status(403).json({error:'MCP 연결 인증이 필요합니다.'});
-    res.json(await runAutomation(studio,String(req.params.tool),req.body));
+    res.json(await runAutomation(studio,String(req.params.tool),req.body,llmAgent));
   });
   const web=path.join(ROOT,'dist','web');
   if(existsSync(web)){app.use(express.static(web));app.get('/{*path}',(_req,res)=>res.sendFile(path.join(web,'index.html')));}else app.get('/',(_req,res)=>res.type('text').send('NAI Studio 서버가 실행 중입니다. npm run build 후 다시 시작하거나 npm run dev:ui를 실행하세요.'));
@@ -176,8 +176,16 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   return app;
 }
 
-export async function runAutomation(studio:Studio,tool:string,args:unknown) {
+export async function runAutomation(studio:Studio,tool:string,args:unknown,llmAgent=new LlmAgentManager()) {
   switch(tool){
+    case 'run_studio_agent':{
+      if(!studio.store.settings.allowMcpAgentCall)throw new StudioError('현재 스튜디오 설정에서 외부 MCP의 내장 AI 에이전트 호출이 잠겨 있습니다. 사용자가 [설정 → 내장 AI API → 외부 AI(MCP)에서 내장 AI 에이전트 호출 허용] 체크박스를 켠 뒤에만 호출할 수 있습니다.',403);
+      const spec=mcpRunAgentSchema.parse(args);
+      const started=llmAgent.startRun(studio,{mode:spec.mode,projectId:spec.projectId,projectIds:spec.projectIds,instruction:spec.instruction,allowQueueGeneration:false});
+      if(spec.wait===false)return {id:started.id,status:started.status,totalProjects:started.totalProjects};
+      const done=await llmAgent.waitForRun(studio,started.id);
+      return {id:done.id,status:done.status,totalProjects:done.totalProjects,completedProjects:done.completedProjects,failedProjects:done.failedProjects,usage:done.usage,reply:done.reply,error:done.error};
+    }
     case 'get_asset_for_edit':return getAssetForEdit(studio,args);
     case 'import_edited_asset':return importEditedAsset(studio,args);
     case 'list_folders':z.object({}).strict().parse(args);return studio.listFolders();

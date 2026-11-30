@@ -745,3 +745,7 @@ details[open] > summary { color: var(--color-ink); }
 .agent-step-text { word-break: break-word; }
 .agent-reply { display: flex; flex-direction: column; gap: 6px; padding: 10px; border: 1px solid var(--color-rule); border-radius: var(--radius-sm); background: var(--color-surface); font-size: var(--text-xs); }
 .agent-reply pre { margin: 0; white-space: pre-wrap; font-family: inherit; line-height: 1.5; max-height: 180px; overflow-y: auto; }
+.llm-temp-input { width: 88px; min-height: 28px; padding: 3px 8px; font-size: var(--text-xs); border-radius: 999px; background: var(--color-surface); }
+.agent-tuning-bar { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--color-rule); border-radius: var(--radius-sm); background: var(--color-sidebar); }
+.agent-tuning-group { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.agent-tuning-group small { min-width: 36px; font-size: var(--text-xs); color: var(--color-muted); font-weight: 600; }
