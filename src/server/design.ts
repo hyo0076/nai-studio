@@ -20,7 +20,6 @@ export function designStatus(project: Project, model?: Model, presetIds?: string
   const targetPresets = presetIds?.length
     ? project.presets.filter(preset => preset.enabled && presetIds.includes(preset.id))
     : project.presets.filter(preset => preset.enabled);
-  if (project.design.promptModel.startsWith('v5') && (!project.characterNaturalLanguage?.trim() || targetPresets.some(preset => !preset.naturalLanguage?.trim()))) return 'outdated';
   return targetPresets.every(preset => preset.prompt.trim() && preset.interpretation?.trim()) ? 'ready' : 'outdated';
 }
 

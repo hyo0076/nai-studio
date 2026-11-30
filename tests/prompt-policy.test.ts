@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { DEFAULT_SETTINGS, type Model } from '../src/shared/types.js';
 import { inspectPromptPlan, validatePromptPlan } from '../src/server/prompt-policy.js';
 
-type PromptPlan = Parameters<typeof inspectPromptPlan>[0];
+type PromptPlan = Parameters<typeof inspectPromptPlan>[0] & { design: NonNullable<Parameters<typeof inspectPromptPlan>[0]['design']> };
 
 function fixture(model: Model = 'v4.5-full') {
   const settings = { ...DEFAULT_SETTINGS, model };
@@ -30,17 +30,16 @@ function fixture(model: Model = 'v4.5-full') {
   return { plan, settings };
 }
 
-test('actual sentences and explanatory fragments cannot hide inside an AI tag field', () => {
+test('natural sentences, punctuation, and uppercase are allowed without hard syntax rejections', () => {
   for (const prompt of [
-    'she has brown eyes and wears a black jacket',
-    'her eyes are lowered.',
+    'She has brown eyes and wears a black jacket.',
+    'her eyes are lowered!',
     'lips slightly open as if ready to answer',
     'closed mouth\nlooking at viewer',
   ]) {
     const { plan, settings } = fixture();
     plan.presets[0]!.prompt = prompt;
-    assert.throws(() => validatePromptPlan(plan, settings), prompt);
-    assert.ok(inspectPromptPlan(plan, settings).some(issue => issue.severity === 'error' && issue.field === 'presets.neutral.prompt'));
+    assert.doesNotThrow(() => validatePromptPlan(plan, settings), prompt);
   }
 });
 
@@ -56,32 +55,28 @@ test('NAI emphasis is accepted while SD weights and unfinished emphasis are reje
   }
 });
 
-test('automatic V4.5 plans are tag-only and V5 requires both shared and emotion prose', () => {
+test('naturalLanguage is optional on both V4.5 and V5 models', () => {
   for (const model of ['v4.5-full', 'v4.5-curated'] as const) {
     const { plan, settings } = fixture(model);
     assert.doesNotThrow(() => validatePromptPlan(plan, settings));
     plan.design.naturalLanguage = 'Her collar lies flat beneath her jacket.';
-    assert.throws(() => validatePromptPlan(plan, settings), /V4.5/);
-    plan.design.naturalLanguage = '';
     plan.presets[0]!.naturalLanguage = 'She holds the edge of her sleeve.';
-    assert.throws(() => validatePromptPlan(plan, settings), /V4.5/);
+    assert.doesNotThrow(() => validatePromptPlan(plan, settings));
   }
   for (const model of ['v5-full', 'v5-curated'] as const) {
     const { plan, settings } = fixture(model);
     assert.doesNotThrow(() => validatePromptPlan(plan, settings));
     delete plan.design.naturalLanguage;
     delete plan.presets[0]!.naturalLanguage;
-    const errors = inspectPromptPlan(plan, settings).filter(issue => issue.severity === 'error');
-    assert.deepEqual(errors.map(issue => issue.field).sort(), ['design.naturalLanguage', 'presets.neutral.naturalLanguage']);
-    assert.throws(() => validatePromptPlan(plan, settings), /V5/);
+    assert.doesNotThrow(() => validatePromptPlan(plan, settings));
   }
 });
 
-test('V5 prose does not use text-rendering or character-separator syntax', () => {
+test('V5 prose allows free punctuation and text without hard syntax rejections', () => {
   const { plan, settings } = fixture('v5-full');
   for (const text of ['Text: She holds the edge of her sleeve.', 'She holds her sleeve. | Her gaze is lowered.']) {
     plan.presets[0]!.naturalLanguage = text;
-    assert.throws(() => validatePromptPlan(plan, settings), /Text:/);
+    assert.doesNotThrow(() => validatePromptPlan(plan, settings), text);
   }
 });
 

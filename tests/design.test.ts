@@ -92,11 +92,13 @@ test('partial emotion plans and disabling unwanted slots are allowed', async t =
   assert.equal(partialSaved.presets[0]!.prompt, plan.presets[0]!.prompt);
   assert.equal(designStatus(partialSaved, undefined, [partialSaved.presets[0]!.id]), 'ready');
   const nextPlan = mechanicalPlan(partialSaved);
+  const { design: _omittedDesign, ...presetOnlyPlan } = nextPlan;
   const disabledSaved = studio.saveAgentPlan({
-    ...nextPlan,
+    ...presetOnlyPlan,
     presets: [{ ...nextPlan.presets[0]!, enabled: false }],
   });
   assert.equal(disabledSaved.presets[0]!.enabled, false);
+  assert.equal(disabledSaved.characterTags, partialSaved.characterTags);
 });
 
 test('every identity block and emotion interpretation must be supplied without style overrides', async t => {
@@ -247,8 +249,7 @@ test('V5 plans cannot automatically generate after a V4.5 switch, while manual g
   const saved = studio.saveAgentPlan(mechanicalPlan(project, store.settings));
   assert.equal(designStatus(saved, 'v5-full'), 'ready');
   studio.updatePreset(project.id, saved.presets[0]!.id, { naturalLanguage: '' });
-  assert.equal(designStatus(studio.project(project.id), 'v5-full'), 'outdated');
-  assert.throws(() => studio.enqueueAgent({ projectIds: [project.id] }), /모델·프롬프트 작성 기준/);
+  assert.equal(designStatus(studio.project(project.id), 'v5-full'), 'ready');
   studio.updatePreset(project.id, saved.presets[0]!.id, { naturalLanguage: saved.presets[0]!.naturalLanguage });
   studio.saveSettings({ model: 'v4.5-full' });
   assert.equal(designStatus(saved, 'v4.5-full'), 'outdated');

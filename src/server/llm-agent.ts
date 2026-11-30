@@ -587,7 +587,7 @@ function buildAgentTools(studio: Studio, allowQueueGeneration: boolean, mode: 'c
   const tools: ToolDef[] = [
     {
       name: 'apply_character_plan',
-      description: '캐릭터 디자인(7개 외형 블록·성격·자연어)과 요청된 프리셋(부분 수정·커스텀 프리셋 추가·불필요한 기본 감정 비활성화 모두 가능)을 저장',
+      description: '캐릭터 디자인(최초 설계 시 필수, 이미 design이 있으면 생략 가능)과 요청된 프리셋(부분 수정·커스텀 프리셋 추가·불필요한 프리셋 비활성화 모두 가능)을 저장',
       parameters: inlineToolSchema(agentPlanSchema),
     },
     {
@@ -613,6 +613,7 @@ function buildAgentTools(studio: Studio, allowQueueGeneration: boolean, mode: 'c
       { name: 'move_characters', description: '지정한 캐릭터들을 폴더(또는 unfiled)로 이동', parameters: inlineToolSchema(moveProjectsSchema.extend({ folderId: mcpFolderId })) },
       { name: 'create_character', description: '새 캐릭터 생성 (이름·시트·폴더 지정 가능)', parameters: inlineToolSchema(projectCreateSchema.extend({ folderId: mcpFolderId.optional() })) },
       { name: 'get_design_brief', description: '특정 캐릭터의 시트·모델 규칙·지문·활성 프리셋·ON 모듈 목록 조회 (apply_character_plan 전 필수)', parameters: inlineToolSchema(z.object({ projectId: z.string() }).strict()) },
+      { name: 'delete_presets', description: '캐릭터의 불필요한 프리셋 삭제 (all: true로 전체 삭제 또는 presetIds 배열로 선택 삭제)', parameters: inlineToolSchema(z.object({ projectId: z.string().min(1), all: z.boolean().optional(), presetIds: z.array(z.string().min(1)).min(1).max(1000).optional() }).strict()) },
       { name: 'set_preset_seed', description: '사용자가 요청한 경우 특정 프리셋 시드 고정/해제', parameters: inlineToolSchema(setPresetSeedSchema) },
       { name: 'get_generation_settings', description: '현재 스튜디오 생성 설정·화풍·모델 확인', parameters: inlineToolSchema(empty) },
       { name: 'get_queue_status', description: '생성 대기열·계정 잔량 상태 조회', parameters: inlineToolSchema(empty) },
@@ -711,6 +712,10 @@ async function executeAgentTool(studio: Studio, tool: string, args: Record<strin
             availableModules: brief.availableModules,
           },
         };
+      }
+      case 'delete_presets': {
+        const parsed = z.object({ projectId: z.string().min(1), all: z.boolean().optional(), presetIds: z.array(z.string().min(1)).min(1).max(1000).optional() }).strict().parse(args);
+        return { ok: true, body: studio.deletePresets(parsed.projectId, { all: parsed.all, presetIds: parsed.presetIds }) };
       }
       case 'set_preset_seed':
         return { ok: true, body: studio.setPresetSeed(args) };

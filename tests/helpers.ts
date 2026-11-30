@@ -4,7 +4,7 @@ import { designSourceFingerprint, promptContextFingerprint } from '../src/server
 import type { agentPlanSchema } from '../src/server/validation.js';
 
 /** Mechanically complete payload for storage/protocol tests, not a creative-quality rubric. */
-export function mechanicalPlan(project: Project, settings: Settings = DEFAULT_SETTINGS): z.infer<typeof agentPlanSchema> {
+export function mechanicalPlan(project: Project, settings: Settings = DEFAULT_SETTINGS): z.infer<typeof agentPlanSchema> & { design: NonNullable<z.infer<typeof agentPlanSchema>['design']> } {
   return {
     projectId: project.id,
     sourceRevision: project.revision,
