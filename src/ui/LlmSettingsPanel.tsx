@@ -60,7 +60,6 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
   const [baseUrl, setBaseUrl] = useState('https://api.openai.com/v1');
   const [model, setModel] = useState('');
   const [apiKey, setApiKey] = useState('');
-  const [maxTurns, setMaxTurns] = useState(8);
   const [serviceTier, setServiceTier] = useState<LlmServiceTier>('auto');
   const [temperature, setTemperature] = useState<number | null>(null);
   const [topP, setTopP] = useState<number | null>(null);
@@ -100,7 +99,6 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
     setBaseUrl('https://api.openai.com/v1');
     setModel('');
     setApiKey('');
-    setMaxTurns(8);
     setServiceTier('auto');
     setTemperature(null);
     setTopP(null);
@@ -129,7 +127,6 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
     setBaseUrl(profile.baseUrl);
     setModel(profile.model);
     setApiKey('');
-    setMaxTurns(profile.maxTurns);
     setServiceTier(profile.serviceTier ?? 'auto');
     setTemperature(profile.temperature ?? null);
     setTopP(profile.topP ?? null);
@@ -145,9 +142,7 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     await task.run(async () => {
-      const clampedTurns = Math.min(20, Math.max(1, Math.round(maxTurns || 8)));
       const sharedTuning = {
-        maxTurns: clampedTurns,
         serviceTier,
         temperature,
         topP,
@@ -283,7 +278,6 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
           </div>
           <div className="account-summary">
             <span>키: {profile.keyHint}</span>
-            <span>최대 {profile.maxTurns}턴</span>
             {profile.serviceTier === 'flex' && <span className="tag accent">Flex</span>}
             {profile.reasoningEffort && profile.reasoningEffort !== 'default' && <span>추론: {profile.reasoningEffort}</span>}
             {profile.temperature != null && <span>온도: {profile.temperature}</span>}
@@ -362,17 +356,12 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
         </Field>
       </div>
 
-      <div className="form-grid">
-        <Field
-          label="API 키"
-          hint={editingId ? '비워 두면 기존에 암호화 저장된 키를 그대로 유지해요.' : '로컬 서버(Ollama 등)는 비워 둘 수 있어요.'}
-        >
-          <input type="password" value={apiKey} onChange={event => setApiKey(event.target.value)} placeholder={editingId ? '변경할 때만 새 키 입력' : 'sk-... 또는 API 키'} autoComplete="new-password" spellCheck={false} />
-        </Field>
-        <Field label="캐릭터당 최대 턴 수 (1~20)" hint="토큰·크레딧 과다 소모를 막기 위한 상한선이에요 (기본 8).">
-          <input type="number" min={1} max={20} value={maxTurns} onChange={event => setMaxTurns(Number(event.target.value))} />
-        </Field>
-      </div>
+      <Field
+        label="API 키"
+        hint={editingId ? '비워 두면 기존에 암호화 저장된 키를 그대로 유지해요.' : '로컬 서버(Ollama 등)는 비워 둘 수 있어요.'}
+      >
+        <input type="password" value={apiKey} onChange={event => setApiKey(event.target.value)} placeholder={editingId ? '변경할 때만 새 키 입력' : 'sk-... 또는 API 키'} autoComplete="new-password" spellCheck={false} />
+      </Field>
 
       <div className="field">
         <span className="field-label">처리 모드 (Flex / 기본)</span>

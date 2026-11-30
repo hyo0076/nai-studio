@@ -1034,9 +1034,8 @@ export class LlmAgentManager {
       let lastFinishReason: string | undefined;
       let nudgedAfterEmpty = false;
       let executedAnyTool = false;
-      const maxTurns = profile.maxTurns;
 
-      for (let turn = 1; turn <= maxTurns; turn++) {
+      for (;;) {
         if (signal.aborted) throw new Error('작업이 중단되었습니다.');
         const turnMessages = attachAfterChatForTurn(profile.provider, messages, afterChatMessages);
         const res = await this.callTurnWithSleepRetry(studio, profile, apiKey, undefined, systemPrompt, turnMessages, tools, state, signal);
@@ -1053,7 +1052,7 @@ export class LlmAgentManager {
             break;
           }
           // If model stopped with empty text right after a tool call, nudge once (~15 tokens) so it completes the task instead of stopping silently
-          if (!res.text.trim() && executedAnyTool && !nudgedAfterEmpty && turn < maxTurns) {
+          if (!res.text.trim() && executedAnyTool && !nudgedAfterEmpty) {
             nudgedAfterEmpty = true;
             this.pushStep(state, { kind: 'info', summary: '도구 조회 후 빈 응답이 와서 1회 자동 이어서 진행해요…' });
             const nudge = '도구 결과를 확인했습니다. 요청받은 다음 단계(예: apply_character_plan 저장 또는 결과 답변)를 이어서 진행해 주세요.';
@@ -1259,7 +1258,7 @@ export class LlmAgentManager {
     );
 
     let finalReply = '';
-    for (let turn = 1; turn <= profile.maxTurns; turn++) {
+    for (;;) {
       if (signal.aborted) throw new Error('작업이 중단되었습니다.');
       const turnMessages = attachAfterChatForTurn(profile.provider, messages, afterChatMessages);
       const res = await this.callTurnWithSleepRetry(studio, profile, apiKey, project, systemPrompt, turnMessages, tools, state, signal);
@@ -1270,6 +1269,10 @@ export class LlmAgentManager {
 
       if (res.text.trim()) finalReply = res.text.trim();
       if (!res.toolCalls.length) {
+        if (isAbnormalFinishReason(res.finishReason)) {
+          this.pushStep(state, { kind: 'error', projectId: project.id, projectName: project.name, summary: `모델 응답 중단 (finish_reason: ${res.finishReason})` });
+          return finalReply || `모델이 응답을 중단했습니다 (사유: ${res.finishReason}).`;
+        }
         this.pushStep(state, { kind: 'assistant', projectId: project.id, projectName: project.name, summary: finalReply || '응답을 마쳤어요.' });
         return finalReply;
       }
@@ -1299,8 +1302,6 @@ export class LlmAgentManager {
       if (profile.provider === 'gemini') messages.push({ role: 'user', parts: geminiResponses });
       if (profile.provider === 'anthropic') messages.push({ role: 'user', content: anthropicResponses });
     }
-    this.pushStep(state, { kind: 'info', projectId: project.id, projectName: project.name, summary: `최대 턴(${profile.maxTurns}회)에 도달해 종료했어요.` });
-    return finalReply || '최대 턴에 도달했습니다.';
   }
 
   private async executeRun(
