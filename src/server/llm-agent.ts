@@ -400,7 +400,8 @@ ${DESIGN_WORKFLOW}
 - Currently selected character: ${activeProjectSummary}
 - Enabled (ON) guide modules: ${enabledModules.length ? enabledModules.map(m => `${m.name} (${m.id}): ${m.description}`).join(' | ') : '없음'}
 
-Always read get_design_brief before calling apply_character_plan for any character so sourceRevision/sourceFingerprint/promptContextFingerprint are fresh. Reply clearly and concisely in Korean.`;
+Always read get_design_brief before calling apply_character_plan for any character so sourceRevision/sourceFingerprint/promptContextFingerprint are fresh.
+IMPORTANT TOKEN EFFICIENCY: When designing multiple characters, process ONE character at a time (get_design_brief -> apply_character_plan) — NEVER call get_design_brief for many characters in a row before saving plans, or context tokens will snowball! For bulk folder design, the user can also use the "폴더 일괄 설계" tab where each character runs in an isolated minimal-token context. Reply clearly and concisely in Korean.`;
   return prependTopSystemPrompt(studio, body);
 }
 
@@ -499,8 +500,40 @@ async function executeAgentTool(studio: Studio, tool: string, args: Record<strin
       case 'get_design_brief': {
         const { projectId } = z.object({ projectId: z.string().min(1) }).strict().parse(args);
         const proj = studio.project(projectId);
+        const settings = studio.resolveProjectSettings(proj);
         const st = studio.resolveProjectStyle(proj);
-        return { ok: true, body: buildDesignBrief(proj, studio.resolveProjectSettings(proj), studio.store.list<GuideModule>('modules'), st ? { id: st.id, name: st.name } : null) };
+        const brief = buildDesignBrief(proj, settings, studio.store.list<GuideModule>('modules'), st ? { id: st.id, name: st.name } : null);
+        return {
+          ok: true,
+          body: {
+            projectId: brief.projectId,
+            name: brief.name,
+            exportName: brief.exportName,
+            sourceRevision: brief.sourceRevision,
+            sourceFingerprint: brief.sourceFingerprint,
+            targetModel: brief.targetModel,
+            promptContextFingerprint: brief.promptContextFingerprint,
+            appliedStylePreset: brief.appliedStylePreset,
+            background: settings.background,
+            width: settings.width,
+            height: settings.height,
+            allowAnlas: settings.allowAnlas,
+            sheet: brief.sheet,
+            existingCharacterTags: brief.existingCharacterTags,
+            existingCharacterNaturalLanguage: brief.existingCharacterNaturalLanguage,
+            existingNegativeTags: brief.existingNegativeTags,
+            existingDesign: brief.existingDesign,
+            requiredPresets: brief.requiredPresets.map(p => ({
+              key: p.key,
+              label: p.label,
+              existingPrompt: p.existingPrompt,
+              existingFraming: p.existingFraming,
+              existingBackground: p.existingBackground,
+              hasImage: p.hasImage,
+            })),
+            availableModules: brief.availableModules,
+          },
+        };
       }
       case 'set_preset_seed':
         return { ok: true, body: studio.setPresetSeed(args) };
@@ -810,7 +843,15 @@ export class LlmAgentManager {
       );
 
       let finalReply = '';
-      const maxTurns = Math.max(profile.maxTurns, 12);
+      const maxTurns = profile.maxTurns;
+      // Track heavy tool-result message slots so older briefs are automatically compacted to prevent token snowballing
+      const heavyToolRefs: Array<{ compact: () => void }> = [];
+      const compactOlderHeavyTools = () => {
+        while (heavyToolRefs.length > 2) {
+          heavyToolRefs.shift()!.compact();
+        }
+      };
+
       for (let turn = 1; turn <= maxTurns; turn++) {
         if (signal.aborted) throw new Error('작업이 중단되었습니다.');
         const res = await this.callTurnWithSleepRetry(studio, profile, apiKey, undefined, systemPrompt, messages, tools, state, signal);
@@ -836,16 +877,25 @@ export class LlmAgentManager {
             summary: result.ok ? `${tc.name} 완료` : `${tc.name} 오류: ${String((result.body as { error?: string }).error ?? '')}`,
           });
           this.persist(studio, state);
+          const isHeavy = (tc.name === 'get_design_brief' || tc.name === 'read_character') && resultJson.length > 1500;
+          const compactedStub = JSON.stringify({ compacted: true, tool: tc.name, projectId: tc.args.projectId ?? null, note: '토큰 절약을 위해 이전 조회 본문을 압축했습니다. 다시 필요하면 재호출하세요.' });
           if (profile.provider === 'openai-compatible') {
-            messages.push({ role: 'tool', tool_call_id: tc.id, content: resultJson });
+            const msgObj = { role: 'tool', tool_call_id: tc.id, content: resultJson };
+            messages.push(msgObj);
+            if (isHeavy) heavyToolRefs.push({ compact: () => { msgObj.content = compactedStub; } });
           } else if (profile.provider === 'gemini') {
-            geminiResponses.push({ functionResponse: { name: tc.name, response: result.ok ? { result: result.body } : result.body } });
+            const respObj = { functionResponse: { name: tc.name, response: result.ok ? { result: result.body } : result.body } };
+            geminiResponses.push(respObj);
+            if (isHeavy) heavyToolRefs.push({ compact: () => { respObj.functionResponse.response = { result: { compacted: true, tool: tc.name } }; } });
           } else {
-            anthropicResponses.push({ type: 'tool_result', tool_use_id: tc.id, content: resultJson, ...(result.ok ? {} : { is_error: true }) });
+            const respObj = { type: 'tool_result', tool_use_id: tc.id, content: resultJson, ...(result.ok ? {} : { is_error: true }) };
+            anthropicResponses.push(respObj);
+            if (isHeavy) heavyToolRefs.push({ compact: () => { respObj.content = compactedStub; } });
           }
         }
         if (profile.provider === 'gemini') messages.push({ role: 'user', parts: geminiResponses });
         if (profile.provider === 'anthropic') messages.push({ role: 'user', content: anthropicResponses });
+        compactOlderHeavyTools();
       }
 
       if (signal.aborted) {
@@ -939,7 +989,16 @@ export class LlmAgentManager {
 
     while (true) {
       if (signal.aborted) throw new Error('작업이 중단되었습니다.');
-      const attemptStartedMs = Date.now();
+      // Real OS sleep detector: a 1s heartbeat only jumps by >= sleepDetectGapMs when the OS actually suspended timers (sleep/lid close),
+      // NEVER during a normal slow 20~60s LLM API response.
+      let sleptDuringRequest = false;
+      let lastTick = Date.now();
+      const heartbeat = setInterval(() => {
+        const current = Date.now();
+        if (current - lastTick >= this.sleepDetectGapMs) sleptDuringRequest = true;
+        lastTick = current;
+      }, 1000);
+      heartbeat.unref?.();
       try {
         return await callProviderTurn(
           profile.provider, profile.baseUrl, profile.model, apiKey, systemPrompt, messages, tools, signal,
@@ -947,12 +1006,13 @@ export class LlmAgentManager {
         );
       } catch (error) {
         if (signal.aborted) throw error;
-        const elapsedMs = Date.now() - attemptStartedMs;
-        const looksLikeSleepWake = elapsedMs >= this.sleepDetectGapMs;
-        if (!isRetryableProviderError(error, signal) && !looksLikeSleepWake) throw error;
+        if (Date.now() - lastTick >= this.sleepDetectGapMs) sleptDuringRequest = true;
+        // Non-retryable client errors (e.g. 400 Bad Request, 401 Invalid Key, 403, 404, 422) MUST fail immediately with the real error!
+        if (!isRetryableProviderError(error, signal)) throw error;
 
+        const reason = sanitizeMessage(error instanceof Error ? error.message : '연결 끊김', apiKey);
         let delayMs: number;
-        if (looksLikeSleepWake && sleepRecoveries < maxSleepRecoveries) {
+        if (sleptDuringRequest && sleepRecoveries < maxSleepRecoveries) {
           sleepRecoveries++;
           delayMs = this.retryDelaysMs[0] ?? 3000;
           this.pushStep(state, {
@@ -968,14 +1028,15 @@ export class LlmAgentManager {
         if (retryIndex >= this.retryDelaysMs.length) throw error;
         delayMs = this.retryDelaysMs[retryIndex]!;
         retryIndex++;
-        const reason = sanitizeMessage(error instanceof Error ? error.message : '연결 끊김', apiKey);
         this.pushStep(state, {
           kind: 'info',
           ...(project ? { projectId: project.id, projectName: project.name } : {}),
-          summary: `연결 끊김·일시 오류 복구 중 (${retryIndex}/${this.retryDelaysMs.length} · ${Math.max(1, Math.round(delayMs / 1000))}초 후 재시도): ${reason.slice(0, 120)}`,
+          summary: `일시 오류·연결 복구 중 (${retryIndex}/${this.retryDelaysMs.length} · ${Math.max(1, Math.round(delayMs / 1000))}초 후 재시도): ${reason.slice(0, 140)}`,
         });
         this.persist(studio, state);
         await sleepAbortable(delayMs, signal);
+      } finally {
+        clearInterval(heartbeat);
       }
     }
   }
