@@ -282,7 +282,7 @@ test('studio allows V5 precise references (including outfit and strength up to 5
     const crossAdded = await studio.addReferencesFromAssets(other.id, { assetIds: [genAsset.id], mode: 'outfit' });
     assert.equal(crossAdded.added, 1);
     assert.equal(crossAdded.project.references[0]!.mode, 'outfit');
-    assert.equal(store.get('assets', crossAdded.project.references[0]!.assetId)?.id, crossAdded.project.references[0]!.assetId);
+    assert.equal(store.get<{ id: string }>('assets', crossAdded.project.references[0]!.assetId)?.id, crossAdded.project.references[0]!.assetId);
 
     // AI style edit permission box (allowAiStyleEdit) guards updateStylePromptsByAgent
     assert.throws(() => studio.updateStylePromptsByAgent({ stylePrompt: 'hijack' }), /잠겨 있습니다/);
