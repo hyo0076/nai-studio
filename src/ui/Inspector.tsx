@@ -18,7 +18,7 @@ export function Inspector({ designFocus, project, preset, state, refresh, onRequ
 const QUICK_FRAMINGS = ['upper body', 'cowboy shot', 'full body', 'portrait', 'close-up', 'from above', 'pov'] as const;
 
 function PresetForm({ project, preset, state, effectiveModel, refresh, onRequestGenerate, onOpenRollback, onEdit, onDeleted }: { project: Project; preset: Preset; state: StudioState; effectiveModel: Model; refresh: () => Promise<void>; onRequestGenerate: RequestGenerateFn; onOpenRollback: (tab: RollbackTab) => void; onEdit: (asset: Asset) => void; onDeleted: () => void }) {
-  const pick = () => ({ label: preset.label, key: preset.key, prompt: preset.prompt, framing: preset.framing || '', width: preset.width ?? null, height: preset.height ?? null, seed: preset.seed ?? null, naturalLanguage: preset.naturalLanguage || '', interpretation: preset.interpretation || '', negativePrompt: preset.negativePrompt, enabled: preset.enabled });
+  const pick = () => ({ label: preset.label, key: preset.key, prompt: preset.prompt, framing: preset.framing || '', background: preset.background || '', width: preset.width ?? null, height: preset.height ?? null, seed: preset.seed ?? null, naturalLanguage: preset.naturalLanguage || '', interpretation: preset.interpretation || '', negativePrompt: preset.negativePrompt, enabled: preset.enabled });
   const [draft, setDraft] = useState(pick); const [dirty, setDirty] = useState(false); const task = useTask(refresh); const input = useRef<HTMLInputElement>(null);
   useEffect(() => { if (!dirty) setDraft(pick()); }, [preset.revision]);
   const asset = state.assets.find(item => item.id === preset.resultAssetId);
@@ -32,6 +32,9 @@ function PresetForm({ project, preset, state, effectiveModel, refresh, onRequest
     <Field label="개별 구도 (Framing)" hint="기본 3가지 외에도 원하는 구도·앵글 태그를 자유롭게 적을 수 있어요.">
       <input value={draft.framing} onChange={event => change('framing', event.target.value)} placeholder="예: cowboy shot, from above, close-up" spellCheck={false} />
       <div className="quick-chip-row">{QUICK_FRAMINGS.map(item => <button type="button" key={item} className={`quick-chip ${draft.framing.trim() === item ? 'active' : ''}`} onClick={() => change('framing', item)}>{item}</button>)}</div>
+    </Field>
+    <Field label="개별 배경 태그 (AI 지정용)" hint={state.settings.background === 'ai' ? '배경이 ‘AI 지정’으로 설정되어 있어요. 이 칸의 태그가 프롬프트에 그대로 추가돼요.' : '설정 → 생성 설정에서 배경을 ‘AI 지정’으로 선택하면 이 칸의 배경 태그가 적용돼요.'}>
+      <input value={draft.background} onChange={event => change('background', event.target.value)} placeholder="예: pastel pink background, warm sunlight, gradient background" spellCheck={false} />
     </Field>
     <div className="field">
       <span className="field-label">개별 이미지 크기 {state.settings.allowAnlas ? '(고해상도 허용됨)' : '(무료 범위 기준)'}</span>

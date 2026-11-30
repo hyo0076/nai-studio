@@ -3,11 +3,12 @@ import { randomUUID, randomBytes, createCipheriv, createDecipheriv } from 'node:
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_SETTINGS, type Settings, type Account, type Project, type ProjectFolder, type ProjectSnapshot, type Asset, type Job, type StylePreset, type GuideModule, type StudioState } from '../shared/types.js';
+import { DEFAULT_SETTINGS, type Settings, type Account, type Project, type ProjectFolder, type ProjectSnapshot, type LlmProfile, type LlmProviderKind, type LlmRunState, type Asset, type Job, type StylePreset, type GuideModule, type StudioState } from '../shared/types.js';
 import { DEFAULT_GUIDE_MODULES } from './design-workflow.js';
 
 type Table = 'projects' | 'folders' | 'assets' | 'jobs' | 'accounts' | 'styles' | 'modules';
 type StoredAccount = Account & { encryptedToken: string };
+type StoredLlmProfile = LlmProfile & { encryptedApiKey: string };
 const tables: Table[] = ['projects', 'folders', 'assets', 'jobs', 'accounts', 'styles', 'modules'];
 export const id = () => randomUUID();
 export const now = () => new Date().toISOString();
@@ -41,7 +42,10 @@ export class Store {
     for (const t of tables) this.db.exec(`CREATE TABLE IF NOT EXISTS ${t} (id TEXT PRIMARY KEY, value TEXT NOT NULL)`);
     this.db.exec(`CREATE TABLE IF NOT EXISTS snapshots (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, folder_id TEXT, batch_id TEXT, source TEXT NOT NULL, created_at TEXT NOT NULL, value TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS idx_snapshots_project ON snapshots(project_id, created_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_snapshots_batch ON snapshots(batch_id);`);
+      CREATE INDEX IF NOT EXISTS idx_snapshots_batch ON snapshots(batch_id);
+      CREATE TABLE IF NOT EXISTS llm_profiles (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS llm_runs (id TEXT PRIMARY KEY, started_at TEXT NOT NULL, value TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS idx_llm_runs_started ON llm_runs(started_at DESC);`);
     if (!this.meta('settings')) this.setMeta('settings', DEFAULT_SETTINGS);
     if (this.meta('paused') === undefined) this.setMeta('paused', true);
     for (const def of DEFAULT_GUIDE_MODULES) {
@@ -54,6 +58,39 @@ export class Store {
       }
     }
     for (const j of this.list<Job>('jobs')) if (j.status === 'running') this.put('jobs', { ...j, status: 'uncertain', error: '앱이 종료되어 생성 결과를 확인하지 못했습니다. 확인 후 직접 재시도하세요.' });
+    if (!this.meta<boolean>('migratedExistingImageBackgroundsV1')) {
+      for (const proj of this.list<Project>('projects')) {
+        let changed = false;
+        const nextPresets = proj.presets.map(preset => {
+          if (preset.resultAssetId && !preset.background) {
+            changed = true;
+            return { ...preset, background: 'white background' };
+          }
+          return preset;
+        });
+        if (changed) this.put('projects', { ...proj, presets: nextPresets });
+      }
+      for (const style of this.list<StylePreset>('styles')) {
+        if (style.generation && !style.generation.background) {
+          this.put('styles', { ...style, generation: { ...style.generation, background: 'white' } });
+        }
+      }
+      this.setMeta('migratedExistingImageBackgroundsV1', true);
+    }
+    for (const row of this.db.prepare('SELECT id, started_at, value FROM llm_runs').all() as { id: string; started_at: string; value: string }[]) {
+      const run = JSON.parse(row.value) as LlmRunState;
+      if (run.status === 'running') {
+        const remaining = (run.targetProjectIds ?? []).filter(pid => !(run.completedProjectIds ?? []).includes(pid)).length;
+        const recovered: LlmRunState = {
+          ...run,
+          status: 'interrupted',
+          completedAt: now(),
+          resumable: remaining > 0,
+          steps: [...(run.steps ?? []), { at: now(), kind: 'info', summary: remaining > 0 ? `절전 또는 서버 재시작으로 중단되었어요. ‘이어서 진행’으로 남은 ${remaining}명부터 바로 재개할 수 있어요.` : '절전 또는 서버 재시작으로 중단되었어요.' }],
+        };
+        this.db.prepare('UPDATE llm_runs SET value=? WHERE id=?').run(JSON.stringify(recovered), row.id);
+      }
+    }
     this.setMeta('paused', true);
   }
   meta<T = unknown>(key: string): T | undefined { const row = this.db.prepare('SELECT value FROM meta WHERE key=?').get(key) as { value: string } | undefined; return row ? JSON.parse(row.value) as T : undefined; }
@@ -112,6 +149,103 @@ export class Store {
   }
   deleteProjectSnapshots(projectId: string) {
     this.db.prepare('DELETE FROM snapshots WHERE project_id=?').run(projectId);
+  }
+  listLlmProfiles(): LlmProfile[] {
+    return (this.db.prepare('SELECT value FROM llm_profiles ORDER BY rowid').all() as { value: string }[])
+      .map(r => { const { encryptedApiKey: _, ...pub } = JSON.parse(r.value) as StoredLlmProfile; return pub; });
+  }
+  getLlmProfile(profileId: string): LlmProfile | undefined {
+    const row = this.db.prepare('SELECT value FROM llm_profiles WHERE id=?').get(profileId) as { value: string } | undefined;
+    if (!row) return undefined;
+    const { encryptedApiKey: _, ...pub } = JSON.parse(row.value) as StoredLlmProfile;
+    return pub;
+  }
+  llmApiKey(profileId: string): string {
+    const row = this.db.prepare('SELECT value FROM llm_profiles WHERE id=?').get(profileId) as { value: string } | undefined;
+    if (!row) throw new Error('AI API 프로필을 찾을 수 없습니다.');
+    const stored = JSON.parse(row.value) as StoredLlmProfile;
+    return stored.encryptedApiKey ? this.decrypt(stored.encryptedApiKey) : '';
+  }
+  addLlmProfile(input: { name: string; provider: LlmProviderKind; baseUrl: string; model: string; apiKey: string; maxTurns?: number; isDefault?: boolean }): LlmProfile {
+    const existing = this.listLlmProfiles();
+    const isDefault = input.isDefault === true || existing.length === 0;
+    const ts = now();
+    const key = input.apiKey.trim();
+    const profile: StoredLlmProfile = {
+      id: id(),
+      name: input.name.trim(),
+      provider: input.provider,
+      baseUrl: input.baseUrl.trim().replace(/\/+$/, ''),
+      model: input.model.trim(),
+      keyHint: key ? `••••${key.slice(-4)}` : '(키 없음)',
+      maxTurns: Math.min(20, Math.max(1, Math.round(input.maxTurns ?? 8))),
+      isDefault,
+      createdAt: ts,
+      updatedAt: ts,
+      encryptedApiKey: key ? this.encrypt(key) : '',
+    };
+    this.transaction(() => {
+      if (isDefault) {
+        for (const row of this.db.prepare('SELECT id, value FROM llm_profiles').all() as { id: string; value: string }[]) {
+          const item = JSON.parse(row.value) as StoredLlmProfile;
+          if (item.isDefault) this.db.prepare('UPDATE llm_profiles SET value=? WHERE id=?').run(JSON.stringify({ ...item, isDefault: false }), row.id);
+        }
+      }
+      this.db.prepare('INSERT INTO llm_profiles(id,value) VALUES(?,?)').run(profile.id, JSON.stringify(profile));
+    });
+    const { encryptedApiKey: _, ...pub } = profile;
+    return pub;
+  }
+  updateLlmProfile(profileId: string, patch: { name?: string; provider?: LlmProviderKind; baseUrl?: string; model?: string; apiKey?: string; maxTurns?: number; isDefault?: boolean }): LlmProfile {
+    const row = this.db.prepare('SELECT value FROM llm_profiles WHERE id=?').get(profileId) as { value: string } | undefined;
+    if (!row) throw new Error('AI API 프로필을 찾을 수 없습니다.');
+    const cur = JSON.parse(row.value) as StoredLlmProfile;
+    const newKey = patch.apiKey !== undefined ? patch.apiKey.trim() : undefined;
+    const updated: StoredLlmProfile = {
+      ...cur,
+      ...(patch.name !== undefined ? { name: patch.name.trim() } : {}),
+      ...(patch.provider !== undefined ? { provider: patch.provider } : {}),
+      ...(patch.baseUrl !== undefined ? { baseUrl: patch.baseUrl.trim().replace(/\/+$/, '') } : {}),
+      ...(patch.model !== undefined ? { model: patch.model.trim() } : {}),
+      ...(patch.maxTurns !== undefined ? { maxTurns: Math.min(20, Math.max(1, Math.round(patch.maxTurns))) } : {}),
+      ...(patch.isDefault !== undefined ? { isDefault: patch.isDefault } : {}),
+      ...(newKey !== undefined ? { keyHint: newKey ? `••••${newKey.slice(-4)}` : '(키 없음)', encryptedApiKey: newKey ? this.encrypt(newKey) : '' } : {}),
+      updatedAt: now(),
+    };
+    this.transaction(() => {
+      if (patch.isDefault === true) {
+        for (const itemRow of this.db.prepare('SELECT id, value FROM llm_profiles').all() as { id: string; value: string }[]) {
+          if (itemRow.id === profileId) continue;
+          const item = JSON.parse(itemRow.value) as StoredLlmProfile;
+          if (item.isDefault) this.db.prepare('UPDATE llm_profiles SET value=? WHERE id=?').run(JSON.stringify({ ...item, isDefault: false }), itemRow.id);
+        }
+      }
+      this.db.prepare('UPDATE llm_profiles SET value=? WHERE id=?').run(JSON.stringify(updated), profileId);
+    });
+    const { encryptedApiKey: _, ...pub } = updated;
+    return pub;
+  }
+  deleteLlmProfile(profileId: string) {
+    this.db.prepare('DELETE FROM llm_profiles WHERE id=?').run(profileId);
+    const remaining = this.listLlmProfiles();
+    if (remaining.length > 0 && !remaining.some(p => p.isDefault)) {
+      this.updateLlmProfile(remaining[0]!.id, { isDefault: true });
+    }
+  }
+  saveLlmRun(run: LlmRunState) {
+    this.db.prepare('INSERT INTO llm_runs(id,started_at,value) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET started_at=excluded.started_at, value=excluded.value')
+      .run(run.id, run.startedAt, JSON.stringify(run));
+    const oldRows = this.db.prepare('SELECT id FROM llm_runs ORDER BY started_at DESC, rowid DESC LIMIT -1 OFFSET 30').all() as { id: string }[];
+    for (const row of oldRows) this.db.prepare('DELETE FROM llm_runs WHERE id=?').run(row.id);
+    return run;
+  }
+  listLlmRuns(limit = 20): LlmRunState[] {
+    return (this.db.prepare('SELECT value FROM llm_runs ORDER BY started_at DESC, rowid DESC LIMIT ?').all(limit) as { value: string }[])
+      .map(r => JSON.parse(r.value) as LlmRunState);
+  }
+  getLlmRun(runId: string): LlmRunState | undefined {
+    const row = this.db.prepare('SELECT value FROM llm_runs WHERE id=?').get(runId) as { value: string } | undefined;
+    return row ? JSON.parse(row.value) as LlmRunState : undefined;
   }
   close() { this.db.close(); }
 }

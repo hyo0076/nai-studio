@@ -1,8 +1,9 @@
 export type Model = 'v4.5-full' | 'v4.5-curated' | 'v5-full' | 'v5-curated';
 export type Framing = 'full_body' | 'cowboy_shot' | 'upper_body';
+export type BackgroundMode = 'white' | 'transparent' | 'custom' | 'ai';
 export interface Settings {
   stylePrompt: string; qualityPrompt: string; suffixPrompt: string; negativePrompt: string; addQualityTags: boolean; allowAiStyleEdit: boolean;
-  model: Model; framing: Framing; background: 'white' | 'transparent'; width: number; height: number;
+  model: Model; framing: Framing; background: BackgroundMode; backgroundPrompt?: string; width: number; height: number;
   steps: number; guidance: number; cfgRescale: number; sampler: string; seed: number | null;
   delayMs: number; autoSwitchAccounts: boolean; minQuotaPercent: number; allowAnlas: boolean;
   exportQuality: number; exportMaxSide: number; githubRepo?: string;
@@ -25,7 +26,7 @@ export interface CharacterDesign extends CharacterDesignInput { version: 1; sour
 export interface Preset {
   id: string; key: string; label: string; prompt: string; negativePrompt: string; enabled: boolean;
   resultAssetId: string | null; revision: number; suppressed: boolean; interpretation?: string; naturalLanguage?: string;
-  framing?: string; width?: number | null; height?: number | null; seed?: number | null;
+  framing?: string; background?: string; width?: number | null; height?: number | null; seed?: number | null;
 }
 export interface Project {
   id: string; name: string; exportName: string; sheet: string; characterTags: string; negativeTags: string; characterNaturalLanguage?: string;
@@ -44,6 +45,51 @@ export interface ProjectSnapshot {
   label: string;
   createdAt: string;
   project: Project;
+}
+export type LlmProviderKind = 'openai-compatible' | 'gemini' | 'anthropic';
+export interface LlmProfile {
+  id: string;
+  name: string;
+  provider: LlmProviderKind;
+  baseUrl: string;
+  model: string;
+  keyHint: string;
+  maxTurns: number;
+  isDefault: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+export interface LlmRunStep {
+  at: string;
+  kind: 'info' | 'tool_call' | 'tool_result' | 'assistant' | 'error';
+  projectId?: string;
+  projectName?: string;
+  tool?: string;
+  summary: string;
+}
+export interface LlmRunState {
+  id: string;
+  mode: 'single' | 'folder';
+  profileId: string;
+  profileName: string;
+  model: string;
+  status: 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted';
+  startedAt: string;
+  completedAt?: string;
+  instruction: string;
+  allowQueueGeneration: boolean;
+  concurrency: number;
+  targetProjectIds: string[];
+  completedProjectIds: string[];
+  failedProjectIds: string[];
+  resumable: boolean;
+  totalProjects: number;
+  completedProjects: number;
+  failedProjects: number;
+  usage: { inputTokens: number; outputTokens: number; totalTokens: number };
+  steps: LlmRunStep[];
+  reply: string;
+  error?: string;
 }
 export interface Asset {
   id: string; projectId: string; presetId: string | null; filename: string; mime: string;
@@ -77,7 +123,7 @@ export interface UpdateCheckResult {
 }
 export const DEFAULT_SETTINGS: Settings = {
   stylePrompt: '', qualityPrompt: '', suffixPrompt: '', negativePrompt: '', addQualityTags: false, allowAiStyleEdit: false,
-  model: 'v4.5-full', framing: 'upper_body', background: 'white', width: 832, height: 1216,
+  model: 'v4.5-full', framing: 'upper_body', background: 'white', backgroundPrompt: '', width: 832, height: 1216,
   steps: 28, guidance: 5, cfgRescale: 0, sampler: 'k_euler_ancestral', seed: null,
   delayMs: 2000, autoSwitchAccounts: true, minQuotaPercent: 1, allowAnlas: false,
   exportQuality: 80, exportMaxSide: 0, githubRepo: 'hyo0076/nai-studio'

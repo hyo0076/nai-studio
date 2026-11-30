@@ -25,6 +25,7 @@ export function designStatus(project: Project, model?: Model): 'missing' | 'outd
 export function promptContextFingerprint(settings: Settings): string {
   return sourceSheetHash(JSON.stringify({
     model: settings.model, background: settings.background,
+    ...(settings.background === 'custom' ? { backgroundPrompt: settings.backgroundPrompt ?? '' } : {}),
     stylePrompt: settings.stylePrompt, qualityPrompt: settings.qualityPrompt,
     suffixPrompt: settings.suffixPrompt, negativePrompt: settings.negativePrompt,
     addQualityTags: settings.addQualityTags, width: settings.width, height: settings.height,
@@ -40,7 +41,7 @@ export function designSourceFingerprint(project: Project): string {
     references: project.references.map(ref => ({ assetId: ref.assetId, enabled: ref.enabled, strength: ref.strength, fidelity: ref.fidelity, mode: ref.mode, ...(ref.preferSameOutfit !== undefined ? { preferSameOutfit: ref.preferSameOutfit } : {}) })),
     presets: project.presets.map(preset => ({
       id: preset.id, key: preset.key, label: preset.label, prompt: preset.prompt,
-      framing: preset.framing ?? '', width: preset.width ?? null, height: preset.height ?? null,
+      framing: preset.framing ?? '', ...(preset.background ? { background: preset.background } : {}), width: preset.width ?? null, height: preset.height ?? null,
       negativePrompt: preset.negativePrompt, naturalLanguage: preset.naturalLanguage ?? '', enabled: preset.enabled, revision: preset.revision,
       interpretation: preset.interpretation ?? '', suppressed: preset.suppressed,
     })),

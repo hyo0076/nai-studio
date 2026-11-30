@@ -6,7 +6,7 @@ import type { UpdateCheckResult } from '../shared/types.js';
 let cached: { repo: string; at: number; result: UpdateCheckResult & { zipAssetUrl?: string | null } } | null = null;
 const CACHE_TTL_MS = 15 * 60 * 1000;
 const ALLOWED_PREFIXES = ['dist/', 'src/', 'scripts/'];
-const ALLOWED_FILES = new Set(['package.json', 'package-lock.json', 'README.md', 'index.html', 'NAI-Studio.cmd', 'Stop-NAI-Studio.cmd', 'tsconfig.json', 'tsconfig.server.json', 'vite.config.ts']);
+const ALLOWED_FILES = new Set(['package.json', 'package-lock.json', 'README.md', 'index.html', 'NAI-Studio.cmd', 'Stop-NAI-Studio.cmd', 'Nyoru-Studio.cmd', 'Stop-Nyoru-Studio.cmd', 'tsconfig.json', 'tsconfig.server.json', 'vite.config.ts']);
 
 export function normalizeGithubRepo(raw?: string): string {
   const trimmed = (raw ?? '').trim();

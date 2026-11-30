@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
-import { BookOpen, Cable, Check, Copy, KeyRound, LockKeyhole, Palette, Plus, RefreshCw, ShieldCheck, SlidersHorizontal, Sparkles, Trash2 } from 'lucide-react';
+import { BookOpen, Bot, Cable, Check, Copy, KeyRound, LockKeyhole, Palette, Plus, RefreshCw, ShieldCheck, SlidersHorizontal, Sparkles, Trash2 } from 'lucide-react';
 import type { Account, Settings, StudioState, UpdateCheckResult } from '../shared/types';
 import { api } from './api';
 import { Button, CopyButton, Dialog, EmptyState, ErrorNotice, Field, IconButton, Toggle, useTask } from './components';
+import { LlmSettingsPanel } from './LlmSettingsPanel';
 import { ModulesPanel } from './ModulesPanel';
 import { isSkipReferenceAnlasConfirm, setSkipReferenceAnlasConfirm } from './ReferenceDialog';
 import { ThemePickerPanel, type ThemeId } from './ThemePicker';
 
-type Tab = 'prompts' | 'generation' | 'theme' | 'modules' | 'accounts' | 'integration';
+type Tab = 'prompts' | 'generation' | 'theme' | 'modules' | 'llm' | 'accounts' | 'integration';
 const models = [['v4.5-full', 'V4.5 Full'], ['v4.5-curated', 'V4.5 Curated'], ['v5-full', 'V5 Full'], ['v5-curated', 'V5 Curated']];
 
 export function SettingsDialog({ state, theme, onSelectTheme, onClose, refresh, initialTab = 'prompts' }: { state: StudioState; theme: ThemeId; onSelectTheme: (theme: ThemeId) => void; onClose: () => void; refresh: () => Promise<void>; initialTab?: Tab }) {
@@ -23,7 +24,7 @@ export function SettingsDialog({ state, theme, onSelectTheme, onClose, refresh, 
   const number = (key: keyof Settings, label: string, min: number, max?: number, step = 1, hint?: string) => <Field label={label} hint={hint}><input type="number" min={min} max={max} step={step} value={draft[key] as number} onChange={event => change(key, Number(event.target.value) as never)} /></Field>;
   return <Dialog className="settings-dialog" title="스튜디오 설정" subtitle="모든 캐릭터에 적용할 생성 기준과 테마를 관리해요." onClose={onClose} footer={tab === 'prompts' || tab === 'generation' ? <><span className="save-indicator">{saved && <><Check size={15} /> 저장됨</>}</span><Button onClick={onClose}>닫기</Button><Button variant="primary" busy={task.busy} onClick={() => void task.run(async () => { await api('/api/settings', 'POST', draft); setSaved(true); })}>설정 저장</Button></> : tab === 'theme' ? <Button variant="primary" onClick={onClose}>닫기</Button> : undefined}>
     <div className="settings-tabs" role="tablist" aria-label="설정 분류">{([
-      ['prompts', '화풍·퀄리티', LockKeyhole], ['generation', '생성 설정', SlidersHorizontal], ['theme', '테마', Palette], ['modules', '모듈·가이드북', BookOpen], ['accounts', 'NAI 계정', KeyRound], ['integration', 'AI 연동', Cable],
+      ['prompts', '화풍·퀄리티', LockKeyhole], ['generation', '생성 설정', SlidersHorizontal], ['theme', '테마', Palette], ['modules', '모듈·가이드북', BookOpen], ['llm', '내장 AI API', Bot], ['accounts', 'NAI 계정', KeyRound], ['integration', 'AI 연동', Cable],
     ] as const).map(([key, label, Icon]) => <button key={key} role="tab" aria-selected={tab === key} className={tab === key ? 'active' : ''} onClick={() => setTab(key)}><Icon size={16} />{label}</button>)}</div>
     <ErrorNotice message={task.error} onDismiss={() => task.setError(null)} />
     {tab === 'prompts' && <div className="settings-content">
@@ -47,7 +48,8 @@ export function SettingsDialog({ state, theme, onSelectTheme, onClose, refresh, 
       <section className="form-section"><h3>화풍·생성 통합 프리셋 보관함</h3><div className="style-save-row"><Field label="현재 화풍 + 생성 설정을 함께 저장할 이름"><input value={styleName} onChange={event => setStyleName(event.target.value)} placeholder="프리셋 이름 (화풍·모델·해상도·스텝 등 함께 저장)" /></Field><Button disabled={!styleName.trim()} busy={task.busy} onClick={() => void task.run(async () => { const { stylePrompt, qualityPrompt, suffixPrompt, negativePrompt, ...generation } = draft; await api('/api/settings', 'POST', draft); await api('/api/styles', 'POST', { name: styleName.trim(), stylePrompt, qualityPrompt, suffixPrompt, negativePrompt, generation }); setStyleName(''); setSaved(true); })}><Plus size={15} />보관</Button></div>{state.styles.map(style => { const gen = style.generation; const summary = gen?.model ? `${gen.model.replace('v', 'V').replace('-', ' ')}${gen.width && gen.height ? ` · ${gen.width}×${gen.height}` : ''}${gen.steps ? ` · Steps ${gen.steps}` : ''}${gen.guidance != null ? ` · CFG ${gen.guidance}` : ''}${gen.cfgRescale ? ` · Rescale ${gen.cfgRescale}` : ''}` : (style.source || '화풍 전용 프리셋'); return <div className="compact-row" key={style.id}><span><strong>{style.name}</strong><small>{summary}</small></span><Button busy={task.busy} onClick={() => void task.run(async () => { const applied = await api<Settings>(`/api/styles/${style.id}/apply`, 'POST', {}); setDraft(applied); setSaved(true); })}>적용·저장</Button><IconButton label={`${style.name} 화풍 프리셋 삭제`} onClick={() => void task.run(() => api(`/api/styles/${style.id}`, 'DELETE'))}><Trash2 size={15} /></IconButton></div>; })}<p className="field-hint">‘보관’하면 현재 화풍 프롬프트와 생성 설정(모델·배경·추천 해상도·Steps·CFG·스케일링·Sampler 등)이 한 세트로 묶여 저장되고, ‘적용·저장’을 누르면 둘 다 즉시 반영돼요.</p></section>
     </div>}
     {tab === 'generation' && <div className="settings-content">
-      <div className="form-grid"><Field label="생성 모델"><select value={draft.model} onChange={event => change('model', event.target.value as Settings['model'])}>{models.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></Field><Field label="배경" hint={!draft.model.startsWith('v5') && draft.background === 'transparent' ? 'V4.5에서는 흰 배경을 선택해 주세요.' : undefined}><select value={draft.background} onChange={event => change('background', event.target.value as Settings['background'])}><option value="white">흰 배경</option><option value="transparent" disabled={!draft.model.startsWith('v5')}>투명 배경 · V5</option></select></Field></div>
+      <div className="form-grid"><Field label="생성 모델"><select value={draft.model} onChange={event => change('model', event.target.value as Settings['model'])}>{models.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></Field><Field label="배경" hint={!draft.model.startsWith('v5') && draft.background === 'transparent' ? 'V4.5에서는 투명 이외의 배경을 선택해 주세요.' : draft.background === 'ai' ? 'AI가 각 감정 프리셋의 분위기에 맞는 배경 색상·배경 태그를 개별적으로 프롬프트에 추가해요.' : draft.background === 'custom' ? '아래에 입력한 배경 태그를 모든 프리셋에 공통으로 붙여요.' : undefined}><select value={draft.background} onChange={event => change('background', event.target.value as Settings['background'])}><option value="white">하양 (흰 배경)</option><option value="transparent" disabled={!draft.model.startsWith('v5')}>투명 배경 · V5</option><option value="custom">사용자 지정 (직접 태그 입력)</option><option value="ai">AI 지정 (프리셋별 배경·색상 자동 추가)</option></select></Field></div>
+      {draft.background === 'custom' && <Field label="사용자 지정 배경 태그" hint="모든 프리셋 프롬프트에 공통으로 추가할 배경 태그를 직접 적어 주세요."><input value={draft.backgroundPrompt ?? ''} onChange={event => change('backgroundPrompt', event.target.value)} placeholder="예: simple background, gradient background, bedroom, sunlight" spellCheck={false} /></Field>}
       <div className="inline-note"><SlidersHorizontal size={18} /><p>구도와 해상도는 이제 <strong>프리셋마다 개별 지정</strong>돼요. 아래 해상도는 개별 크기가 비어 있을 때 쓰는 <strong>추천 기본 크기</strong>예요.</p></div>
       <div className="form-grid">{number('width', '추천 기본 가로 픽셀', 64, 4096, 64)}{number('height', '추천 기본 세로 픽셀', 64, 4096, 64)}{number('steps', 'Steps', 1, 50)}{number('guidance', 'Prompt Guidance (CFG)', 0, draft.model.startsWith('v5') ? 10 : 20, 0.1, draft.model.startsWith('v5') ? 'V5: 최대 10' : undefined)}{number('cfgRescale', 'CFG 스케일링 (Guidance Rescale)', 0, 1, 0.05, '0 ~ 1 · 색감 타는 현상 완화 (기본 0)')}</div>
       <div className="form-grid"><Field label="Sampler" hint={draft.model.startsWith('v5') && draft.sampler === 'ddim_v3' ? 'V5에서는 DDIM 이외의 sampler를 선택해 주세요.' : undefined}><select value={draft.sampler} onChange={event => change('sampler', event.target.value)}>{['k_euler_ancestral', 'k_euler', 'k_dpmpp_2s_ancestral', 'k_dpmpp_2m', 'k_dpmpp_sde', 'k_dpmpp_2m_sde', 'ddim_v3'].map(value => <option value={value} key={value} disabled={value === 'ddim_v3' && draft.model.startsWith('v5')}>{value}</option>)}</select></Field><Field label="전체 기본 Seed" hint="프리셋별 고정 Seed가 없을 때만 사용돼요. 비워 두면 무작위예요."><input type="number" min={0} max={4294967295} value={draft.seed ?? ''} placeholder="무작위" onChange={event => change('seed', event.target.value === '' ? null : Number(event.target.value))} /></Field></div>
@@ -66,6 +68,7 @@ export function SettingsDialog({ state, theme, onSelectTheme, onClose, refresh, 
     </div>}
     {tab === 'theme' && <ThemePickerPanel current={theme} onSelect={onSelectTheme} />}
     {tab === 'modules' && <ModulesPanel state={state} refresh={refresh} />}
+    {tab === 'llm' && <LlmSettingsPanel />}
     {tab === 'accounts' && <AccountsPanel state={state} refresh={refresh} />}
     {tab === 'integration' && <IntegrationPanel />}
   </Dialog>;
@@ -124,7 +127,7 @@ function RisuIntegrationPanel() {
       <div className="button-row"><Button variant="primary" busy={copyStatus === 'copying'} onClick={() => void copyAddress()}>{copyStatus === 'copied' ? <Check size={16} /> : <Copy size={16} />}RisuAI 연동 주소 복사</Button></div>
       <p className="field-hint" role="status">{copyStatus === 'copied' ? '연동 주소를 복사했어요. RisuAI의 MCP 주소 입력란에 붙여 넣어 주세요.' : copyStatus === 'manual' ? '자동 복사를 사용할 수 없어요. 선택된 주소를 Ctrl+C로 직접 복사해 주세요.' : '주소 입력란을 선택해서 직접 복사할 수도 있어요.'}</p>
     </> : <Button busy={task.busy} onClick={() => void load()}><RefreshCw size={16} />{task.error ? 'RisuAI 연결 정보 다시 불러오기' : 'RisuAI 연결 정보 불러오기'}</Button>}
-    <ol className="integration-steps"><li><strong>연동 주소 복사</strong><span>NAI Studio와 RisuAI를 같은 PC에서 실행해 주세요. 연결 중에는 스튜디오 서버를 켜 두세요.</span></li><li><strong>RisuAI 모듈의 MCP 주소에 붙여 넣기</strong><span>사용할 모듈에 위 주소를 등록한 뒤 해당 모듈을 활성화해 주세요.</span></li><li><strong>도구 호출을 켜고 AI에 요청</strong><span>MCP 도구 호출을 지원하는 모델을 선택하고, 작업할 폴더나 캐릭터를 지정해 주세요.</span></li></ol>
+    <ol className="integration-steps"><li><strong>연동 주소 복사</strong><span>Nyoru Studio와 RisuAI를 같은 PC에서 실행해 주세요. 연결 중에는 스튜디오 서버를 켜 두세요.</span></li><li><strong>RisuAI 모듈의 MCP 주소에 붙여 넣기</strong><span>사용할 모듈에 위 주소를 등록한 뒤 해당 모듈을 활성화해 주세요.</span></li><li><strong>도구 호출을 켜고 AI에 요청</strong><span>MCP 도구 호출을 지원하는 모델을 선택하고, 작업할 폴더나 캐릭터를 지정해 주세요.</span></li></ol>
     <p className="field-hint">이 연결은 Codex 내장 이미지 편집 기능을 RisuAI에 제공하지 않아요. 이미지 수정은 기존 ‘Codex에 요청’ 기능을 사용해 주세요.</p>
   </section>;
 }

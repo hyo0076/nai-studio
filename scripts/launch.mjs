@@ -20,18 +20,18 @@ async function openBrowser(url) {
 async function main() {
   const args = process.argv.slice(2);
   if (args.includes('--help')) {
-    console.log('NAI Studio 실행: node scripts/launch.mjs [--no-open]\n--no-open: 브라우저를 열지 않고 서버만 준비합니다.');
+    console.log('Nyoru Studio 실행: node scripts/launch.mjs [--no-open]\n--no-open: 브라우저를 열지 않고 서버만 준비합니다.');
     return;
   }
   if (args.some(arg => arg !== '--no-open')) throw new Error('지원하지 않는 옵션입니다. --help로 사용법을 확인해 주세요.');
   const config = configuration();
   const current = await probe(config.url);
   if (current === 'studio') {
-    console.log(`실행 중인 NAI Studio를 사용합니다: ${config.url}`);
+    console.log(`실행 중인 Nyoru Studio를 사용합니다: ${config.url}`);
     if (!args.includes('--no-open')) await openBrowser(config.url);
     return;
   }
-  if (current !== 'offline') throw new Error(`${config.port} 포트의 프로그램을 NAI Studio로 확인하지 못했습니다. 포트를 확인한 뒤 다시 실행해 주세요.`);
+  if (current !== 'offline') throw new Error(`${config.port} 포트의 프로그램을 Nyoru Studio로 확인하지 못했습니다. 포트를 확인한 뒤 다시 실행해 주세요.`);
   const server = path.join(config.root, 'dist', 'server', 'index.js');
   if (!existsSync(server) || !existsSync(path.join(config.root, 'dist', 'web', 'index.html'))) {
     throw new Error('실행용 빌드가 없습니다. 이 폴더에서 npm install, npm run build를 차례대로 실행해 주세요.');
@@ -45,7 +45,7 @@ async function main() {
   const descriptor = openSync(log, 'a');
   let child;
   try {
-    writeSync(descriptor, `\n[${new Date().toISOString()}] NAI Studio launcher\n`);
+    writeSync(descriptor, `\n[${new Date().toISOString()}] Nyoru Studio launcher\n`);
     child = await spawnDetached(process.execPath, [server], {
       cwd: config.root,
       stdio: ['ignore', descriptor, descriptor],
@@ -58,7 +58,7 @@ async function main() {
   while (Date.now() < deadline) {
     const health = await probe(config.url);
     if (health === 'studio') {
-      console.log(`NAI Studio가 준비되었습니다: ${config.url}`);
+      console.log(`Nyoru Studio가 준비되었습니다: ${config.url}`);
       console.log(`서버 기록: ${log}`);
       if (!args.includes('--no-open')) await openBrowser(config.url);
       return;

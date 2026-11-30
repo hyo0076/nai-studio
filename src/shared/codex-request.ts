@@ -13,7 +13,7 @@ export function makeCodexRepairRequest(project: Project, assets: readonly Asset[
   if (!targets.length) throw new Error('수정을 요청할 이미지를 먼저 선택해 주세요.');
   if (targets.length !== requested.size) throw new Error('선택한 이미지가 변경됐어요. 목록을 새로고침하고 다시 선택해 주세요.');
   const text = [
-    `NAI Studio에서 아래 선택한 이미지 ${targets.length}개를 검사하고, 잘못된 부분만 수정해 줘.`,
+    `Nyoru Studio에서 아래 선택한 이미지 ${targets.length}개를 검사하고, 잘못된 부분만 수정해 줘.`,
     'Codex 내장 이미지 생성·편집 도구를 사용해. 별도 OpenAI 이미지 API, API 키 설정, 유료 API 대체 호출은 하지 마.',
     '',
     '작업 방법:',

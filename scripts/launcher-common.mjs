@@ -27,7 +27,7 @@ export async function probe(url) {
     const response = await fetch(`${url}/api/health`, { signal: AbortSignal.timeout(1500), redirect: 'error' });
     if (!response.ok) { await response.body?.cancel(); return 'other'; }
     const data = await response.json();
-    return data?.ok === true && data?.name === 'NAI Studio' ? 'studio' : 'other';
+    return data?.ok === true && (data?.name === 'Nyoru Studio' || data?.name === 'NAI Studio') ? 'studio' : 'other';
   } catch (error) {
     // An occupied but unresponsive port must not cause a second server to be started.
     return connectionRefused(error) ? 'offline' : 'unknown';
@@ -36,6 +36,6 @@ export async function probe(url) {
 
 export const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 export function report(error) {
-  console.error(`NAI Studio: ${error instanceof Error ? error.message : '작업을 완료하지 못했습니다.'}`);
+  console.error(`Nyoru Studio: ${error instanceof Error ? error.message : '작업을 완료하지 못했습니다.'}`);
   process.exitCode = 1;
 }

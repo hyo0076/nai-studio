@@ -96,7 +96,7 @@ export function makeDesignRequest(project: Project, settings: Settings) {
   const modelRule = settings.model.startsWith('v5')
     ? 'V5이므로 외형 tags와 감정 prompt에는 확인된 NAI/단부르 태그만 쓰고, design.naturalLanguage와 모든 활성 감정의 naturalLanguage에는 태그만으로 빠지는 형태·관계·미세한 표정을 짧은 정상 영어 문장으로 보완해. 문장으로 태그 전체를 반복하거나 성격 해설을 복사하지 마.'
     : 'V4.5이므로 생성용 외형·감정·제외 필드는 확인된 NAI/단부르 태그만 써. 자연어는 설계 설명과 감정 해석에만 쓰고 design.naturalLanguage와 감정 naturalLanguage는 비워 둬.';
-  return `NAI Studio 캐릭터 “${project.name}” (projectId: ${project.id})를 디자인해 줘. get_design_brief에서 시트 전체·사용자 고정 설정·현재 모델의 promptPolicy를 먼저 읽어. 현재 모델은 ${settings.model}이야. ${modelRule} 불확실한 태그는 lookup_prompt_tags로 정확한 이름·뜻·출처·별칭을 확인해. 검색에 없다는 사실과 잘못된 태그라는 판단은 구분하고, 설명 문구를 태그로 지어내지 마. 짧은 시트도 구체적인 외형·눈·의상으로 발전시키되 명시 사실과 추론을 구분해. 눈매·눈 크기/비율·홍채·동공을 우선 설계하고 고정 구조와 감정별 시선·눈뜸을 구분해. 감정 키는 유지하면서 모든 활성 감정의 표현을 이 캐릭터 성격에 맞게 새로 설계하고, 각 프리셋의 구도(framing)와 크기(width/height)도 상황에 맞게 개별 지정해. 공통 화풍·품질·배경·설정은 바꾸지 마. sourceRevision/sourceFingerprint/targetModel/promptContextFingerprint를 포함한 완전한 apply_character_plan으로 저장해. 이번 요청은 디자인과 프리셋 작성까지이며 이미지를 자동 재생성하거나 삭제하지 마.`;
+  return `Nyoru Studio 캐릭터 “${project.name}” (projectId: ${project.id})를 디자인해 줘. get_design_brief에서 시트 전체·사용자 고정 설정·현재 모델의 promptPolicy를 먼저 읽어. 현재 모델은 ${settings.model}이야. ${modelRule} 불확실한 태그는 lookup_prompt_tags로 정확한 이름·뜻·출처·별칭을 확인해. 검색에 없다는 사실과 잘못된 태그라는 판단은 구분하고, 설명 문구를 태그로 지어내지 마. 짧은 시트도 구체적인 외형·눈·의상으로 발전시키되 명시 사실과 추론을 구분해. 눈매·눈 크기/비율·홍채·동공을 우선 설계하고 고정 구조와 감정별 시선·눈뜸을 구분해. 감정 키는 유지하면서 모든 활성 감정의 표현을 이 캐릭터 성격에 맞게 새로 설계하고, 각 프리셋의 구도(framing)와 크기(width/height)도 상황에 맞게 개별 지정해. 공통 화풍·품질·배경·설정은 바꾸지 마. sourceRevision/sourceFingerprint/targetModel/promptContextFingerprint를 포함한 완전한 apply_character_plan으로 저장해. 이번 요청은 디자인과 프리셋 작성까지이며 이미지를 자동 재생성하거나 삭제하지 마.`;
 }
 
 export const BUILTIN_WORKFLOW_MODULE_ID = 'builtin-design-workflow';
@@ -138,9 +138,14 @@ export function buildDesignBrief(project: Project, settings: Settings, modules?:
   const stylePermissionNote = settings.allowAiStyleEdit
     ? '\n\nStyle Permission: lockedSettings.allowAiStyleEdit is TRUE — if the user explicitly asks you to create, adjust, or save global artist/style/quality prompts, use the update_style_prompts tool (do not stuff global artist/style tags into character identity fields).'
     : '';
+  const backgroundModeNote = settings.background === 'ai'
+    ? '\n\nBackground Mode (AI-Assigned): lockedSettings.background is "ai". For EVERY enabled preset, thoughtfully choose a fitting background color, lighting atmosphere, or scene background matching that emotion and character, and place those verified lowercase background tags in presets[].background (and reinforce briefly in presets[].naturalLanguage for V5).'
+    : settings.background === 'custom'
+      ? `\n\nBackground Mode (User Custom): lockedSettings.background is "custom" (${settings.backgroundPrompt?.trim() || 'empty'}). Do NOT add background tags to character or preset fields.`
+      : '';
   const instructions = (availableModules.length
     ? `${baseInstructions}${baseInstructions ? '\n\n' : ''}Optional guide modules are listed by id, name, and description in availableModules (and via list_modules). Their contents are NOT preloaded automatically. Call read_module(moduleId) when the user asks you to consult a module OR when a module's description fits the current character/task. Disabled (OFF) modules are hidden and cannot be read.`
-    : baseInstructions) + stylePermissionNote;
+    : baseInstructions) + stylePermissionNote + backgroundModeNote;
   return {
     projectId: project.id, sourceRevision: project.revision, sourceFingerprint: designSourceFingerprint(project),
     targetModel: settings.model, promptContextFingerprint: promptContextFingerprint(settings),
@@ -148,7 +153,7 @@ export function buildDesignBrief(project: Project, settings: Settings, modules?:
     appliedStylePreset: appliedStylePreset ?? null,
     lockedSettings: settings, existingDesign: project.design ?? null,
     existingCharacterTags: project.characterTags, existingCharacterNaturalLanguage: project.characterNaturalLanguage ?? '', existingNegativeTags: project.negativeTags,
-    requiredPresets: project.presets.filter(p => p.enabled).map(p => ({ key: p.key, label: p.label, existingPrompt: p.prompt, existingFraming: p.framing ?? '', existingWidth: p.width ?? null, existingHeight: p.height ?? null, existingSeed: p.seed ?? null, existingNaturalLanguage: p.naturalLanguage ?? '', existingInterpretation: p.interpretation ?? null, hasImage: !!p.resultAssetId })),
+    requiredPresets: project.presets.filter(p => p.enabled).map(p => ({ key: p.key, label: p.label, existingPrompt: p.prompt, existingFraming: p.framing ?? '', existingBackground: p.background ?? '', existingWidth: p.width ?? null, existingHeight: p.height ?? null, existingSeed: p.seed ?? null, existingNaturalLanguage: p.naturalLanguage ?? '', existingInterpretation: p.interpretation ?? null, hasImage: !!p.resultAssetId })),
     disabledPresets: project.presets.filter(p => !p.enabled).map(p => ({ key: p.key, label: p.label })),
     instructions, availableModules, promptPolicy: promptWritingPolicy(settings.model), request: makeDesignRequest(project, settings),
     planShape: {
@@ -165,7 +170,7 @@ export function buildDesignBrief(project: Project, settings: Settings, modules?:
         naturalLanguage: v5 ? 'Required short English description of useful stable detail/relationships missing from tags' : '',
         personality: { disposition: 'Core disposition', socialBehavior: 'Outward behavior', emotionalTension: 'Inner tension, or explicitly none', expressionHabits: ['Visible recurring habits'] },
       },
-      presets: [{ key: 'Each required emotion key', label: 'Its display label', interpretation: 'How THIS person shows this emotion; explanation, not image prompt', framing: 'Per-preset framing/angle tags (e.g. upper body, cowboy shot, full body, portrait, close-up, from above)', width: settings.width, height: settings.height, prompt: 'Verified lowercase expression/action tags only', naturalLanguage: v5 ? 'Required short English description adding useful visible detail beyond expression tags' : '', negativePrompt: '' }],
+      presets: [{ key: 'Each required emotion key', label: 'Its display label', interpretation: 'How THIS person shows this emotion; explanation, not image prompt', framing: 'Per-preset framing/angle tags (e.g. upper body, cowboy shot, full body, portrait, close-up, from above)', ...(settings.background === 'ai' ? { background: 'Per-preset background color/mood/scene tags chosen by AI for this emotion (e.g. pastel pink background, gradient background, warm sunlit classroom)' } : {}), width: settings.width, height: settings.height, prompt: 'Verified lowercase expression/action tags only', naturalLanguage: v5 ? 'Required short English description adding useful visible detail beyond expression tags' : '', negativePrompt: '' }],
     },
   };
 }

@@ -17,6 +17,7 @@ import { inspectPromptPlan } from './prompt-policy.js';
 import { getAssetForEdit, importEditedAsset } from './codex-repair.js';
 import { createHttpMcp } from './http-mcp.js';
 import { checkGithubUpdate, applyGithubUpdate } from './updater.js';
+import { LlmAgentManager, llmProfileCreateSchema, llmProfilePatchSchema } from './llm-agent.js';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 export const PORT = Number(process.env.NAI_STUDIO_PORT ?? 3210);
@@ -30,15 +31,16 @@ export function integrationInfo(port = PORT) {
     codexConfig:`[mcp_servers.nai-studio]\ncommand = ${JSON.stringify(process.execPath)}\nargs = [${JSON.stringify(script)}]\nstartup_timeout_sec = 30\ntool_timeout_sec = 120\n`,
     antigravityConfig:JSON.stringify({mcpServers:{'nai-studio':{command:process.execPath,args:[script]}}},null,2),
     instructions:'V4.5는 NAI/Danbooru 태그 전용, V5는 태그와 별도 자연어 문장으로 작성합니다. 불확실한 태그는 lookup_prompt_tags에서 뜻과 별칭을 확인합니다. 디자인은 연결한 Codex·RisuAI·Antigravity의 AI가 담당합니다. get_design_brief로 시트 전체를 읽고 외형·의상·성격의 구체적인 디자인과 모든 활성 감정의 개별 프롬프트·개별 구도(framing)·개별 해상도(width/height)를 작성한 뒤 생성합니다. 짧은 설명도 구체적인 디자인으로 발전시키며, 눈매·눈동자·눈 크기를 가장 중요한 식별 특징으로 설계합니다. 고정된 눈 구조와 감정별 시선·눈뜸은 구분합니다. AI는 화풍 수정이 허용되지 않은 경우 사용자 화풍·품질 설정을 수정할 수 없습니다. Gemini Canvas 직접 연결은 제공하지 않습니다.',
-    examplePrompt:'현재 모델에 맞춰 V4.5는 태그만, V5는 태그와 별도 naturalLanguage 문장으로 작성해. 태그와 설명 문장을 섞지 말고 불확실한 단어는 lookup_prompt_tags로 확인해. NAI Studio의 캐릭터마다 get_design_brief로 시트 전체를 읽고, 짧은 설명도 구체적인 헤어·눈·얼굴·의상·식별 디테일로 발전시켜 줘. 눈을 가장 중요한 식별 특징으로 다루고, 눈동자 색뿐 아니라 눈 크기·비율·눈매·눈꺼풀선과 홍채·동공의 핵심 특징을 이 캐릭터에 맞게 구체적으로 정해 줘. 고정된 눈 구조를 유지하면서 시선·눈뜸·눈썹은 감정마다 설계하고, 각 프리셋의 구도(framing)와 크기(width/height)도 장면에 맞게 개별 지정해 줘. 명시된 사실과 네가 추론한 디자인을 구분하고, 감정 키는 유지하면서 모든 활성 감정의 해석과 표정·행동 프롬프트를 그 캐릭터 성격에 맞게 새로 설계해. targetModel/promptContextFingerprint/sourceRevision/sourceFingerprint와 완전한 design을 포함해 apply_character_plan으로 저장한 뒤 비어 있는 활성 프리셋을 한 장씩 순차 생성해. 주인님의 화풍·품질을 유지하고, 자동 검수·후보 선별·기존 이미지 재생성은 하지 마.' };
+    examplePrompt:'현재 모델에 맞춰 V4.5는 태그만, V5는 태그와 별도 naturalLanguage 문장으로 작성해. 태그와 설명 문장을 섞지 말고 불확실한 단어는 lookup_prompt_tags로 확인해. Nyoru Studio의 캐릭터마다 get_design_brief로 시트 전체를 읽고, 짧은 설명도 구체적인 헤어·눈·얼굴·의상·식별 디테일로 발전시켜 줘. 눈을 가장 중요한 식별 특징으로 다루고, 눈동자 색뿐 아니라 눈 크기·비율·눈매·눈꺼풀선과 홍채·동공의 핵심 특징을 이 캐릭터에 맞게 구체적으로 정해 줘. 고정된 눈 구조를 유지하면서 시선·눈뜸·눈썹은 감정마다 설계하고, 각 프리셋의 구도(framing)와 크기(width/height)도 장면에 맞게 개별 지정해 줘. 명시된 사실과 네가 추론한 디자인을 구분하고, 감정 키는 유지하면서 모든 활성 감정의 해석과 표정·행동 프롬프트를 그 캐릭터 성격에 맞게 새로 설계해. targetModel/promptContextFingerprint/sourceRevision/sourceFingerprint와 완전한 design을 포함해 apply_character_plan으로 저장한 뒤 비어 있는 활성 프리셋을 한 장씩 순차 생성해. 주인님의 화풍·품질을 유지하고, 자동 검수·후보 선별·기존 이미지 재생성은 하지 마.' };
 }
 
-export function createApp(studio: Studio, options: { port?: number; automationToken?: string; shutdown?: () => void } = {}) {
+export function createApp(studio: Studio, options: { port?: number; automationToken?: string; shutdown?: () => void; llmAgent?: LlmAgentManager } = {}) {
   const app=express(),csrf=randomBytes(32).toString('hex');
   const tokenPath=path.join(studio.store.dataDir,'mcp-token');
   const automationToken=options.automationToken??(existsSync(tokenPath)?readFileSync(tokenPath,'utf8').trim():randomBytes(32).toString('hex'));
   if(!options.automationToken&&!existsSync(tokenPath))writeFileSync(tokenPath,automationToken,{mode:0o600,flag:'wx'});
   const httpMcp=createHttpMcp(studio.store.dataDir,(tool,args)=>runAutomation(studio,tool,args));
+  const llmAgent=options.llmAgent??new LlmAgentManager();
   app.disable('x-powered-by');
   app.use((req,res,next)=>{
     const host=/^(127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?$/i.exec(req.headers.host??'');
@@ -56,7 +58,7 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
     next();
   });
   app.use(express.json({limit:'12mb'}));
-  app.get('/api/health',(_req,res)=>res.json({ok:true,name:'NAI Studio',version:PKG_VERSION}));
+  app.get('/api/health',(_req,res)=>res.json({ok:true,name:'Nyoru Studio',version:PKG_VERSION}));
   app.get('/api/session',(_req,res)=>res.json({csrfToken:csrf}));
   app.use('/api',(req,res,next)=>{if(['GET','HEAD','OPTIONS'].includes(req.method))return next();if(!sameSecret(req.get('x-studio-csrf')??'',csrf))return res.status(403).json({error:'화면 연결이 만료되었습니다. 새로고침해 주세요.'});next();});
   app.get('/api/state',(req,res)=>{
@@ -113,6 +115,17 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.delete('/api/accounts/:id',(req,res)=>{const accountId=String(req.params.id);if(studio.store.list<Job>('jobs').some(j=>j.status==='running'&&j.accountId===accountId))throw new StudioError('이 계정의 생성이 끝난 뒤 삭제해 주세요.');studio.store.remove('accounts',accountId);if(studio.store.meta('activeAccountId')===accountId)studio.store.setMeta('activeAccountId',studio.store.accounts().find(a=>a.enabled)?.id??null);res.json({ok:true});});
   app.post('/api/accounts/:id/check',async(req,res)=>res.json(await studio.checkAccount(String(req.params.id))));
   app.post('/api/accounts/:id/activate',(req,res)=>{const a=studio.store.accounts().find(a=>a.id===req.params.id);if(!a)throw new StudioError('계정을 찾을 수 없습니다.',404);studio.store.setMeta('activeAccountId',a.id);res.json(a);});
+  // Browser-only built-in Direct API AI Agent endpoints (strictly isolated from external MCP & /automation).
+  app.get('/api/llm/profiles',(_req,res)=>res.json(studio.store.listLlmProfiles()));
+  app.post('/api/llm/profiles',(req,res)=>res.status(201).json(studio.store.addLlmProfile(llmProfileCreateSchema.parse(req.body))));
+  app.patch('/api/llm/profiles/:id',(req,res)=>res.json(studio.store.updateLlmProfile(String(req.params.id),llmProfilePatchSchema.parse(req.body))));
+  app.delete('/api/llm/profiles/:id',(req,res)=>{studio.store.deleteLlmProfile(String(req.params.id));res.json({ok:true});});
+  app.post('/api/llm/profiles/:id/test',async(req,res)=>res.json(await llmAgent.testProfile(studio,String(req.params.id))));
+  app.get('/api/llm/runs',(_req,res)=>res.json(llmAgent.listRuns(studio)));
+  app.post('/api/llm/runs',(req,res)=>res.status(201).json(llmAgent.startRun(studio,req.body)));
+  app.get('/api/llm/runs/:id',(req,res)=>res.json(llmAgent.getRun(studio,String(req.params.id))));
+  app.post('/api/llm/runs/:id/cancel',(req,res)=>res.json(llmAgent.cancelRun(studio,String(req.params.id))));
+  app.post('/api/llm/runs/:id/resume',(req,res)=>res.json(llmAgent.resumeRun(studio,String(req.params.id))));
   const uploadTotals=new WeakMap<Request,number>();
   const storage:multer.StorageEngine={
     _handleFile(req,file,callback){
@@ -216,7 +229,7 @@ function acquireServerLock(dir:string){
     let alive=true;
     try{const pid=JSON.parse(readFileSync(file,'utf8')).pid;if(!Number.isInteger(pid)||pid<1)throw new Error('invalid');try{process.kill(pid,0);}catch(error){alive=(error as NodeJS.ErrnoException).code!=='ESRCH';}}
     catch{alive=Date.now()-statSync(file).mtimeMs<30000;}
-    if(alive)throw new Error('같은 데이터 폴더의 NAI Studio가 이미 실행 중입니다.');
+    if(alive)throw new Error('같은 데이터 폴더의 Nyoru Studio가 이미 실행 중입니다.');
     try{unlinkSync(file);}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
   }
   writeFileSync(file,value,{flag:'wx'});
@@ -229,7 +242,7 @@ export function startServer(){
   const shutdown=(exitCode=0)=>{if(closing)return;closing=true;server.close(()=>{});void studio.close().then(()=>{store.close();release();process.exit(exitCode);});};
   let app:ReturnType<typeof createApp>;
   try{app=createApp(studio,{port:PORT,shutdown:()=>shutdown()});}catch(error){void studio.close();store.close();release();throw error;}
-  const server=app.listen(PORT,'127.0.0.1',()=>console.log(`NAI Studio http://127.0.0.1:${PORT}`));
+  const server=app.listen(PORT,'127.0.0.1',()=>console.log(`Nyoru Studio http://127.0.0.1:${PORT}`));
   server.on('error',e=>{console.error(e instanceof Error?e.message:'서버를 시작하지 못했습니다.');shutdown(1);});
   process.once('exit',release);process.on('SIGINT',()=>shutdown());process.on('SIGTERM',()=>shutdown());
   return {server,studio,store};

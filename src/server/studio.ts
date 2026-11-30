@@ -16,7 +16,14 @@ export class StudioError extends Error { constructor(message: string, readonly s
 export const joinPrompt = (...parts: string[]) => parts.filter(p => p.length > 0).join(', ');
 export function composePrompt(settings: Settings, project: Project, preset: Preset) {
   const framing = preset.framing?.trim() ?? '';
-  const tags = joinPrompt(settings.stylePrompt, settings.qualityPrompt, settings.addQualityTags ? 'best quality, amazing quality, very aesthetic' : '', project.characterTags, preset.prompt, framing, settings.background === 'transparent' ? 'transparent background' : 'white background');
+  const background = settings.background === 'transparent'
+    ? 'transparent background'
+    : settings.background === 'custom'
+      ? (settings.backgroundPrompt?.trim() ?? '')
+      : settings.background === 'ai'
+        ? (preset.background?.trim() ?? '')
+        : 'white background';
+  const tags = joinPrompt(settings.stylePrompt, settings.qualityPrompt, settings.addQualityTags ? 'best quality, amazing quality, very aesthetic' : '', project.characterTags, preset.prompt, framing, background);
   const descriptions = settings.model.startsWith('v5') ? [project.characterNaturalLanguage ?? '', preset.naturalLanguage ?? ''].filter(part => part.trim().length > 0) : [];
   const prompt = descriptions.length ? [tags, ...descriptions, settings.suffixPrompt].filter(part => part.length > 0).join('\n\n') : joinPrompt(tags, settings.suffixPrompt);
   return { prompt, negativePrompt: joinPrompt(settings.negativePrompt, project.negativeTags, preset.negativePrompt) };
@@ -396,9 +403,16 @@ export class Studio {
     const characterTags = compileCharacterTags(plan.design);
     projectPatchSchema.parse({ characterTags });
     const keys = new Set<string>();
+    const allowBackground = settings.background === 'ai';
     for (const preset of plan.presets) {
       if (keys.has(preset.key)) throw new StudioError('계획에 감정 키가 중복되어 있습니다.');
-      keys.add(preset.key); validateAgentTags(preset.prompt); validateAgentTags(preset.framing ?? ''); validateAgentTags(preset.negativePrompt ?? ''); validateAgentTags(preset.naturalLanguage ?? '');
+      keys.add(preset.key);
+      if (!allowBackground && preset.background?.trim()) throw new StudioError(`${preset.key}: 현재 배경 설정이 ‘AI 지정’이 아니므로 프리셋별 배경 태그를 작성할 수 없습니다.`);
+      validateAgentTags(preset.prompt, { allowBackground });
+      validateAgentTags(preset.framing ?? '', { allowBackground });
+      validateAgentTags(preset.background ?? '', { allowBackground });
+      validateAgentTags(preset.negativePrompt ?? '', { allowBackground });
+      validateAgentTags(preset.naturalLanguage ?? '', { allowBackground });
       if (preset.width !== undefined || preset.height !== undefined) {
         const w = preset.width ?? settings.width, h = preset.height ?? settings.height;
         if (w * h > 4194304) throw new StudioError(`${preset.key}: 이미지 크기는 최대 4 메가픽셀입니다.`);

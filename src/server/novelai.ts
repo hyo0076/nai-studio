@@ -133,7 +133,7 @@ function validateInput(input: PayloadInput): void {
   const cfgRescale = s.cfgRescale ?? 0;
   if (!Number.isFinite(cfgRescale) || cfgRescale < 0 || cfgRescale > 1) invalid('CFG 스케일링은 0~1이어야 합니다.');
   if (!SAMPLERS.has(s.sampler) || (isV5 && s.sampler === 'ddim_v3')) invalid('선택한 모델에서 지원하지 않는 샘플러입니다.');
-  if (s.background !== 'white' && s.background !== 'transparent') invalid('지원하지 않는 배경 설정입니다.');
+  if (!['white', 'transparent', 'custom', 'ai'].includes(s.background)) invalid('지원하지 않는 배경 설정입니다.');
   if (s.background === 'transparent' && !isV5) invalid('알파 투명 배경 생성은 V5에서 지원합니다. 모델을 직접 변경해 주세요.');
   if (!Number.isInteger(seed) || seed < 0 || seed > 0xffffffff) invalid('Seed는 0~4294967295 정수여야 합니다.');
   if (typeof input.prompt !== 'string' || !input.prompt.trim() || input.prompt.length > 50_000) invalid('프롬프트가 비어 있거나 너무 깁니다.');

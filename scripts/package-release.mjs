@@ -19,9 +19,10 @@ rmSync(stageDir, { recursive: true, force: true });
 rmSync(zipPath, { force: true });
 mkdirSync(stageDir, { recursive: true });
 
-const topFiles = ['NAI-Studio.cmd', 'Stop-NAI-Studio.cmd', 'package.json', 'package-lock.json', 'README.md', 'index.html', 'tsconfig.json', 'tsconfig.server.json', 'vite.config.ts'];
+const topFiles = ['Nyoru-Studio.cmd', 'Stop-Nyoru-Studio.cmd', 'NAI-Studio.cmd', 'Stop-NAI-Studio.cmd', 'package.json', 'package-lock.json', 'README.md', 'index.html', 'tsconfig.json', 'tsconfig.server.json', 'vite.config.ts'];
 for (const file of topFiles) {
-  cpSync(path.join(root, file), path.join(stageDir, file));
+  const srcFile = path.join(root, file);
+  if (existsSync(srcFile)) cpSync(srcFile, path.join(stageDir, file));
 }
 cpSync(path.join(root, 'dist'), path.join(stageDir, 'dist'), { recursive: true });
 cpSync(path.join(root, 'src'), path.join(stageDir, 'src'), { recursive: true });

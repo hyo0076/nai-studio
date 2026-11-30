@@ -19,7 +19,7 @@ export const emotionKey = makeEmotionKey();
 export const modelSchema = z.enum(['v4.5-full','v4.5-curated','v5-full','v5-curated']);
 export const settingsSchema = z.object({
   stylePrompt: makeText(), qualityPrompt: makeText(), suffixPrompt: makeText(), negativePrompt: makeText(), addQualityTags: z.boolean(), allowAiStyleEdit: z.boolean().default(false),
-  model: modelSchema, framing: z.enum(['full_body','cowboy_shot','upper_body']), background: z.enum(['white','transparent']),
+  model: modelSchema, framing: z.enum(['full_body','cowboy_shot','upper_body']), background: z.enum(['white','transparent','custom','ai']), backgroundPrompt: makeText().optional(),
   width: makeDimension(), height: makeDimension(),
   steps: z.number().int().min(1).max(50), guidance: z.number().min(0).max(20), cfgRescale: z.number().min(0).max(1).default(0), sampler: z.enum(['k_euler','k_euler_ancestral','k_dpmpp_2m','k_dpmpp_2s_ancestral','k_dpmpp_sde','k_dpmpp_2m_sde','ddim_v3']),
   seed: makeSeed().nullable(), delayMs: z.number().int().min(1000).max(600000),
@@ -35,14 +35,21 @@ export const readModuleSchema = z.object({ moduleId: makeName() }).strict();
 export const checkpointSchema = z.object({ label: z.string().trim().max(160).optional() }).strict();
 export const rollbackProjectSchema = z.object({ snapshotId: makeName(), presetKey: makeEmotionKey().optional(), restoreImageSelections: z.boolean().optional() }).strict();
 export const rollbackFolderSchema = z.object({ mode: z.enum(['last-ai', 'batch']), batchId: makeName().optional(), restoreImageSelections: z.boolean().optional() }).strict();
-export const presetSchema = z.object({ key: makeEmotionKey(), label: makeName(), prompt: makeText(), framing: makeText().optional(), width: makeDimension().nullable().optional(), height: makeDimension().nullable().optional(), seed: makeSeed().nullable().optional(), naturalLanguage: makeText().optional(), negativePrompt: makeText().optional(), enabled: z.boolean().optional(), interpretation: makeText().optional() }).strict();
+export const presetSchema = z.object({ key: makeEmotionKey(), label: makeName(), prompt: makeText(), framing: makeText().optional(), background: makeText().optional(), width: makeDimension().nullable().optional(), height: makeDimension().nullable().optional(), seed: makeSeed().nullable().optional(), naturalLanguage: makeText().optional(), negativePrompt: makeText().optional(), enabled: z.boolean().optional(), interpretation: makeText().optional() }).strict();
 export const batchSchema = z.object({ projectIds: z.array(makeName()).max(500).optional(), presetIds: z.array(makeName()).max(10000).optional(), force: z.boolean().optional() }).strict();
 export const uiBatchSchema = z.object({ projectIds: z.array(makeName()).max(500).optional(), presetIds: z.array(makeName()).max(10000).optional(), force: z.boolean().optional(), confirmReferenceAnlas: z.boolean().optional() }).strict();
 export const addReferencesFromAssetsSchema = z.object({ assetIds: z.array(makeName()).min(1).max(16), mode: z.enum(['character','style','character&style','outfit']).optional() }).strict();
 export const exportSchema = z.object({ projectIds: z.array(makeName()).optional(), assetIds: z.array(makeName()).optional(), quality: z.number().int().min(1).max(100).optional(), maxSide: z.number().int().min(0).max(8192).optional(), folders: z.boolean().optional() }).strict();
 const forbidden = /(?:\b(?:artist|style|quality|aesthetic|masterpiece|photorealistic|watercolor|oil painting|rendering|illustration style)\b|화풍|그림체|퀄리티)/i;
 const protectedBackground = /\b(?:(?:white|black|transparent|simple|colored|colourful|colorful) background|background removal)\b/i;
-export function validateAgentTags(value: string) { if (forbidden.test(value)||protectedBackground.test(value)) throw new Error('AI는 화풍·품질·배경 지시를 작성할 수 없습니다. 외형·의상·구도·표정·행동 태그만 전달하세요.'); return value; }
+export function validateAgentTags(value: string, options: { allowBackground?: boolean } = {}) {
+  if (forbidden.test(value) || (!options.allowBackground && protectedBackground.test(value))) {
+    throw new Error(options.allowBackground
+      ? 'AI는 화풍·품질 지시를 작성할 수 없습니다. 외형·의상·구도·배경·표정·행동 태그만 전달하세요.'
+      : 'AI는 화풍·품질·배경 지시를 작성할 수 없습니다. 외형·의상·구도·표정·행동 태그만 전달하세요.');
+  }
+  return value;
+}
 export const characterDesignInputSchema = z.object({
   concept: makeDesignText(),
   naturalLanguage: makeText().optional(),
@@ -62,7 +69,7 @@ export const agentPlanSchema = z.object({
   projectId: makeName(), sourceRevision: z.number().int().positive(), sourceFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
   targetModel: modelSchema, promptContextFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
   exportName: makeName().optional(), negativeTags: makeText().optional(), design: characterDesignInputSchema,
-  presets: z.array(z.object({ key: makeEmotionKey(), label: makeName(), prompt: makeDesignText(), framing: makeText().optional(), width: makeDimension().optional(), height: makeDimension().optional(), naturalLanguage: makeText().optional(), negativePrompt: makeText().optional(), enabled: z.boolean().optional(), interpretation: makeDesignText() }).strict()).min(1).max(256),
+  presets: z.array(z.object({ key: makeEmotionKey(), label: makeName(), prompt: makeDesignText(), framing: makeText().optional(), background: makeText().optional(), width: makeDimension().optional(), height: makeDimension().optional(), naturalLanguage: makeText().optional(), negativePrompt: makeText().optional(), enabled: z.boolean().optional(), interpretation: makeDesignText() }).strict()).min(1).max(256),
 }).strict();
 export const setPresetSeedSchema = z.object({
   projectId: makeName(),
