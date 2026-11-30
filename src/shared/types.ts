@@ -77,6 +77,31 @@ export interface LlmChatMessage {
   content: string;
   at: string;
 }
+export type RisuToggleControl =
+  | { kind: 'group'; label: string }
+  | { kind: 'groupEnd' }
+  | { kind: 'divider'; label: string }
+  | { kind: 'boolean'; key: string; label: string }
+  | { kind: 'select'; key: string; label: string; options: string[] }
+  | { kind: 'text'; key: string; label: string };
+export interface RisuPromptBlock {
+  type: string;
+  role?: string;
+  name?: string;
+  text?: string;
+}
+export interface RisuPromptPreset {
+  id: string;
+  name: string;
+  sourceFilename?: string;
+  enabled: boolean;
+  controls: RisuToggleControl[];
+  variables: Record<string, string>;
+  blocks: RisuPromptBlock[];
+  createdAt: string;
+  updatedAt: string;
+}
+export type RisuPromptPresetSummary = Omit<RisuPromptPreset, 'blocks'> & { blockCount: number };
 export interface LlmRunState {
   id: string;
   mode: 'chat' | 'single' | 'folder';

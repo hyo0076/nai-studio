@@ -3,7 +3,7 @@ import { randomUUID, randomBytes, createCipheriv, createDecipheriv } from 'node:
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_SETTINGS, type Settings, type Account, type Project, type ProjectFolder, type ProjectSnapshot, type LlmProfile, type LlmProviderKind, type LlmServiceTier, type LlmReasoningEffort, type LlmRunState, type Asset, type Job, type StylePreset, type GuideModule, type StudioState } from '../shared/types.js';
+import { DEFAULT_SETTINGS, type Settings, type Account, type Project, type ProjectFolder, type ProjectSnapshot, type LlmProfile, type LlmProviderKind, type LlmServiceTier, type LlmReasoningEffort, type LlmRunState, type RisuPromptPreset, type RisuPromptPresetSummary, type Asset, type Job, type StylePreset, type GuideModule, type StudioState } from '../shared/types.js';
 import { DEFAULT_GUIDE_MODULES } from './design-workflow.js';
 
 type Table = 'projects' | 'folders' | 'assets' | 'jobs' | 'accounts' | 'styles' | 'modules';
@@ -45,7 +45,8 @@ export class Store {
       CREATE INDEX IF NOT EXISTS idx_snapshots_batch ON snapshots(batch_id);
       CREATE TABLE IF NOT EXISTS llm_profiles (id TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS llm_runs (id TEXT PRIMARY KEY, started_at TEXT NOT NULL, value TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS idx_llm_runs_started ON llm_runs(started_at DESC);`);
+      CREATE INDEX IF NOT EXISTS idx_llm_runs_started ON llm_runs(started_at DESC);
+      CREATE TABLE IF NOT EXISTS risu_presets (id TEXT PRIMARY KEY, value TEXT NOT NULL);`);
     if (!this.meta('settings')) this.setMeta('settings', DEFAULT_SETTINGS);
     if (this.meta('paused') === undefined) this.setMeta('paused', true);
     for (const def of DEFAULT_GUIDE_MODULES) {
@@ -263,6 +264,55 @@ export class Store {
     }
     const placeholders = keepIds.map(() => '?').join(',');
     this.db.prepare(`DELETE FROM llm_runs WHERE id NOT IN (${placeholders})`).run(...keepIds);
+  }
+  listRisuPresets(): RisuPromptPresetSummary[] {
+    return (this.db.prepare('SELECT value FROM risu_presets ORDER BY rowid DESC').all() as { value: string }[])
+      .map(r => {
+        const { blocks, ...summary } = JSON.parse(r.value) as RisuPromptPreset;
+        return { ...summary, blockCount: blocks.length };
+      });
+  }
+  getRisuPreset(presetId: string): RisuPromptPreset | undefined {
+    const row = this.db.prepare('SELECT value FROM risu_presets WHERE id=?').get(presetId) as { value: string } | undefined;
+    return row ? JSON.parse(row.value) as RisuPromptPreset : undefined;
+  }
+  getActiveRisuPreset(): RisuPromptPreset | undefined {
+    for (const row of this.db.prepare('SELECT value FROM risu_presets ORDER BY rowid DESC').all() as { value: string }[]) {
+      const p = JSON.parse(row.value) as RisuPromptPreset;
+      if (p.enabled) return p;
+    }
+    return undefined;
+  }
+  putRisuPreset(preset: RisuPromptPreset): RisuPromptPreset {
+    this.db.prepare('INSERT INTO risu_presets(id,value) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value')
+      .run(preset.id, JSON.stringify(preset));
+    return preset;
+  }
+  updateRisuPreset(presetId: string, patch: { name?: string; enabled?: boolean; variables?: Record<string, string> }): RisuPromptPresetSummary {
+    const existing = this.getRisuPreset(presetId);
+    if (!existing) throw new Error('RisuAI 프리셋을 찾을 수 없습니다.');
+    const updated: RisuPromptPreset = {
+      ...existing,
+      ...(patch.name !== undefined ? { name: patch.name.trim() } : {}),
+      ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+      ...(patch.variables !== undefined ? { variables: { ...existing.variables, ...patch.variables } } : {}),
+      updatedAt: now(),
+    };
+    this.transaction(() => {
+      if (patch.enabled === true) {
+        for (const row of this.db.prepare('SELECT id, value FROM risu_presets').all() as { id: string; value: string }[]) {
+          if (row.id === presetId) continue;
+          const item = JSON.parse(row.value) as RisuPromptPreset;
+          if (item.enabled) this.db.prepare('UPDATE risu_presets SET value=? WHERE id=?').run(JSON.stringify({ ...item, enabled: false }), row.id);
+        }
+      }
+      this.db.prepare('UPDATE risu_presets SET value=? WHERE id=?').run(JSON.stringify(updated), presetId);
+    });
+    const { blocks, ...summary } = updated;
+    return { ...summary, blockCount: blocks.length };
+  }
+  deleteRisuPreset(presetId: string) {
+    this.db.prepare('DELETE FROM risu_presets WHERE id=?').run(presetId);
   }
   close() { this.db.close(); }
 }

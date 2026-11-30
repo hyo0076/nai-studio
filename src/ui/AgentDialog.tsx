@@ -4,6 +4,7 @@ import type { LlmProfile, LlmReasoningEffort, LlmRunState, LlmServiceTier, Proje
 import { api, errorMessage } from './api';
 import { Button, Dialog, EmptyState, ErrorNotice, Field, IconButton, Toggle, useTask } from './components';
 import { REASONING_EFFORT_OPTIONS, SERVICE_TIER_OPTIONS, TEMPERATURE_PRESETS } from './LlmSettingsPanel';
+import { RisuPresetPanel } from './RisuPresetPanel';
 
 const CHAT_QUICK_PROMPTS = [
   {
@@ -58,6 +59,8 @@ export function AgentDialog({
   const [temperature, setTemperature] = useState<number | null>(null);
   const [reasoningEffort, setReasoningEffort] = useState<LlmReasoningEffort>('default');
   const [topPromptOpen, setTopPromptOpen] = useState(false);
+  const [risuPanelOpen, setRisuPanelOpen] = useState(false);
+  const [activeRisuName, setActiveRisuName] = useState<string | null>(null);
   const [topPromptDraft, setTopPromptDraft] = useState(() => state.settings.agentSystemPrompt ?? '');
   const [topPromptSaved, setTopPromptSaved] = useState(false);
   const [activeRun, setActiveRun] = useState<LlmRunState | null>(null);
@@ -77,6 +80,13 @@ export function AgentDialog({
     setReasoningEffort(prof.reasoningEffort ?? 'default');
   };
 
+  const refreshActiveRisu = async () => {
+    try {
+      const list = await api<Array<{ name: string; enabled: boolean }>>('/api/llm/risu-presets');
+      setActiveRisuName(list.find(p => p.enabled)?.name ?? null);
+    } catch { /* ignore */ }
+  };
+
   useEffect(() => {
     let cancelled = false;
     void (async () => {
@@ -86,6 +96,7 @@ export function AgentDialog({
           api<LlmProfile[]>('/api/llm/profiles'),
           api<LlmRunState[]>('/api/llm/runs'),
         ]);
+        void refreshActiveRisu();
         if (cancelled) return;
         setProfiles(loadedProfiles);
         const def = loadedProfiles.find(p => p.isDefault) ?? loadedProfiles[0];
@@ -357,11 +368,21 @@ export function AgentDialog({
           <span><ShieldCheck size={13} />외부 MCP {state.settings.allowMcpAgentCall ? '호출 허용됨' : '완전 격리'}</span>
           <span><Sparkles size={13} />ON 모듈 {enabledModules.length}개</span>
           <span>현재 폴더: {folderName}{project ? ` · 선택: ${project.name}` : ''}</span>
+          <button type="button" className="agent-top-prompt-toggle" onClick={() => setRisuPanelOpen(v => !v)}>
+            Risu 프리셋 {activeRisuName ? `(${activeRisuName})` : '(미적용)'}
+            {risuPanelOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+          </button>
           <button type="button" className="agent-top-prompt-toggle" onClick={() => setTopPromptOpen(v => !v)}>
             최상단 시스템 프롬프트 {state.settings.agentSystemPrompt?.trim() ? '(설정됨)' : '(비어 있음)'}
             {topPromptOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
           </button>
         </div>
+
+        {risuPanelOpen && (
+          <div className="agent-top-prompt-box">
+            <RisuPresetPanel compact onChanged={() => void refreshActiveRisu()} />
+          </div>
+        )}
 
         {topPromptOpen && (
           <div className="agent-top-prompt-box">

@@ -18,6 +18,7 @@ import { getAssetForEdit, importEditedAsset } from './codex-repair.js';
 import { createHttpMcp } from './http-mcp.js';
 import { checkGithubUpdate, applyGithubUpdate } from './updater.js';
 import { LlmAgentManager, llmProfileCreateSchema, llmProfilePatchSchema } from './llm-agent.js';
+import { parseRisuPresetFile, renderRisuPresetPrompt } from './risup.js';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 export const PORT = Number(process.env.NAI_STUDIO_PORT ?? 3210);
@@ -158,6 +159,27 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
     const kind=z.enum(['imported','reference','edited']).parse(req.body.kind??'imported');
     res.status(201).json(await studio.saveAsset(String(req.params.id),req.body.presetId||null,req.file.buffer,kind,req.file.originalname,kind!=='reference'));
   });
+  // Browser-only RisuAI prompt preset (.risup/.risupreset/.json) & variable controller endpoints (isolated from MCP)
+  app.get('/api/llm/risu-presets',(_req,res)=>res.json(studio.store.listRisuPresets()));
+  app.post('/api/llm/risu-presets/import',upload.single('file'),(req,res)=>{
+    if(!req.file)throw new StudioError('불러올 .risup / .risupreset / .json 파일을 선택하세요.');
+    const origName=Buffer.from(req.file.originalname,'latin1').toString('utf8');
+    const parsed=parseRisuPresetFile(origName,req.file.buffer);
+    const saved=studio.store.putRisuPreset(parsed);
+    const { blocks, ...summary } = saved;
+    res.status(201).json({ ...summary, blockCount: blocks.length });
+  });
+  app.patch('/api/llm/risu-presets/:id',(req,res)=>{
+    const pid=String(req.params.id);
+    const patch=z.object({ name:name.optional(), enabled:z.boolean().optional(), variables:z.record(z.string().max(160),z.string().max(20000)).optional() }).strict().parse(req.body);
+    res.json(studio.store.updateRisuPreset(pid,patch));
+  });
+  app.get('/api/llm/risu-presets/:id/preview',(req,res)=>{
+    const preset=studio.store.getRisuPreset(String(req.params.id));
+    if(!preset)throw new StudioError('RisuAI 프리셋을 찾을 수 없습니다.',404);
+    res.json(renderRisuPresetPrompt(preset));
+  });
+  app.delete('/api/llm/risu-presets/:id',(req,res)=>{studio.store.deleteRisuPreset(String(req.params.id));res.json({ok:true});});
   app.delete('/api/assets/:id',async(req,res)=>{await studio.deleteAsset(String(req.params.id));res.json({ok:true});});
   app.post('/api/assets/delete',async(req,res)=>{const input=z.object({assetIds:z.array(name).min(1).max(1000)}).strict().parse(req.body);res.json(await studio.deleteAssets(input.assetIds));});
   app.post('/api/assets/:id/select',(req,res)=>res.json(studio.selectAsset(String(req.params.id))));

@@ -3,6 +3,7 @@ import { AlertTriangle, Bot, Check, Pencil, PlugZap, Plus, ShieldCheck, Star, Tr
 import type { LlmProfile, LlmProviderKind, LlmReasoningEffort, LlmServiceTier, StudioState } from '../shared/types';
 import { api, errorMessage } from './api';
 import { Button, EmptyState, ErrorNotice, Field, IconButton, Toggle, useTask } from './components';
+import { RisuPresetPanel } from './RisuPresetPanel';
 
 export const SERVICE_TIER_OPTIONS: Array<[LlmServiceTier, string]> = [
   ['auto', '기본 (Standard)'],
@@ -238,6 +239,8 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
         {topPromptSaved && <span className="llm-test-ok">저장됨</span>}
       </div>
     </section>
+
+    <RisuPresetPanel />
 
     <ErrorNotice message={task.error} onDismiss={() => task.setError(null)} />
 

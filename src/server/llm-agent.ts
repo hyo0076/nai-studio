@@ -7,6 +7,7 @@ import { inlineToolSchema, mcpFolderId } from './mcp-schema.js';
 import { agentPlanSchema, batchSchema, exportSchema, folderListSchema, folderSchema, moveProjectsSchema, projectCreateSchema, readModuleSchema, setPresetSeedSchema, updateStylePromptsSchema, validateAgentTags } from './validation.js';
 import { lookupPromptTags, tagLookupSchema } from './tag-lookup.js';
 import { inspectPromptPlan } from './prompt-policy.js';
+import { renderRisuPresetPrompt } from './risup.js';
 
 const serviceTierSchema = z.enum(['auto', 'flex']);
 const reasoningEffortSchema = z.enum(['default', 'none', 'low', 'medium', 'high']);
@@ -333,8 +334,15 @@ async function callProviderTurn(
 }
 
 function prependTopSystemPrompt(studio: Studio, body: string): string {
+  const parts: string[] = [];
   const top = studio.store.settings.agentSystemPrompt?.trim();
-  return top ? `${top}\n\n---\n\n${body}` : body;
+  if (top) parts.push(top);
+  const activeRisu = studio.store.getActiveRisuPreset();
+  if (activeRisu) {
+    const rendered = renderRisuPresetPrompt(activeRisu).rendered.trim();
+    if (rendered) parts.push(`[RisuAI Preset: ${activeRisu.name}]\n${rendered}`);
+  }
+  return parts.length ? `${parts.join('\n\n---\n\n')}\n\n---\n\n${body}` : body;
 }
 
 function buildCompactBriefForAgent(studio: Studio, project: Project) {
