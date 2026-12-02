@@ -101,6 +101,8 @@ export function makeDesignRequest(project: Project, settings: Settings) {
 
 export const BUILTIN_WORKFLOW_MODULE_ID = 'builtin-design-workflow';
 export const BUILTIN_TAG_GUIDE_MODULE_ID = 'builtin-tag-guide';
+export const BUILTIN_DANBOORU_OFFLINE_MODULE_ID = 'builtin-danbooru-offline';
+export const BUILTIN_E621_FURRY_MODULE_ID = 'builtin-e621-furry';
 
 export const DEFAULT_GUIDE_MODULES: Omit<GuideModule, 'createdAt' | 'updatedAt'>[] = [
   {
@@ -121,6 +123,28 @@ export const DEFAULT_GUIDE_MODULES: Omit<GuideModule, 'createdAt' | 'updatedAt'>
 - Avoid fake tags: Keep tag fields strictly concise lowercase NAI/Danbooru tags separated by ", ". Put nuanced spatial/pose relationships into V5 naturalLanguage instead of inventing English-sentence tags.
 - Character UC: Put specifically unwanted features (e.g., glasses, sagging breasts) in negativeTags rather than inventing fake "no-X" tags.`,
     enabled: true,
+    builtin: true,
+  },
+  {
+    id: BUILTIN_DANBOORU_OFFLINE_MODULE_ID,
+    name: 'Danbooru 오프라인 태그 사전 (19만)',
+    description: 'ON 시 lookup_prompt_tags가 VPN 없이 로컬 Danbooru 19만 태그·위키 사전으로 초고속 조회하고 유사 태그를 추천합니다. OFF하면 기존 온라인 Danbooru API를 사용합니다.',
+    content: `Local Danbooru Offline Dictionary Guide:
+- lookup_prompt_tags uses the local offline Danbooru dictionary (190k tags with post counts, categories, and wiki summaries) without requiring VPN/network access.
+- Prefer verified tags with higher danbooruPostCount, and when a query is unverified, inspect relatedDanbooruTags to pick an accurate canonical tag.`,
+    enabled: true,
+    builtin: true,
+  },
+  {
+    id: BUILTIN_E621_FURRY_MODULE_ID,
+    name: 'E621 수인·퍼리 오프라인 사전 (14.8만)',
+    description: '수인·퍼리(anthro/feral/species), 동물 귀·꼬리·체형, E621 작가·종족 태그 작성 시 ON하세요. ON 시 lookup_prompt_tags에 로컬 E621 14.8만 사전이 자동 연동됩니다.',
+    content: `E621 Local Dictionary Guide (for NAI V5):
+- lookup_prompt_tags includes the local offline E621 dictionary (148k species, general, character, copyright, lore, and artist tags with post counts and wiki definitions).
+- When designing furry/anthro/feral characters (anthro, feral, digitigrade, snout, tuft, fur, species, artist tags), always verify tags via lookup_prompt_tags instead of guessing.
+- Prefer verified tags with higher e621PostCount (e.g., 500+), and supplement minor species/characters using meaningHint wiki descriptions or V5 naturalLanguage.
+- When a tag is unverified, check relatedE621Tags for the canonical E621 tag.`,
+    enabled: false,
     builtin: true,
   },
 ];

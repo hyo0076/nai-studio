@@ -116,3 +116,23 @@ test('object prototype names cannot masquerade as locally documented NovelAI tag
   const [result] = (await lookupPromptTags({ tags: ['constructor'] }, f.fetcher)).results;
   assert.equal(result!.status, 'unverified'); assert.equal(result!.meaningHint, undefined);
 });
+
+test('local offline Danbooru and E621 dictionaries respect ON/OFF flags without network calls', async () => {
+  const f = mock(() => { throw new Error('Offline mode must not call remote fetch'); });
+  // 1. Danbooru offline ON, E621 OFF
+  const dbOnly = await lookupPromptTags({ tags: ['long hair', 'anthro', 'nonexistent wolf tail'] }, f.fetcher, { useLocalDanbooru: true, useLocalE621: false });
+  assert.equal(f.calls.length, 0);
+  assert.equal(dbOnly.results[0]!.status, 'danbooru');
+  assert.ok((dbOnly.results[0]!.danbooruPostCount ?? 0) > 100000);
+  assert.equal(dbOnly.results[1]!.e621PostCount, undefined);
+  assert.ok((dbOnly.results[2]!.relatedDanbooruTags?.length ?? 0) > 0);
+  assert.equal(dbOnly.results[2]!.relatedE621Tags, undefined);
+
+  // 2. Both Danbooru offline ON and E621 ON
+  const both = await lookupPromptTags({ tags: ['anthro', 'digitigrade', 'nonexistent wolf snout'] }, f.fetcher, { useLocalDanbooru: true, useLocalE621: true });
+  assert.equal(f.calls.length, 0);
+  assert.ok(both.results[0]!.status === 'e621' || both.results[0]!.status === 'danbooru+e621');
+  assert.ok((both.results[0]!.e621PostCount ?? 0) > 100000);
+  assert.ok((both.results[1]!.e621PostCount ?? 0) > 1000);
+  assert.ok((both.results[2]!.relatedE621Tags?.length ?? 0) > 0);
+});

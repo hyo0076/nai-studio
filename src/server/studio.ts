@@ -5,7 +5,7 @@ import sharp from 'sharp';
 import { Store, id, now } from './store.js';
 import { EMOTIONS, type Project, type ProjectFolder, type ProjectSnapshot, type SnapshotSource, type Preset, type Settings, type Asset, type Job, type Reference, type ExportOptions, type Account, type StylePreset, type GuideModule } from '../shared/types.js';
 import { settingsSchema, projectCreateSchema, projectPatchSchema, presetSchema, batchSchema, uiBatchSchema, addReferencesFromAssetsSchema, exportSchema, agentPlanSchema, setPresetSeedSchema, updateStylePromptsSchema, folderStyleSchema, readModuleSchema, checkpointSchema, rollbackProjectSchema, rollbackFolderSchema, validateAgentTags, folderSchema, folderIdSchema, moveProjectsSchema } from './validation.js';
-import { BUILTIN_WORKFLOW_MODULE_ID } from './design-workflow.js';
+import { BUILTIN_DANBOORU_OFFLINE_MODULE_ID, BUILTIN_E621_FURRY_MODULE_ID, BUILTIN_WORKFLOW_MODULE_ID } from './design-workflow.js';
 import { fetchSubscription, generateImage, NovelAIError, isFreeEligible } from './novelai.js';
 import { parseImport } from './imports.js';
 import { createExport } from './exports.js';
@@ -101,6 +101,16 @@ export class Studio {
       qualityPrompt: style.qualityPrompt,
       suffixPrompt: style.suffixPrompt,
       negativePrompt: style.negativePrompt,
+    };
+  }
+  isModuleEnabled(moduleId: string) {
+    return Boolean(this.store.get<GuideModule>('modules', moduleId)?.enabled);
+  }
+  tagLookupOptions() {
+    return {
+      useLocalDanbooru: this.isModuleEnabled(BUILTIN_DANBOORU_OFFLINE_MODULE_ID),
+      useLocalE621: this.isModuleEnabled(BUILTIN_E621_FURRY_MODULE_ID),
+      dataDir: this.store.dataDir,
     };
   }
   listEnabledModules() {

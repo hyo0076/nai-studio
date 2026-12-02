@@ -724,7 +724,7 @@ async function executeAgentTool(studio: Studio, tool: string, args: Record<strin
       case 'read_module':
         return { ok: true, body: studio.readEnabledModule(args) };
       case 'lookup_prompt_tags':
-        return { ok: true, body: await lookupPromptTags(tagLookupSchema.parse(args)) };
+        return { ok: true, body: await lookupPromptTags(tagLookupSchema.parse(args), fetch, studio.tagLookupOptions()) };
       case 'apply_character_plan': {
         const plan = agentPlanSchema.parse(args);
         const saved = studio.saveAgentPlan(plan);
