@@ -26,6 +26,9 @@ for (const file of topFiles) {
 }
 cpSync(path.join(root, 'dist'), path.join(stageDir, 'dist'), { recursive: true });
 cpSync(path.join(root, 'src'), path.join(stageDir, 'src'), { recursive: true });
+if (existsSync(path.join(root, 'dictionaries'))) {
+  cpSync(path.join(root, 'dictionaries'), path.join(stageDir, 'dictionaries'), { recursive: true });
+}
 
 mkdirSync(path.join(stageDir, 'scripts'), { recursive: true });
 for (const script of ['launch.mjs', 'stop.mjs', 'launcher-common.mjs', 'package-release.mjs', 'publish-release.mjs']) {
