@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Eye, FileUp, Plus, SlidersHorizontal, Trash2 } from 'lucide-react';
+import { Check, Eye, FileUp, LockKeyhole, Plus, SlidersHorizontal, Trash2 } from 'lucide-react';
 import type { RisuPromptPresetSummary, RisuToggleControl } from '../shared/types';
 import { api, errorMessage } from './api';
 import { Button, ErrorNotice, Field, IconButton, Toggle, useTask } from './components';
@@ -30,7 +30,7 @@ function groupControls(controls: RisuToggleControl[]): ControlSection[] {
   return sections;
 }
 
-export function RisuPresetPanel({ compact = false, onChanged }: { compact?: boolean; onChanged?: () => void }) {
+export function RisuPresetPanel({ compact = false, locked = false, onChanged }: { compact?: boolean; locked?: boolean; onChanged?: () => void }) {
   const [presets, setPresets] = useState<RisuPromptPresetSummary[]>([]);
   const [selectedId, setSelectedId] = useState<string>('');
   const [preview, setPreview] = useState<{ rendered: string; activeBlockCount: number; totalBlockCount: number; charCount: number } | null>(null);
@@ -151,11 +151,19 @@ export function RisuPresetPanel({ compact = false, onChanged }: { compact?: bool
             if (file) void handleImport(file);
           }}
         />
-        <Button variant="primary" busy={task.busy} onClick={() => fileRef.current?.click()}>
-          <FileUp size={15} />.risup 불러오기
+        <Button variant="primary" busy={task.busy} disabled={locked} onClick={() => fileRef.current?.click()}>
+          {locked ? <><LockKeyhole size={15} />잠금됨</> : <><FileUp size={15} />.risup 불러오기</>}
         </Button>
       </div>
     </div>
+    {locked ? (
+      <div className="error-notice" role="status">
+        <LockKeyhole size={16} aria-hidden="true" />
+        <span>
+          <strong>라이선스 보호 잠금:</strong> ‘외부 AI(MCP)가 내장 AI 에이전트를 호출할 수 있게 허용’이 켜져 있어 RisuAI 프리셋 불러오기 및 적용이 자동으로 잠겼어요. RisuAI 프리셋을 사용하려면 [설정 → 내장 AI API]에서 MCP 호출 허용 체크를 해제해 주세요.
+        </span>
+      </div>
+    ) : <>
     <p className="field-hint">
       RisuAI의 <code>.risup</code> / <code>.risupreset</code> / <code>.json</code> 프리셋을 등록하고 아래 변수·토글 컨트롤러를 조절하면, 적용 중인 프리셋이 CBS 조건문까지 실시간 계산되어 내장 AI 에이전트 호출 최상단에 반영돼요.
     </p>
@@ -285,5 +293,6 @@ export function RisuPresetPanel({ compact = false, onChanged }: { compact?: bool
         </details>
       </div>
     )}
+    </>}
   </section>;
 }

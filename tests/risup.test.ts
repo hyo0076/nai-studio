@@ -192,6 +192,48 @@ test('RisuAI preset HTTP import, variable toggle update, preview, and injection 
       assert.notEqual(renderedDefault.rendered, renderedOoc.rendered);
     }
 
+    // 3.5 Verify enabling allowMcpAgentCall locks RisuAI preset endpoints (403) and blocks preset injection
+    studio.saveSettings({ allowMcpAgentCall: true });
+    const lockedPatch = await origFetch(`${baseUrl}/api/llm/risu-presets/${created.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ enabled: false }),
+    });
+    assert.equal(lockedPatch.status, 403);
+    const lockedPreview = await origFetch(`${baseUrl}/api/llm/risu-presets/${created.id}/preview`);
+    assert.equal(lockedPreview.status, 403);
+    const lockedDel = await origFetch(`${baseUrl}/api/llm/risu-presets/${created.id}`, {
+      method: 'DELETE',
+      headers: { 'x-studio-csrf': csrfToken },
+    });
+    assert.equal(lockedDel.status, 403);
+    let capturedLockedMessages: Array<{ role: string; content: string }> = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes('/chat/completions')) {
+        const parsedBody = JSON.parse(String(init?.body ?? '{}')) as { messages: Array<{ role: string; content: string }> };
+        capturedLockedMessages = parsedBody.messages;
+        return new Response(JSON.stringify({
+          choices: [{ message: { role: 'assistant', content: 'Locked OK' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+    const lockedRun = await (await origFetch(`${baseUrl}/api/llm/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ profileId: profile.id, mode: 'chat', instruction: '잠금 확인' }),
+    })).json() as LlmRunState;
+    let lockedDone = lockedRun;
+    for (let i = 0; i < 40 && lockedDone.status === 'running'; i++) {
+      await new Promise(r => setTimeout(r, 25));
+      lockedDone = await (await origFetch(`${baseUrl}/api/llm/runs/${lockedRun.id}`)).json() as LlmRunState;
+    }
+    assert.equal(lockedDone.status, 'completed');
+    assert.ok(!capturedLockedMessages.some(m => m.content.includes('SERIOUS_MODE') || m.content.includes('STRICT_POST_CHAT')));
+    studio.saveSettings({ allowMcpAgentCall: false });
+
     // 4. Delete preset cleanly
     const delRes = await origFetch(`${baseUrl}/api/llm/risu-presets/${created.id}`, {
       method: 'DELETE',

@@ -369,7 +369,7 @@ export function AgentDialog({
           <span><Sparkles size={13} />ON 모듈 {enabledModules.length}개</span>
           <span>현재 폴더: {folderName}{project ? ` · 선택: ${project.name}` : ''}</span>
           <button type="button" className="agent-top-prompt-toggle" onClick={() => setRisuPanelOpen(v => !v)}>
-            Risu 프리셋 {activeRisuName ? `(${activeRisuName})` : '(미적용)'}
+            Risu 프리셋 {state.settings.allowMcpAgentCall ? '(MCP 허용으로 잠김)' : activeRisuName ? `(${activeRisuName})` : '(미적용)'}
             {risuPanelOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
           </button>
           <button type="button" className="agent-top-prompt-toggle" onClick={() => setTopPromptOpen(v => !v)}>
@@ -380,7 +380,7 @@ export function AgentDialog({
 
         {risuPanelOpen && (
           <div className="agent-top-prompt-box">
-            <RisuPresetPanel compact onChanged={() => void refreshActiveRisu()} />
+            <RisuPresetPanel compact locked={Boolean(state.settings.allowMcpAgentCall)} onChanged={() => void refreshActiveRisu()} />
           </div>
         )}
 

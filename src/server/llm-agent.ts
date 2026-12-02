@@ -421,7 +421,7 @@ function buildStructuredMessagesWithRisu(
   baseSystemPrompt: string,
   conversation: Array<{ role: 'user' | 'assistant'; content: string }>,
 ): { systemPrompt: string; messages: unknown[]; afterChatMessages: RisuStructuredMessage[] } {
-  const activeRisu = studio.store.getActiveRisuPreset();
+  const activeRisu = studio.store.settings.allowMcpAgentCall ? null : studio.store.getActiveRisuPreset();
   const risu = activeRisu ? renderRisuPresetMessages(activeRisu) : null;
   const before: RisuStructuredMessage[] = risu ? [...risu.beforeChat] : [];
   const afterChatMessages: RisuStructuredMessage[] = risu ? [...risu.afterChat] : [];

@@ -254,7 +254,7 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
       </div>
     </section>
 
-    <RisuPresetPanel />
+    <RisuPresetPanel locked={allowMcpAgentCall} />
 
     <ErrorNotice message={task.error} onDismiss={() => task.setError(null)} />
 

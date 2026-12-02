@@ -3,8 +3,9 @@ import { ChevronDown, ChevronRight, Folder, FolderOpen, LoaderCircle, MoreHorizo
 import type { ProjectFolder, StudioState } from '../shared/types';
 import type { ProjectMenuPosition } from './ProjectContextMenu';
 
-export function FolderSidebar({ state, search, selectedFolderId, selectedProjectId, projectMenu, onFolder, onProject, onManage, onProjectMenu }: {
+export function FolderSidebar({ state, search, selectedFolderId, selectedProjectId, unseenProjectIds, projectMenu, onFolder, onProject, onManage, onProjectMenu }: {
   state: StudioState; search: string; selectedFolderId: string | null | undefined; selectedProjectId: string;
+  unseenProjectIds?: Set<string>;
   projectMenu: ProjectMenuPosition | null; onFolder: (id: string | null) => void; onProject: (id: string) => void;
   onManage: (folder: ProjectFolder) => void; onProjectMenu: (menu: ProjectMenuPosition) => void;
 }) {
@@ -24,17 +25,19 @@ export function FolderSidebar({ state, search, selectedFolderId, selectedProject
     if (query && !visible.length && !group.name.toLocaleLowerCase().includes(query)) return null;
     shown++;
     const key = group.id ?? 'unfiled', expanded = !!query || !collapsed.has(key), selected = selectedFolderId === group.id;
+    const folderHasUnseen = children.some(child => unseenProjectIds?.has(child.id));
     return <section className={`folder-group ${selected ? 'active-folder' : ''}`} data-folder-id={key} key={key}>
       <div className="folder-heading" onContextMenu={event => { if (group.folder) { event.preventDefault(); onManage(group.folder); } }}>
         <button className="folder-toggle" aria-label={`${group.name} 폴더 ${expanded ? '접기' : '펼치기'}`} aria-expanded={expanded} disabled={!!query} onClick={() => toggle(key)}>{expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</button>
-        <button className="folder-name" aria-label={`${group.name} 폴더 선택`} aria-current={selected ? 'true' : undefined} onClick={() => { onFolder(group.id); setCollapsed(current => { const next = new Set(current); next.delete(key); return next; }); }}>{expanded ? <FolderOpen size={16} /> : <Folder size={16} />}<span title={group.name}>{group.name}</span><small>{children.length}</small></button>
+        <button className="folder-name" aria-label={`${group.name} 폴더 선택`} aria-current={selected ? 'true' : undefined} onClick={() => { onFolder(group.id); setCollapsed(current => { const next = new Set(current); next.delete(key); return next; }); }}>{expanded ? <FolderOpen size={16} /> : <Folder size={16} />}<span title={group.name}>{group.name}</span>{!expanded && folderHasUnseen && <span className="project-new-dot" aria-label="새로 출력된 이미지 있음" title="새로 출력된 이미지 있음" />}<small>{children.length}</small></button>
         {group.folder && <button className="folder-manage" aria-label={`${group.name} 폴더 관리`} onClick={() => onManage(group.folder!)}><MoreHorizontal size={16} /></button>}
       </div>
       {expanded && <div className="folder-children">{visible.map(item => {
         const thumbnail = state.assets.find(asset => item.presets.some(slot => slot.resultAssetId === asset.id));
         const count = item.presets.filter(slot => slot.resultAssetId).length;
         const active = state.jobs.some(job => job.projectId === item.id && ['queued', 'running', 'waiting'].includes(job.status));
-        return <button data-project-id={item.id} className={`project-item ${item.id === selectedProjectId ? 'active' : ''}`} key={item.id} aria-haspopup="menu" aria-expanded={projectMenu?.projectId === item.id} onClick={() => onProject(item.id)} onContextMenu={event => { event.preventDefault(); onProjectMenu({ projectId: item.id, x: event.clientX, y: event.clientY, trigger: event.currentTarget }); }} onKeyDown={event => { if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) { event.preventDefault(); const bounds = event.currentTarget.getBoundingClientRect(); onProjectMenu({ projectId: item.id, x: bounds.left + 20, y: bounds.top + 24, trigger: event.currentTarget }); } }}><span className="project-avatar">{thumbnail ? <img src={thumbnail.url} width={40} height={40} alt="" loading="lazy" /> : <UserRound size={19} />}</span><span className="project-item-text"><strong>{item.name}</strong><small>{count} / {item.presets.length} 에셋</small></span>{active ? <LoaderCircle size={14} className={state.paused ? '' : 'spin'} /> : item.id === selectedProjectId ? <ChevronRight size={15} /> : null}</button>;
+        const hasNewImage = Boolean(unseenProjectIds?.has(item.id));
+        return <button data-project-id={item.id} className={`project-item ${item.id === selectedProjectId ? 'active' : ''}`} key={item.id} aria-haspopup="menu" aria-expanded={projectMenu?.projectId === item.id} onClick={() => onProject(item.id)} onContextMenu={event => { event.preventDefault(); onProjectMenu({ projectId: item.id, x: event.clientX, y: event.clientY, trigger: event.currentTarget }); }} onKeyDown={event => { if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) { event.preventDefault(); const bounds = event.currentTarget.getBoundingClientRect(); onProjectMenu({ projectId: item.id, x: bounds.left + 20, y: bounds.top + 24, trigger: event.currentTarget }); } }}><span className="project-avatar">{thumbnail ? <img src={thumbnail.url} width={40} height={40} alt="" loading="lazy" /> : <UserRound size={19} />}</span><span className="project-item-text"><strong>{item.name}</strong><small>{count} / {item.presets.length} 에셋</small></span>{hasNewImage && <span className="project-new-dot" aria-label="새로 출력된 이미지 있음" title="새로 출력된 이미지 있음" />}{active ? <LoaderCircle size={14} className={state.paused ? '' : 'spin'} /> : item.id === selectedProjectId ? <ChevronRight size={15} /> : null}</button>;
       })}{!visible.length && <p className="folder-empty">아직 캐릭터가 없어요.</p>}</div>}
     </section>;
   })}{!shown && <p className="sidebar-empty">일치하는 폴더나 캐릭터가 없어요.</p>}</div>;
