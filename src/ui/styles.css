@@ -791,3 +791,54 @@ details[open] > summary { color: var(--color-ink); }
 .risu-extra-var-add { display: grid; grid-template-columns: minmax(110px, 1fr) minmax(90px, 1fr) auto; gap: 6px; align-items: center; }
 .asset-new-dot { position: absolute; top: 6px; right: 6px; z-index: 4; width: 11px; height: 11px; border-radius: 999px; background: var(--color-accent); border: 2px solid var(--color-surface); box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-accent) 32%, transparent); pointer-events: none; }
 .project-new-dot { width: 8px; height: 8px; border-radius: 999px; background: var(--color-accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-accent) 28%, transparent); flex-shrink: 0; }
+
+/* Compact headers, tighter layout spacing, larger NAI account text */
+.topbar { min-height: 48px; padding-inline: 16px; }
+.topbar-left { display: flex; align-items: center; gap: 8px; }
+.workspace-scroll, .with-inspector .workspace-scroll { padding: 16px 22px; }
+.workspace-heading { gap: 8px; padding-bottom: 12px; }
+.workspace-heading h1 { font-size: 24px; margin-bottom: 0; }
+.dialog-header { padding: 12px 18px; align-items: center; }
+.dialog-header h2 { font-size: 16px; line-height: 1.3; }
+.dialog-header p { margin-top: 2px; font-size: var(--text-xs); line-height: 1.45; }
+.dialog-header .icon-button { margin: 0; }
+.dialog-body { padding: 14px 18px; }
+.dialog-footer { padding: 10px 18px; }
+.inspector-tabs { align-items: center; padding-inline: 10px; gap: 2px; }
+.inspector-tabs button[role="tab"] { min-height: 42px; padding: 10px 6px; }
+.inspector-close-btn { flex: 0 0 auto; width: 32px; height: 32px; min-width: 32px; min-height: 32px; margin-left: 4px; }
+.inspector-body { padding: 14px; }
+.account-summary { font-size: 14px; font-weight: 500; color: var(--color-ink); gap: 16px; margin: 10px 0 14px; }
+.workspace-bottom-bar { padding: 10px 18px; }
+.workspace-bottom-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.workspace-bottom-actions .queue-shortcut { min-height: 36px; }
+.button.disabled { opacity: 0.5; pointer-events: none; }
+
+/* Wide 2-column AI Agent layout & switchable chat rooms */
+.agent-dialog.agent-dialog-wide { width: min(1200px, calc(100vw - 28px)); max-height: min(92vh, 880px); }
+.agent-dialog-wide .dialog-body { padding: 12px 16px; }
+.agent-workspace { display: grid; grid-template-columns: 236px minmax(0, 1fr); gap: 14px; min-height: 540px; }
+.agent-sidebar { display: flex; flex-direction: column; gap: 8px; border: 1px solid var(--color-rule); border-radius: var(--radius-md); background: var(--color-sidebar); padding: 10px; min-height: 0; max-height: 68vh; }
+.agent-new-chat-btn { width: 100%; justify-content: center; }
+.agent-session-list { display: flex; flex-direction: column; gap: 4px; overflow-y: auto; flex: 1; min-height: 0; }
+.agent-sidebar-empty { color: var(--color-dim); font-size: var(--text-xs); text-align: center; padding: 16px 6px; margin: 0; }
+.agent-session-card { display: flex; align-items: center; gap: 4px; border: 1px solid var(--color-clear); border-radius: var(--radius-sm); background: var(--color-surface); padding: 4px 4px 4px 8px; transition: border-color var(--dur-micro) var(--ease-out); }
+.agent-session-card:hover { border-color: var(--color-rule-strong); }
+.agent-session-card.active { border-color: var(--color-accent); background: color-mix(in oklch, var(--color-accent) 10%, var(--color-surface)); }
+.agent-session-card-btn { flex: 1; min-width: 0; border: 0; background: transparent; padding: 3px 0; text-align: left; cursor: pointer; display: flex; flex-direction: column; gap: 2px; color: var(--color-ink); }
+.agent-session-card-title { display: flex; align-items: center; gap: 5px; font-size: var(--text-xs); min-width: 0; }
+.agent-session-card-title strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.agent-session-card-btn small { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--color-muted); }
+.agent-session-del { flex: 0 0 auto; width: 22px; height: 22px; min-width: 22px; min-height: 22px; padding: 0; }
+.agent-clear-runs-btn { width: 100%; justify-content: center; font-size: var(--text-xs); }
+.agent-main { display: flex; flex-direction: column; gap: 8px; min-width: 0; min-height: 0; }
+.agent-strip-toggles { margin-left: auto; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.agent-strip-toggles .agent-top-prompt-toggle { margin-left: 0; }
+.agent-top-prompt-toggle.active { border-color: var(--color-accent); color: var(--color-accent); background: var(--color-accent-muted); }
+.agent-dialog-wide .agent-chat-area { flex: 1; min-height: 0; }
+.agent-dialog-wide .agent-chat-thread { min-height: 310px; max-height: 48vh; flex: 1; }
+.risu-preset-item.locked { opacity: 0.62; }
+@media (max-width: 760px) {
+  .agent-workspace { grid-template-columns: 1fr; }
+  .agent-sidebar { max-height: 180px; }
+}

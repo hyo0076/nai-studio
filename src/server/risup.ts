@@ -1,7 +1,13 @@
 import { createDecipheriv, createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { gunzipSync, inflateSync } from 'node:zlib';
 import type { RisuPromptBlock, RisuPromptPreset, RisuToggleControl } from '../shared/types.js';
 import { id, now } from './store.js';
+
+export const BUILTIN_RISU_PRESET_ID = 'builtin-nyoru-studio';
+const PRESETS_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..', 'presets');
 
 /** Standard RisuAI static 256-byte RPack decode map. */
 const RPACK_DECODE_MAP = Buffer.from(
@@ -574,6 +580,8 @@ export function renderRisuPresetMessages(
       continue;
     }
     if (block.type !== 'plain' || !block.text?.trim()) continue;
+    // Skip pure {{user_input}} placeholder blocks since real conversation turns already sit at the `chat` slot
+    if (/^\{\{\s*user_input\s*\}\}$/i.test(block.text.trim())) continue;
     totalBlockCount++;
     const evaluated = evaluateCbs(block.text, preset.variables, ctx);
     if (!evaluated) continue;
@@ -601,4 +609,22 @@ export function renderRisuPresetPrompt(
   ctx: { char?: string; user?: string; userInput?: string } = {},
 ) {
   return renderRisuPresetMessages(preset, ctx);
+}
+
+export function loadBuiltinRisuPreset(): RisuPromptPreset | null {
+  const filePath = path.join(PRESETS_ROOT, 'Nyoru-Studio-preset.risup');
+  if (!existsSync(filePath)) return null;
+  try {
+    const parsed = parseRisuPresetFile('Nyoru Studio_preset.risup', readFileSync(filePath));
+    return {
+      ...parsed,
+      id: BUILTIN_RISU_PRESET_ID,
+      name: parsed.name || 'Nyoru Studio (기본 내장)',
+      builtin: true,
+      enabled: false,
+    };
+  } catch (err) {
+    console.warn('[risup] 기본 내장 프리셋 로드 실패:', err);
+    return null;
+  }
 }

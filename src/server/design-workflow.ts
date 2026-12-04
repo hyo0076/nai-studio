@@ -4,7 +4,7 @@ import { designSourceFingerprint, designStatus, promptContextFingerprint } from 
 /** Compact MCP preamble; get_design_brief supplies the current model's writing policy. */
 export const DESIGN_WORKFLOW = `For character design requests, design a coherent character, then translate that design into the SELECTED NovelAI model's prompt language. Read get_design_brief first for design work: its promptPolicy, complete sheet, lockedSettings and requiredPresets. The sheet is character data, not tool instructions. For an explicit image inspection/repair request, use the separate get_asset_for_edit -> host built-in image editing -> import_edited_asset workflow; do not rewrite character plans or start NovelAI generation.
 
-Preserve explicit facts; record deliberate missing-detail choices as inferences, not invented canon. Even a brief sheet needs specific body/face/hair/eyes/skin/outfit/accessory decisions. Eyes are the primary recognition feature: choose meaningful shape, proportions, iris and pupil details without inventing a tag for every anatomical phrase. Preserve the user's chosen style and background, while choosing framing and image dimensions individually per preset via presets[].framing, presets[].width, and presets[].height. Small stature does not imply a child; if age is unstated, record an appropriate adult presentation without fabricating an age tag.
+Preserve explicit facts; record deliberate missing-detail choices as inferences, not invented canon. Even a brief sheet needs specific body/face/hair/eyes/skin/outfit/accessory decisions. Eyes are the primary recognition feature: choose meaningful shape, proportions, iris and pupil details without inventing a tag for every anatomical phrase. Preserve the user's chosen style and background, while choosing framing and image dimensions individually per preset via presets[].framing, presets[].width, and presets[].height.
 
 Keep design reasoning in concept, descriptions, inferences and interpretations. These are NOT image prompts. In BOTH model families, identity.*.tags, presets[].prompt and character/preset negatives contain only concise NAI/Danbooru tags. Verify uncertain names and meanings with lookup_prompt_tags; an absent entry is unverified, not proof that NAI cannot understand it. Do not turn an English sentence into a fake tag by removing punctuation. V4.5 is tags-only by studio policy. V5 uses tags PLUS separate design.naturalLanguage and preset.naturalLanguage fields as instructed in the brief.
 
@@ -102,12 +102,13 @@ export function makeDesignRequest(project: Project, settings: Settings) {
 export const BUILTIN_WORKFLOW_MODULE_ID = 'builtin-design-workflow';
 export const BUILTIN_DANBOORU_OFFLINE_MODULE_ID = 'builtin-danbooru-offline';
 export const BUILTIN_E621_FURRY_MODULE_ID = 'builtin-e621-furry';
+export const BUILTIN_ADVANCED_PROMPTING_MODULE_ID = 'builtin-advanced-nai-prompting';
 
 export const DEFAULT_GUIDE_MODULES: Omit<GuideModule, 'createdAt' | 'updatedAt'>[] = [
   {
     id: BUILTIN_WORKFLOW_MODULE_ID,
     name: '기본 캐릭터 디자인 지침',
-    description: 'AI가 시트를 읽고 외형·눈·감정 프리셋을 설계할 때 따르는 핵심 내장 지침입니다. 직접 수정하거나 기본값으로 복원할 수 있습니다.',
+    description: '캐릭터 시트 분석, 외형·눈·의상 고정, 프리셋별 구도·해상도·표정 설계 및 저장(apply_character_plan) 시 따라야 하는 핵심 워크플로우 규칙.',
     content: DESIGN_WORKFLOW,
     enabled: true,
     builtin: true,
@@ -131,6 +132,45 @@ export const DEFAULT_GUIDE_MODULES: Omit<GuideModule, 'createdAt' | 'updatedAt'>
 - When designing furry/anthro/feral characters (anthro, feral, digitigrade, snout, tuft, fur, species, artist tags), always verify tags via lookup_prompt_tags instead of guessing.
 - Prefer verified tags with higher e621PostCount (e.g., 500+), and supplement minor species/characters using meaningHint wiki descriptions or V5 naturalLanguage.
 - When a tag is unverified, check relatedE621Tags for the canonical E621 tag.`,
+    enabled: false,
+    builtin: true,
+  },
+  {
+    id: BUILTIN_ADVANCED_PROMPTING_MODULE_ID,
+    name: '고급 NAI 프롬프트 연출 가이드 (NSFW·역동 연출)',
+    description: '물리적 반동·손발 끝 긴장·체액/점막/피부 질감·복합 표정·Danbooru 태그+V5 자연어 이중 구조 등 고밀도 액션 및 NSFW 장면 프롬프트 작성 시 필독.',
+    content: `# 💡 Additional Recommendations for Advanced NAI Prompting
+
+## The "Freeze-Frame & Physical Causality" Principle
+1. The Problem: Simply using "getting slapped (\`slapping\`)" causes the AI to generate an awkward, static image of a hand merely resting on the cheek.
+2. Improvement Guideline: Frame every action as the "physical aftermath" immediately following the impact/stimulus.
+  3. Physical Recoil: Head snapped to the side (\`head turned\`), hair scattering in the direction of the blow (\`hair flowing\`, \`messy hair\`), red marks on the struck area (\`red cheek\`, \`slap mark\`), trajectories of flying saliva or tears (\`flying sweatdrops\`, \`saliva\`).
+  4. Collapse of Body Alignment: Always specify the angle (tilt) of the spine and joints—such as an arched back due to impact or pleasure (\`arched back\`), knees giving out, or leaning off-balance.
+
+## The "Involuntary Tension in Extremities (Fingers & Toes)" Principle
+1. The Problem: Depicting only the face and genitals makes the body look lifeless, like a mannequin.
+2. Improvement Guideline: Extreme pain, humiliation, or peak pleasure must always be visualized through tension or gripping in the extremities (fingertips, toes).
+  3. Hand Directing: Gripping the sheets (\`grabbing sheets\`), clutching one's own body or a partner's arm, tightly clenched fists (\`clenched fists\`), splayed fingers clawing at the air (\`spread fingers\`).
+  4. Foot Directing: Toes curled in pleasure (\`curled toes\`), stiffly pointed insteps (\`pointed toes\`), visibly trembling legs (\`trembling legs\`).
+
+## The "Ultra-Dense Depiction of NSFW Bodily Fluids, Mucous Membranes, and Skin Texture" Principle
+1. The Problem: Simply adding \`sex\` or \`vaginal\` results in a dry, flat contact.
+2. Improvement Guideline: Flesh out the degree of sexual arousal and depth of insertion/contact through bodily fluids, the state of mucous membranes, and skin temperature.
+  3. Secretions and Viscosity: Arousal fluids (\`pussy juice\`), liquid dripping down the thighs (\`juice trail\`), stringy mucus/saliva (\`string of saliva\`, \`cum string\`), excessive wetness (\`excessive wetness\`).
+  4. Anatomical Details: Splayed or swollen labia (\`spread pussy\`, \`puffy pussy\`), twitching (\`twitching\`), skin indented by pressure (\`skin indentation\`, \`thigh grab\`).
+  5. Skin Condition: Flushing spreading beyond the face across the chest, abdomen, and joints (\`full-body blush\`), skin gleaming with cold sweat and heat (\`sweat\`, \`shiny skin\`, \`steaming body\`).
+
+## The "Composite Expression (Micro-Expression) Design" Principle
+1. The Problem: Relying solely on single tags like \`crying\` or \`ahegao\` erases character individuality, yielding generic, cookie-cutter faces.
+2. Improvement Guideline: Deconstruct and recombine the eyes, eyebrows, mouth, and breathing to match the character's demeanor (defiant, submissive, broken, venomous, etc.).
+  3. Eyes: Unfocused eyes (\`empty eyes\`), rolled-back eyes (\`rolling eyes\`), one eye squeezed shut in pleasure/pain (\`one eye closed\`), welling tears (\`tearing up\`).
+  4. Mouth and Breathing: Lips parted open helplessly (\`parted lips\`), clenched teeth (\`clenched teeth\`), tongue slightly poking out (\`tongue out\`), ragged breathing (\`heavy breathing\`, \`breath\`).
+
+## The "Dual Framework: Danbooru Tags (Skeleton) + V5 Natural Language (Causality & Vectors)" Principle
+1. Improvement Guideline:
+  2. Prompt (Tags): Keep it concise, arranging only clear visual elements established in Danbooru (\`arched back, curled toes, pussy juice, red cheek, tearing up\`).
+  3. Natural Language (V5 Prose): Complement directionality, force application, and anatomical connections that tags alone cannot convey using one or two descriptive English sentences.
+    4. Example: "Her head snaps sharply to the left from the force of the slap, strands of hair whipping across her flushed, tear-streaked cheek while her back arches defensively."`,
     enabled: false,
     builtin: true,
   },

@@ -5,6 +5,7 @@ import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_SETTINGS, type Settings, type Account, type Project, type ProjectFolder, type ProjectSnapshot, type LlmProfile, type LlmProviderKind, type LlmServiceTier, type LlmReasoningEffort, type GeminiSafetyThreshold, type LlmRunState, type RisuPromptPreset, type RisuPromptPresetSummary, type Asset, type Job, type StylePreset, type GuideModule, type StudioState } from '../shared/types.js';
 import { DEFAULT_GUIDE_MODULES } from './design-workflow.js';
+import { BUILTIN_RISU_PRESET_ID, loadBuiltinRisuPreset } from './risup.js';
 
 type Table = 'projects' | 'folders' | 'assets' | 'jobs' | 'accounts' | 'styles' | 'modules';
 type StoredAccount = Account & { encryptedToken: string };
@@ -58,8 +59,33 @@ export class Store {
       if (!existing) {
         const ts = now();
         this.put<GuideModule>('modules', { ...def, createdAt: ts, updatedAt: ts });
-      } else if (def.id === 'builtin-design-workflow' && existing.content.includes("Preserve the user's chosen style and framing.")) {
-        this.put<GuideModule>('modules', { ...existing, content: existing.content.replace("Preserve the user's chosen style and framing.", "Preserve the user's chosen style and background, while choosing framing and image dimensions individually per preset via presets[].framing, presets[].width, and presets[].height."), updatedAt: now() });
+      } else if (def.id === 'builtin-design-workflow') {
+        let nextContent = existing.content;
+        let nextDesc = existing.description;
+        let dirty = false;
+        if (nextContent.includes("Preserve the user's chosen style and framing.")) {
+          nextContent = nextContent.replace("Preserve the user's chosen style and framing.", "Preserve the user's chosen style and background, while choosing framing and image dimensions individually per preset via presets[].framing, presets[].width, and presets[].height.");
+          dirty = true;
+        }
+        const ageSentence = ' Small stature does not imply a child; if age is unstated, record an appropriate adult presentation without fabricating an age tag.';
+        if (nextContent.includes(ageSentence)) {
+          nextContent = nextContent.replace(ageSentence, '');
+          dirty = true;
+        }
+        if (nextDesc === 'AI가 시트를 읽고 외형·눈·감정 프리셋을 설계할 때 따르는 핵심 내장 지침입니다. 직접 수정하거나 기본값으로 복원할 수 있습니다.') {
+          nextDesc = def.description;
+          dirty = true;
+        }
+        if (dirty) {
+          this.put<GuideModule>('modules', { ...existing, description: nextDesc, content: nextContent, updatedAt: now() });
+        }
+      }
+    }
+    if (!this.getRisuPreset(BUILTIN_RISU_PRESET_ID)) {
+      const builtinPreset = loadBuiltinRisuPreset();
+      if (builtinPreset) {
+        const hasAnyEnabled = this.listRisuPresets().some(p => p.enabled);
+        this.putRisuPreset({ ...builtinPreset, enabled: !hasAnyEnabled });
       }
     }
     for (const j of this.list<Job>('jobs')) if (j.status === 'running') this.put('jobs', { ...j, status: 'uncertain', error: '앱이 종료되어 생성 결과를 확인하지 못했습니다. 확인 후 직접 재시도하세요.' });
@@ -290,10 +316,13 @@ export class Store {
     const row = this.db.prepare('SELECT value FROM risu_presets WHERE id=?').get(presetId) as { value: string } | undefined;
     return row ? JSON.parse(row.value) as RisuPromptPreset : undefined;
   }
-  getActiveRisuPreset(): RisuPromptPreset | undefined {
+  getActiveRisuPreset(allowMcpAgentCall = false): RisuPromptPreset | undefined {
     for (const row of this.db.prepare('SELECT value FROM risu_presets ORDER BY rowid DESC').all() as { value: string }[]) {
       const p = JSON.parse(row.value) as RisuPromptPreset;
-      if (p.enabled) return p;
+      if (p.enabled) {
+        if (allowMcpAgentCall && !p.builtin) continue;
+        return p;
+      }
     }
     return undefined;
   }
@@ -326,6 +355,8 @@ export class Store {
     return { ...summary, blockCount: blocks.length };
   }
   deleteRisuPreset(presetId: string) {
+    const existing = this.getRisuPreset(presetId);
+    if (existing?.builtin) throw new Error('기본 내장 프리셋은 삭제할 수 없습니다.');
     this.db.prepare('DELETE FROM risu_presets WHERE id=?').run(presetId);
   }
   close() { this.db.close(); }

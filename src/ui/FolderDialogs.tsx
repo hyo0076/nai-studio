@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { FolderPlus, Palette, RotateCcw, Save, Trash2 } from 'lucide-react';
+import { Download, FolderPlus, Palette, RotateCcw, Save, Trash2 } from 'lucide-react';
 import type { Project, ProjectFolder, StylePreset } from '../shared/types';
 import { api } from './api';
 import { Button, Dialog, ErrorNotice, Field, useTask } from './components';
@@ -49,6 +49,23 @@ export function FolderDialog({ folder, count, styles = [], onOpenRollback, onClo
           await refresh();
           setStyleNotice(`화풍 적용 완료: ${res.updated}명 변경됨${res.skipped > 0 ? ` · 기존 유지 ${res.skipped}명` : ''}`);
         })}><Palette size={15} />폴더에 화풍 적용</Button>
+      </div>
+    </section>}
+    {folder && <section className="form-section" style={{ marginTop: '14px' }}>
+      <div className="section-heading">
+        <h3>폴더 내용물 통째로 내보내기</h3>
+      </div>
+      <p className="field-hint">이 폴더 안의 캐릭터 시트·프리셋 설정·완성 이미지·참고 이미지를 하나의 ZIP 파일로 통째로 백업해요.</p>
+      <div className="button-row end">
+        <a
+          className={`button ${count === 0 ? 'disabled' : ''}`}
+          href={count > 0 ? `/api/folders/${folder.id}/export-bundle` : undefined}
+          download
+          aria-disabled={count === 0}
+          onClick={event => { if (count === 0) event.preventDefault(); }}
+        >
+          <Download size={15} />폴더 내용물 통째로 내보내기 (.zip)
+        </a>
       </div>
     </section>}
     {folder && <div className="folder-delete-section">

@@ -37,7 +37,7 @@ export function ModulesPanel({ state, refresh }: { state: StudioState; refresh: 
   return <div className="settings-content">
     <div className="inline-note">
       <BookOpen size={20} />
-      <p><strong>ON</strong> 상태인 모듈만 AI가 이름·설명 목록(<code>list_modules</code>)에서 보고, 주인님이 요청하거나 필요하다고 판단할 때 <code>read_module</code>로 직접 꺼내 읽어요. <strong>OFF</strong>로 꺼 둔 모듈은 AI에게 존재조차 보이지 않고 읽을 수 없어요.</p>
+      <p><strong>ON</strong> 상태인 모듈만 AI가 이름·설명 목록에서 보고, 필요하다고 판단할 때 직접 꺼내 읽어요. <strong>OFF</strong>로 꺼 둔 모듈은 AI에게 보이지 않고 읽을 수 없어요.</p>
     </div>
     <ErrorNotice message={task.error} onDismiss={() => task.setError(null)} />
 

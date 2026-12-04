@@ -152,47 +152,57 @@ export function RisuPresetPanel({ compact = false, locked = false, onChanged }: 
           }}
         />
         <Button variant="primary" busy={task.busy} disabled={locked} onClick={() => fileRef.current?.click()}>
-          {locked ? <><LockKeyhole size={15} />잠금됨</> : <><FileUp size={15} />.risup 불러오기</>}
+          {locked ? <><LockKeyhole size={15} />외부 불러오기 잠금</> : <><FileUp size={15} />.risup 불러오기</>}
         </Button>
       </div>
     </div>
-    {locked ? (
+    {locked && (
       <div className="error-notice" role="status">
         <LockKeyhole size={16} aria-hidden="true" />
         <span>
-          <strong>라이선스 보호 잠금:</strong> ‘외부 AI(MCP)가 내장 AI 에이전트를 호출할 수 있게 허용’이 켜져 있어 RisuAI 프리셋 불러오기 및 적용이 자동으로 잠겼어요. RisuAI 프리셋을 사용하려면 [설정 → 내장 AI API]에서 MCP 호출 허용 체크를 해제해 주세요.
+          <strong>외부 RisuAI 프리셋 잠금:</strong> ‘외부 AI(MCP)가 내장 AI 에이전트를 호출할 수 있게 허용’이 켜져 있어 라이선스 보호를 위해 외부 <code>.risup</code> 불러오기·적용이 잠겼어요. <strong>기본 내장 프리셋</strong>은 그대로 사용할 수 있어요.
         </span>
       </div>
-    ) : <>
+    )}
     <p className="field-hint">
-      RisuAI의 <code>.risup</code> / <code>.risupreset</code> / <code>.json</code> 프리셋을 등록하고 아래 변수·토글 컨트롤러를 조절하면, 적용 중인 프리셋이 CBS 조건문까지 실시간 계산되어 내장 AI 에이전트 호출 최상단에 반영돼요.
+      기본 내장 프리셋 또는 RisuAI <code>.risup</code> / <code>.risupreset</code> / <code>.json</code> 프리셋을 선택하고 변수·토글을 조절해 내장 AI 에이전트에 적용할 수 있어요.
     </p>
     <ErrorNotice message={task.error} onDismiss={() => task.setError(null)} />
 
     {presets.length > 0 && (
       <div className="risu-preset-list">
-        {presets.map(preset => (
-          <div key={preset.id} className={`risu-preset-item ${selectedId === preset.id ? 'selected' : ''} ${preset.enabled ? 'enabled' : ''}`}>
-            <button type="button" className="risu-preset-select" onClick={() => setSelectedId(preset.id)}>
-              <strong>{preset.name}</strong>
-              <small>블록 {preset.blockCount}개 · 컨트롤 {preset.controls.filter(c => 'key' in c).length}개</small>
-            </button>
-            <Button
-              variant={preset.enabled ? 'primary' : 'default'}
-              busy={task.busy}
-              onClick={() => void toggleEnabled(preset)}
-            >
-              {preset.enabled ? <><Check size={14} />적용 중</> : '적용하기'}
-            </Button>
-            <IconButton label={`${preset.name} 삭제`} onClick={() => void deletePreset(preset.id)}>
-              <Trash2 size={15} />
-            </IconButton>
-          </div>
-        ))}
+        {presets.map(preset => {
+          const itemLocked = locked && !preset.builtin;
+          return (
+            <div key={preset.id} className={`risu-preset-item ${selectedId === preset.id ? 'selected' : ''} ${preset.enabled && !itemLocked ? 'enabled' : ''} ${itemLocked ? 'locked' : ''}`}>
+              <button type="button" className="risu-preset-select" disabled={itemLocked} onClick={() => setSelectedId(preset.id)}>
+                <strong>
+                  {preset.name}
+                  {preset.builtin && <span className="tag accent" style={{ marginLeft: '6px' }}>기본 내장</span>}
+                  {itemLocked && <span className="tag" style={{ marginLeft: '6px' }}>MCP 허용으로 잠김</span>}
+                </strong>
+                <small>블록 {preset.blockCount}개 · 컨트롤 {preset.controls.filter(c => 'key' in c).length}개</small>
+              </button>
+              <Button
+                variant={preset.enabled && !itemLocked ? 'primary' : 'default'}
+                busy={task.busy}
+                disabled={itemLocked}
+                onClick={() => void toggleEnabled(preset)}
+              >
+                {itemLocked ? <><LockKeyhole size={14} />잠금됨</> : preset.enabled ? <><Check size={14} />적용 중</> : '적용하기'}
+              </Button>
+              {!preset.builtin && (
+                <IconButton label={`${preset.name} 삭제`} disabled={itemLocked} onClick={() => void deletePreset(preset.id)}>
+                  <Trash2 size={15} />
+                </IconButton>
+              )}
+            </div>
+          );
+        })}
       </div>
     )}
 
-    {selected && (
+    {selected && (!locked || selected.builtin) && (
       <div className="risu-controller-box">
         <div className="risu-controller-head">
           <span><SlidersHorizontal size={14} /><strong>{selected.name}</strong> 변수·토글 컨트롤러</span>
@@ -293,6 +303,5 @@ export function RisuPresetPanel({ compact = false, locked = false, onChanged }: 
         </details>
       </div>
     )}
-    </>}
   </section>;
 }

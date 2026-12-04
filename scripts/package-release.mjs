@@ -29,6 +29,9 @@ cpSync(path.join(root, 'src'), path.join(stageDir, 'src'), { recursive: true });
 if (existsSync(path.join(root, 'dictionaries'))) {
   cpSync(path.join(root, 'dictionaries'), path.join(stageDir, 'dictionaries'), { recursive: true });
 }
+if (existsSync(path.join(root, 'presets'))) {
+  cpSync(path.join(root, 'presets'), path.join(stageDir, 'presets'), { recursive: true });
+}
 
 mkdirSync(path.join(stageDir, 'scripts'), { recursive: true });
 for (const script of ['launch.mjs', 'stop.mjs', 'launcher-common.mjs', 'package-release.mjs', 'publish-release.mjs']) {

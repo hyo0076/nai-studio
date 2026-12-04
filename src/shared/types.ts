@@ -100,6 +100,7 @@ export interface RisuPromptPreset {
   id: string;
   name: string;
   sourceFilename?: string;
+  builtin?: boolean;
   enabled: boolean;
   controls: RisuToggleControl[];
   variables: Record<string, string>;

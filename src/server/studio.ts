@@ -1,6 +1,7 @@
 import { randomInt } from 'node:crypto';
 import { readFile, writeFile, unlink } from 'node:fs/promises';
 import path from 'node:path';
+import AdmZip from 'adm-zip';
 import sharp from 'sharp';
 import { Store, id, now } from './store.js';
 import { EMOTIONS, type Project, type ProjectFolder, type ProjectSnapshot, type SnapshotSource, type Preset, type Settings, type Asset, type Job, type Reference, type ExportOptions, type Account, type StylePreset, type GuideModule } from '../shared/types.js';
@@ -731,6 +732,57 @@ export class Studio {
     }));
     if(!items.length)throw new StudioError('내보낼 현재 이미지가 없습니다.');
     return createExport(items,{quality:settings.exportQuality,maxSide:settings.exportMaxSide,...options},this.store.exportsDir);
+  }
+  async exportFolderBundle(folderId: string | null) {
+    const folder = folderId ? this.folder(folderId) : null;
+    const folderName = folder ? folder.name : '미분류';
+    const projects = this.store.list<Project>('projects').filter(p => (p.folderId ?? null) === folderId);
+    if (!projects.length) throw new StudioError('이 폴더에 내보낼 캐릭터가 없습니다.');
+    const sanitize = (raw: string, fallback: string) => (raw || fallback).replace(/[<>:"/\\|?*\x00-\x1f]/gu, '_').replace(/[. ]+$/u, '').trim() || fallback;
+    const zip = new AdmZip();
+    const appliedStyle = folder?.stylePresetId ? this.store.get<StylePreset>('styles', folder.stylePresetId) ?? null : null;
+    zip.addFile('folder.json', Buffer.from(JSON.stringify({
+      exportedAt: now(),
+      folder: folder ?? { id: null, name: folderName },
+      stylePreset: appliedStyle,
+      characterCount: projects.length,
+    }, null, 2), 'utf8'));
+    const usedDirNames = new Set<string>();
+    for (const p of projects) {
+      let baseDir = sanitize(p.exportName || p.name, p.id);
+      let dir = baseDir;
+      let suffix = 2;
+      while (usedDirNames.has(dir.toLowerCase())) dir = `${baseDir}_${suffix++}`;
+      usedDirNames.add(dir.toLowerCase());
+      zip.addFile(`${dir}/character.json`, Buffer.from(JSON.stringify(p, null, 2), 'utf8'));
+      if (p.sheet?.trim()) {
+        zip.addFile(`${dir}/sheet.txt`, Buffer.from(p.sheet, 'utf8'));
+      }
+      for (const preset of p.presets) {
+        if (!preset.resultAssetId) continue;
+        const asset = this.store.get<Asset>('assets', preset.resultAssetId);
+        if (!asset) continue;
+        try {
+          const buf = await readFile(this.assetPath(asset.id));
+          const ext = path.extname(asset.url) || '.png';
+          zip.addFile(`${dir}/images/${sanitize(preset.key, preset.id)}${ext}`, buf);
+        } catch { /* skip missing asset file */ }
+      }
+      for (let i = 0; i < p.references.length; i++) {
+        const ref = p.references[i]!;
+        const asset = this.store.get<Asset>('assets', ref.assetId);
+        if (!asset) continue;
+        try {
+          const buf = await readFile(this.assetPath(asset.id));
+          const ext = path.extname(asset.url) || '.png';
+          zip.addFile(`${dir}/references/ref_${i + 1}${ext}`, buf);
+        } catch { /* skip missing reference file */ }
+      }
+    }
+    return {
+      filename: `${sanitize(folderName, 'folder')}-full-backup.zip`,
+      buffer: zip.toBuffer(),
+    };
   }
   async close() { this.closed=true;if(this.timer)clearInterval(this.timer);this.abort?.abort();while(this.busy)await new Promise(r=>setTimeout(r,25)); }
 }

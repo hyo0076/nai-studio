@@ -232,16 +232,27 @@ test('RisuAI preset HTTP import, variable toggle update, preview, and injection 
     }
     assert.equal(lockedDone.status, 'completed');
     assert.ok(!capturedLockedMessages.some(m => m.content.includes('SERIOUS_MODE') || m.content.includes('STRICT_POST_CHAT')));
+
+    // 3.6 Built-in Nyoru Studio preset remains usable and active even when allowMcpAgentCall is true
+    const builtinPreview = await origFetch(`${baseUrl}/api/llm/risu-presets/builtin-nyoru-studio/preview`);
+    assert.equal(builtinPreview.status, 200);
+    const builtinEnable = await origFetch(`${baseUrl}/api/llm/risu-presets/builtin-nyoru-studio`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ enabled: true }),
+    });
+    assert.equal(builtinEnable.status, 200);
+    assert.equal(store.getActiveRisuPreset(true)?.id, 'builtin-nyoru-studio');
     studio.saveSettings({ allowMcpAgentCall: false });
 
-    // 4. Delete preset cleanly
+    // 4. Delete external preset cleanly (built-in preset stays)
     const delRes = await origFetch(`${baseUrl}/api/llm/risu-presets/${created.id}`, {
       method: 'DELETE',
       headers: { 'x-studio-csrf': csrfToken },
     });
     assert.equal(delRes.status, 200);
     const remaining = await (await origFetch(`${baseUrl}/api/llm/risu-presets`)).json() as RisuPromptPresetSummary[];
-    assert.equal(remaining.length, 0);
+    assert.ok(remaining.every(p => p.builtin));
   } finally {
     globalThis.fetch = origFetch;
     await new Promise<void>(resolve => server.close(() => resolve()));

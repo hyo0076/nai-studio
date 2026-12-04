@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Check, ChevronLeft, ChevronRight, History, Play, RotateCcw, Trophy, X } from 'lucide-react';
+import { Check, ChevronLeft, ChevronRight, History, Play, RotateCcw, Trophy, Undo2, X } from 'lucide-react';
 import type { Asset, Preset, Project } from '../shared/types';
 import { api } from './api';
 import type { RequestGenerateFn } from './App';
@@ -25,6 +25,7 @@ export function ReviewWorldcupModal({ project, assets, initialRejectedIds, onSyn
   const [compareMode, setCompareMode] = useState<'prev-preset' | 'prev-history'>('prev-preset');
   const [rejected, setRejected] = useState<Set<string>>(() => new Set(initialRejectedIds.filter(id => items.some(item => item.preset.id === id))));
   const [approved, setApproved] = useState<Set<string>>(new Set());
+  const [undoStack, setUndoStack] = useState<Array<{ index: number; finished: boolean; rejected: string[]; approved: string[] }>>([]);
   const task = useTask(refresh);
 
   useEffect(() => {
@@ -51,8 +52,19 @@ export function ReviewWorldcupModal({ project, assets, initialRejectedIds, onSyn
     onSyncRejected([...next]);
   }
 
+  function undoLastDecision() {
+    if (!undoStack.length) return;
+    const prev = undoStack[undoStack.length - 1]!;
+    setUndoStack(stack => stack.slice(0, -1));
+    setApproved(new Set(prev.approved));
+    updateRejected(new Set(prev.rejected));
+    setIndex(prev.index);
+    setFinished(prev.finished);
+  }
+
   function decide(accept: boolean) {
     if (!current) return;
+    setUndoStack(stack => [...stack.slice(-99), { index, finished, rejected: [...rejected], approved: [...approved] }]);
     const id = current.preset.id;
     const nextRejected = new Set(rejected);
     const nextApproved = new Set(approved);
@@ -74,9 +86,12 @@ export function ReviewWorldcupModal({ project, assets, initialRejectedIds, onSyn
 
   useEffect(() => {
     function onKey(event: globalThis.KeyboardEvent) {
-      if (finished || !current) return;
       const target = event.target as HTMLElement | null;
       if (target?.closest('input, textarea, select')) return;
+      if (event.key.toLowerCase() === 'z' && (event.ctrlKey || event.metaKey || !finished)) {
+        if (undoStack.length) { event.preventDefault(); undoLastDecision(); return; }
+      }
+      if (finished || !current) return;
       if (event.key === 'ArrowLeft') { event.preventDefault(); setIndex(i => Math.max(0, i - 1)); }
       else if (event.key === 'ArrowRight') { event.preventDefault(); setIndex(i => Math.min(items.length - 1, i + 1)); }
       else if (event.key === ' ' || event.key === 'Enter' || event.key.toLowerCase() === 'o') { event.preventDefault(); decide(true); }
@@ -107,7 +122,8 @@ export function ReviewWorldcupModal({ project, assets, initialRejectedIds, onSyn
     subtitle={`그림체 통일감과 손·구도 찐빠를 큰 화면으로 비교하세요. 거절한 프리셋은 자동으로 선택되어 바로 재생성할 수 있어요. (${finished ? '검수 완료' : `${index + 1} / ${items.length}`} · 승낙 ${approved.size} · 거절 ${rejected.size})`}
     onClose={onClose}
     footer={<>
-      <span className="worldcup-shortcuts muted">단축키: ←/→ 이동 · Space/O 승낙 · Backspace/X 거절</span>
+      <span className="worldcup-shortcuts muted">단축키: ←/→ 이동 · Space/O 승낙 · Backspace/X 거절 · Z 뒤로가기</span>
+      <Button variant="ghost" disabled={undoStack.length === 0} onClick={undoLastDecision}><Undo2 size={15} />뒤로가기</Button>
       <Button onClick={onClose}>{rejected.size > 0 ? `거절 ${rejected.size}개 선택 유지하고 닫기` : '닫기'}</Button>
       <Button variant="primary" busy={task.busy} disabled={rejected.size === 0} onClick={() => void regenerateRejected()}><Play size={15} />거절한 {rejected.size}개 바로 재생성</Button>
     </>}
@@ -129,11 +145,13 @@ export function ReviewWorldcupModal({ project, assets, initialRejectedIds, onSyn
         <p className="muted">거절한 프리셋들이 에셋 보드에 자동 선택되었어요. 아래 ‘거절한 {rejected.size}개 바로 재생성’을 누르거나 닫아서 수정할 수 있어요.</p>
       </> : <p className="muted">모든 이미지가 통일감 있게 잘 나왔어요!</p>}
       <div className="button-row">
+        {undoStack.length > 0 && <Button onClick={undoLastDecision}><Undo2 size={15} />직전 선택 뒤로가기</Button>}
         <Button onClick={() => { setIndex(0); setFinished(false); }}><RotateCcw size={15} />처음부터 다시 보기</Button>
       </div>
     </div> : current && <>
       <div className="worldcup-topbar">
         <div className="worldcup-nav">
+          <Button variant="ghost" disabled={undoStack.length === 0} onClick={undoLastDecision}><Undo2 size={15} />뒤로가기</Button>
           <Button variant="ghost" disabled={index === 0} onClick={() => setIndex(i => Math.max(0, i - 1))}><ChevronLeft size={16} />이전</Button>
           <span className="mono">{index + 1} / {items.length}</span>
           <Button variant="ghost" disabled={index >= items.length - 1} onClick={() => setIndex(i => Math.min(items.length - 1, i + 1))}>다음<ChevronRight size={16} /></Button>

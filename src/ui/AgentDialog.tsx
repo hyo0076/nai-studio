@@ -60,7 +60,8 @@ export function AgentDialog({
   const [reasoningEffort, setReasoningEffort] = useState<LlmReasoningEffort>('default');
   const [topPromptOpen, setTopPromptOpen] = useState(false);
   const [risuPanelOpen, setRisuPanelOpen] = useState(false);
-  const [activeRisuName, setActiveRisuName] = useState<string | null>(null);
+  const [tuningOpen, setTuningOpen] = useState(false);
+  const [activeRisuInfo, setActiveRisuInfo] = useState<{ name: string; builtin?: boolean } | null>(null);
   const [topPromptDraft, setTopPromptDraft] = useState(() => state.settings.agentSystemPrompt ?? '');
   const [topPromptSaved, setTopPromptSaved] = useState(false);
   const [activeRun, setActiveRun] = useState<LlmRunState | null>(null);
@@ -82,8 +83,9 @@ export function AgentDialog({
 
   const refreshActiveRisu = async () => {
     try {
-      const list = await api<Array<{ name: string; enabled: boolean }>>('/api/llm/risu-presets');
-      setActiveRisuName(list.find(p => p.enabled)?.name ?? null);
+      const list = await api<Array<{ name: string; enabled: boolean; builtin?: boolean }>>('/api/llm/risu-presets');
+      const active = list.find(p => p.enabled && (!state.settings.allowMcpAgentCall || p.builtin));
+      setActiveRisuInfo(active ? { name: active.name, builtin: active.builtin } : null);
     } catch { /* ignore */ }
   };
 
@@ -277,10 +279,13 @@ export function AgentDialog({
     ? (activeRun.messages ?? (activeRun.instruction ? [{ role: 'user' as const, content: activeRun.instruction, at: activeRun.startedAt }] : []))
     : [];
 
+  const tierLabel = SERVICE_TIER_OPTIONS.find(([v]) => v === serviceTier)?.[1] ?? '기본';
+  const effortLabel = REASONING_EFFORT_OPTIONS.find(([v]) => v === reasoningEffort)?.[1] ?? '기본';
+  const tempLabel = TEMPERATURE_PRESETS.find(([v]) => v === temperature)?.[1] ?? (temperature != null ? String(temperature) : '기본');
+
   return <Dialog
-    className="agent-dialog"
+    className="agent-dialog agent-dialog-wide"
     title="내장 AI 에이전트"
-    subtitle="Codex·Antigravity처럼 자유롭게 A to Z를 대화로 시키거나, 폴더 전체를 병렬로 일괄 설계할 수 있어요."
     onClose={onClose}
     footer={<>
       {activeRun && !isRunning && (
@@ -327,140 +332,166 @@ export function AgentDialog({
         OpenAI·OpenRouter·Gemini·Claude 또는 로컬 LLM API 키를 등록하면 스튜디오 안에서 바로 A to Z 대화형 에이전트를 쓸 수 있어요.
       </EmptyState>
     ) : (
-      <div className="agent-body">
-        <div className="agent-top-bar">
-          <div className="settings-tabs agent-mode-tabs" role="tablist" aria-label="에이전트 모드">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'chat'}
-              className={mode === 'chat' ? 'active' : ''}
-              disabled={isRunning}
-              onClick={() => { setMode('chat'); if (activeRun?.mode === 'folder') setActiveRun(recentRuns.find(r => r.mode === 'chat') ?? null); }}
-            >
-              <MessageSquare size={15} />자유 대화 (A to Z)
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'folder'}
-              className={mode === 'folder' ? 'active' : ''}
-              disabled={folderProjects.length === 0 || isRunning}
-              onClick={() => setMode('folder')}
-            >
-              <FolderKanban size={15} />폴더 일괄 설계 ({folderName} · {folderProjects.length})
-            </button>
+      <div className="agent-workspace">
+        <aside className="agent-sidebar" aria-label="채팅방 및 실행 목록">
+          <Button variant="primary" className="agent-new-chat-btn" disabled={isRunning} onClick={startNewChat}>
+            <Plus size={15} />새 채팅
+          </Button>
+          <div className="agent-session-list">
+            {recentRuns.length === 0 ? (
+              <p className="agent-sidebar-empty">아직 대화 기록이 없어요.</p>
+            ) : recentRuns.map(run => {
+              const isSelected = activeRun?.id === run.id;
+              const statusText = run.status === 'running' ? '진행 중' : run.status === 'completed' ? '완료' : run.status === 'interrupted' ? '절전·중단' : run.status === 'cancelled' ? '중단됨' : '오류';
+              const msgCount = run.mode === 'chat' ? (run.messages?.length ?? 1) : run.totalProjects;
+              return (
+                <div key={run.id} className={`agent-session-card ${isSelected ? 'active' : ''}`}>
+                  <button
+                    type="button"
+                    className="agent-session-card-btn"
+                    onClick={() => {
+                      setActiveRun(run);
+                      setMode(run.mode === 'folder' ? 'folder' : 'chat');
+                    }}
+                  >
+                    <span className="agent-session-card-title">
+                      {run.mode === 'chat' ? <MessageSquare size={13} /> : <FolderKanban size={13} />}
+                      <strong>{run.title || run.profileName}</strong>
+                    </span>
+                    <small>
+                      {run.status === 'running' && <LoaderCircle size={11} className="spin" />}
+                      {statusText} · {run.mode === 'chat' ? `${msgCount}메시지` : `${run.completedProjects}/${run.totalProjects}명`}
+                    </small>
+                  </button>
+                  {run.status !== 'running' && (
+                    <IconButton className="agent-session-del" label="이 채팅 삭제" onClick={() => void deleteRun(run.id)}>
+                      <X size={12} />
+                    </IconButton>
+                  )}
+                </div>
+              );
+            })}
           </div>
-          <div className="agent-profile-picker">
-            <select aria-label="사용할 AI API 프로필" value={profileId} disabled={isRunning} onChange={event => {
-              const id = event.target.value;
-              setProfileId(id);
-              applyProfileTuning(profiles.find(p => p.id === id));
-            }}>
-              {profiles.map(p => <option key={p.id} value={p.id}>{p.name} · {p.model}</option>)}
-            </select>
-            <Button variant="ghost" disabled={isRunning} onClick={startNewChat}><Plus size={14} />새 대화</Button>
-            <Button variant="ghost" onClick={onOpenLlmSettings}><Settings2 size={14} />API 관리</Button>
-          </div>
-        </div>
+          {recentRuns.some(r => r.status !== 'running') && (
+            <Button variant="ghost" className="agent-clear-runs-btn" busy={task.busy} onClick={() => void clearFinishedRuns()}>
+              <Trash2 size={13} />완료된 기록 비우기
+            </Button>
+          )}
+        </aside>
 
-        <div className="agent-context-strip">
-          <span><ShieldCheck size={13} />외부 MCP {state.settings.allowMcpAgentCall ? '호출 허용됨' : '완전 격리'}</span>
-          <span><Sparkles size={13} />ON 모듈 {enabledModules.length}개</span>
-          <span>현재 폴더: {folderName}{project ? ` · 선택: ${project.name}` : ''}</span>
-          <button type="button" className="agent-top-prompt-toggle" onClick={() => setRisuPanelOpen(v => !v)}>
-            Risu 프리셋 {state.settings.allowMcpAgentCall ? '(MCP 허용으로 잠김)' : activeRisuName ? `(${activeRisuName})` : '(미적용)'}
-            {risuPanelOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-          </button>
-          <button type="button" className="agent-top-prompt-toggle" onClick={() => setTopPromptOpen(v => !v)}>
-            최상단 시스템 프롬프트 {state.settings.agentSystemPrompt?.trim() ? '(설정됨)' : '(비어 있음)'}
-            {topPromptOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-          </button>
-        </div>
-
-        {risuPanelOpen && (
-          <div className="agent-top-prompt-box">
-            <RisuPresetPanel compact locked={Boolean(state.settings.allowMcpAgentCall)} onChanged={() => void refreshActiveRisu()} />
-          </div>
-        )}
-
-        {topPromptOpen && (
-          <div className="agent-top-prompt-box">
-            <Field label="최상단 시스템 프롬프트 (모든 API 호출 맨 위에 최우선 전송)">
-              <textarea
-                rows={3}
-                value={topPromptDraft}
-                onChange={event => { setTopPromptSaved(false); setTopPromptDraft(event.target.value); }}
-                placeholder="모든 API 호출 최상단에 고정으로 보낼 지시문을 입력하세요."
-              />
-            </Field>
-            <div className="button-row">
-              <Button variant="primary" busy={task.busy} onClick={() => void saveTopPrompt()}><Check size={14} />저장</Button>
-              {topPromptSaved && <span className="llm-test-ok">저장됨</span>}
+        <div className="agent-main">
+          <div className="agent-top-bar">
+            <div className="settings-tabs agent-mode-tabs" role="tablist" aria-label="에이전트 모드">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === 'chat'}
+                className={mode === 'chat' ? 'active' : ''}
+                disabled={isRunning}
+                onClick={() => { setMode('chat'); if (activeRun?.mode === 'folder') setActiveRun(recentRuns.find(r => r.mode === 'chat') ?? null); }}
+              >
+                <MessageSquare size={14} />자유 대화
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === 'folder'}
+                className={mode === 'folder' ? 'active' : ''}
+                disabled={folderProjects.length === 0 || isRunning}
+                onClick={() => setMode('folder')}
+              >
+                <FolderKanban size={14} />폴더 일괄 ({folderName} · {folderProjects.length})
+              </button>
+            </div>
+            <div className="agent-profile-picker">
+              <select aria-label="사용할 AI API 프로필" value={profileId} disabled={isRunning} onChange={event => {
+                const id = event.target.value;
+                setProfileId(id);
+                applyProfileTuning(profiles.find(p => p.id === id));
+              }}>
+                {profiles.map(p => <option key={p.id} value={p.id}>{p.name} · {p.model}</option>)}
+              </select>
+              <Button variant="ghost" onClick={onOpenLlmSettings}><Settings2 size={14} />API</Button>
             </div>
           </div>
-        )}
 
-        <div className="agent-tuning-bar">
-          <div className="agent-tuning-group">
-            <small>모드:</small>
-            {SERVICE_TIER_OPTIONS.map(([val, lbl]) => (
-              <button key={val} type="button" disabled={isRunning} className={`llm-preset-chip ${serviceTier === val ? 'active' : ''}`} onClick={() => setServiceTier(val)}>
-                {lbl}
+          <div className="agent-context-strip">
+            <span><ShieldCheck size={13} />MCP {state.settings.allowMcpAgentCall ? '허용' : '격리'}</span>
+            <span><Sparkles size={13} />모듈 {enabledModules.length}</span>
+            <span>{folderName}{project ? ` · ${project.name}` : ''}</span>
+            <div className="agent-strip-toggles">
+              <button type="button" className={`agent-top-prompt-toggle ${tuningOpen ? 'active' : ''}`} onClick={() => setTuningOpen(v => !v)}>
+                세부 설정 ({tierLabel} · {effortLabel} · {tempLabel})
+                {tuningOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
               </button>
-            ))}
-          </div>
-          <div className="agent-tuning-group">
-            <small>추론:</small>
-            {REASONING_EFFORT_OPTIONS.map(([val, lbl]) => (
-              <button key={val} type="button" disabled={isRunning} className={`llm-preset-chip ${reasoningEffort === val ? 'active' : ''}`} onClick={() => setReasoningEffort(val)}>
-                {lbl}
+              <button type="button" className={`agent-top-prompt-toggle ${risuPanelOpen ? 'active' : ''}`} onClick={() => setRisuPanelOpen(v => !v)}>
+                프리셋 {activeRisuInfo ? `(${activeRisuInfo.name})` : state.settings.allowMcpAgentCall ? '(외부 잠김)' : '(미적용)'}
+                {risuPanelOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
               </button>
-            ))}
-          </div>
-          <div className="agent-tuning-group">
-            <small>온도:</small>
-            {TEMPERATURE_PRESETS.map(([val, lbl]) => (
-              <button key={lbl} type="button" disabled={isRunning} className={`llm-preset-chip ${temperature === val ? 'active' : ''}`} onClick={() => setTemperature(val)}>
-                {lbl}
+              <button type="button" className={`agent-top-prompt-toggle ${topPromptOpen ? 'active' : ''}`} onClick={() => setTopPromptOpen(v => !v)}>
+                최상단 프롬프트 {state.settings.agentSystemPrompt?.trim() ? '(ON)' : ''}
+                {topPromptOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
               </button>
-            ))}
+            </div>
           </div>
-          <Toggle
-            label="자동 생성 큐 등록·제어 허용 (기본 꺼짐 · 크레딧 보호)"
-            checked={allowQueueGeneration}
-            disabled={isRunning}
-            onChange={setAllowQueueGeneration}
-          />
-        </div>
 
-        {recentRuns.length > 0 && (
-          <div className="agent-recent-runs">
-            <small>대화·실행 기록:</small>
-            {recentRuns.slice(0, 8).map(run => (
-              <span key={run.id} className={`agent-session-pill ${activeRun?.id === run.id ? 'active' : ''}`}>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveRun(run);
-                    setMode(run.mode === 'folder' ? 'folder' : 'chat');
-                  }}
-                >
-                  {run.mode === 'chat' ? '💬 ' : '📁 '}
-                  {(run.title || run.profileName).slice(0, 22)}
-                  {' · '}
-                  {run.status === 'running' ? '진행 중' : run.status === 'completed' ? '완료' : run.status === 'interrupted' ? '절전·중단' : run.status === 'cancelled' ? '중단됨' : '오류'}
-                </button>
-                {run.status !== 'running' && (
-                  <IconButton label="이 기록 삭제" onClick={() => void deleteRun(run.id)}><X size={12} /></IconButton>
-                )}
-              </span>
-            ))}
-            {recentRuns.some(r => r.status !== 'running') && (
-              <Button variant="ghost" busy={task.busy} onClick={() => void clearFinishedRuns()}><Trash2 size={13} />기록 비우기</Button>
-            )}
-          </div>
-        )}
+          {tuningOpen && (
+            <div className="agent-tuning-bar">
+              <div className="agent-tuning-group">
+                <small>모드:</small>
+                {SERVICE_TIER_OPTIONS.map(([val, lbl]) => (
+                  <button key={val} type="button" disabled={isRunning} className={`llm-preset-chip ${serviceTier === val ? 'active' : ''}`} onClick={() => setServiceTier(val)}>
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+              <div className="agent-tuning-group">
+                <small>추론:</small>
+                {REASONING_EFFORT_OPTIONS.map(([val, lbl]) => (
+                  <button key={val} type="button" disabled={isRunning} className={`llm-preset-chip ${reasoningEffort === val ? 'active' : ''}`} onClick={() => setReasoningEffort(val)}>
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+              <div className="agent-tuning-group">
+                <small>온도:</small>
+                {TEMPERATURE_PRESETS.map(([val, lbl]) => (
+                  <button key={lbl} type="button" disabled={isRunning} className={`llm-preset-chip ${temperature === val ? 'active' : ''}`} onClick={() => setTemperature(val)}>
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+              <Toggle
+                label="자동 생성 큐 등록·제어 허용 (기본 꺼짐 · 크레딧 보호)"
+                checked={allowQueueGeneration}
+                disabled={isRunning}
+                onChange={setAllowQueueGeneration}
+              />
+            </div>
+          )}
+
+          {risuPanelOpen && (
+            <div className="agent-top-prompt-box">
+              <RisuPresetPanel compact locked={Boolean(state.settings.allowMcpAgentCall)} onChanged={() => void refreshActiveRisu()} />
+            </div>
+          )}
+
+          {topPromptOpen && (
+            <div className="agent-top-prompt-box">
+              <Field label="최상단 시스템 프롬프트 (모든 API 호출 맨 위에 최우선 전송)">
+                <textarea
+                  rows={3}
+                  value={topPromptDraft}
+                  onChange={event => { setTopPromptSaved(false); setTopPromptDraft(event.target.value); }}
+                  placeholder="모든 API 호출 최상단에 고정으로 보낼 지시문을 입력하세요."
+                />
+              </Field>
+              <div className="button-row">
+                <Button variant="primary" busy={task.busy} onClick={() => void saveTopPrompt()}><Check size={14} />저장</Button>
+                {topPromptSaved && <span className="llm-test-ok">저장됨</span>}
+              </div>
+            </div>
+          )}
 
         {mode === 'chat' ? (
           <div className="agent-chat-area">
@@ -606,6 +637,7 @@ export function AgentDialog({
             )}
           </>
         )}
+        </div>
       </div>
     )}
   </Dialog>;

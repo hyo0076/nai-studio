@@ -12,6 +12,7 @@ export function IconButton({ label, children, ...props }: ButtonHTMLAttributes<H
 
 export function Dialog({ title, subtitle, children, onClose, className = '', footer }: { title: string; subtitle?: string; children: ReactNode; onClose: () => void; className?: string; footer?: ReactNode }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const pointerDownOutside = useRef(false);
   const id = useId();
   const close = useRef(onClose); close.current = onClose;
   useEffect(() => {
@@ -20,8 +21,26 @@ export function Dialog({ title, subtitle, children, onClose, className = '', foo
     element.querySelector<HTMLElement>('[autofocus], .dialog-body input:not([type="file"]):not([type="hidden"]):not([disabled]), .dialog-body textarea:not([disabled]), .dialog-body select:not([disabled])')?.focus({ preventScroll: true });
     return () => element.close();
   }, []);
-  return <dialog ref={dialog} className={`dialog ${className}`} aria-labelledby={id} onCancel={event => { event.preventDefault(); close.current(); }} onClick={event => { if (event.target === event.currentTarget) { const rect = event.currentTarget.getBoundingClientRect(); if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) close.current(); } }}>
-    <header className="dialog-header"><div><h2 id={id}>{title}</h2>{subtitle && <p>{subtitle}</p>}</div><IconButton label="닫기" onClick={onClose}><X size={20} /></IconButton></header>
+  const isOutsideRect = (element: HTMLDialogElement, clientX: number, clientY: number) => {
+    const rect = element.getBoundingClientRect();
+    return clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom;
+  };
+  return <dialog
+    ref={dialog}
+    className={`dialog ${className}`}
+    aria-labelledby={id}
+    onCancel={event => { event.preventDefault(); close.current(); }}
+    onPointerDown={event => {
+      pointerDownOutside.current = event.target === event.currentTarget && isOutsideRect(event.currentTarget, event.clientX, event.clientY);
+    }}
+    onClick={event => {
+      if (pointerDownOutside.current && event.target === event.currentTarget && isOutsideRect(event.currentTarget, event.clientX, event.clientY)) {
+        close.current();
+      }
+      pointerDownOutside.current = false;
+    }}
+  >
+    <header className="dialog-header"><div><h2 id={id}>{title}</h2>{subtitle && <p>{subtitle}</p>}</div><IconButton label="닫기" onClick={onClose}><X size={18} /></IconButton></header>
     <div className="dialog-body">{children}</div>
     {footer && <footer className="dialog-footer">{footer}</footer>}
   </dialog>;
