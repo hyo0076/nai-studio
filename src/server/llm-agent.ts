@@ -587,7 +587,7 @@ function buildAgentTools(studio: Studio, allowQueueGeneration: boolean, mode: 'c
   const tools: ToolDef[] = [
     {
       name: 'apply_character_plan',
-      description: '캐릭터 디자인(최초 설계 시 필수, 이미 design이 있으면 생략 가능)과 요청된 프리셋(부분 수정·커스텀 프리셋 추가·불필요한 프리셋 비활성화 모두 가능)을 저장',
+      description: '캐릭터 디자인(최초 설계 시 필수, 이미 design이 있으면 생략 가능)과 요청된 프리셋(부분 수정·커스텀 프리셋 추가·불필요한 프리셋 비활성화 가능)을 저장. 다른 의상·특수 장면 등 공통 외형과 충돌하는 프리셋은 presets[].detachCharacterDesign: true로 설정해 공통 캐릭터 디자인에서 분리 가능',
       parameters: inlineToolSchema(agentPlanSchema),
     },
     {

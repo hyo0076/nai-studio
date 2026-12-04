@@ -72,6 +72,13 @@ export class Store {
           nextContent = nextContent.replace(ageSentence, '');
           dirty = true;
         }
+        if (!nextContent.includes('detachCharacterDesign') && nextContent.includes('Distinguish stable eye structure from gaze, eyelid opening, brows and tears.')) {
+          nextContent = nextContent.replace(
+            'Distinguish stable eye structure from gaze, eyelid opening, brows and tears.',
+            'Distinguish stable eye structure from gaze, eyelid opening, brows and tears. For any preset that needs a different outfit, undressed/NSFW state, multi-character scene, or standalone prompt that would clash with the shared character outfit/tags, set presets[].detachCharacterDesign to true and write the complete standalone tags/prose in that preset (global studio style/quality/background still apply).',
+          );
+          dirty = true;
+        }
         if (nextDesc === 'AI가 시트를 읽고 외형·눈·감정 프리셋을 설계할 때 따르는 핵심 내장 지침입니다. 직접 수정하거나 기본값으로 복원할 수 있습니다.') {
           nextDesc = def.description;
           dirty = true;

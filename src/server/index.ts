@@ -259,6 +259,7 @@ export async function runAutomation(studio:Studio,tool:string,args:unknown,llmAg
     case 'get_design_brief':{const proj=studio.project(z.object({projectId:name}).strict().parse(args).projectId);const st=studio.resolveProjectStyle(proj);return buildDesignBrief(proj,studio.resolveProjectSettings(proj),studio.store.list<GuideModule>('modules'),st?{id:st.id,name:st.name}:null);}
     case 'create_character':{const spec=projectCreateSchema.parse(args);validateAgentTags(spec.characterTags??'');validateAgentTags(spec.negativeTags??'');validateAgentTags(spec.characterNaturalLanguage??'');return studio.createProject(spec);}
     case 'apply_character_plan':{const plan=agentPlanSchema.parse(args);const project=studio.saveAgentPlan(plan);return {...project,promptReview:inspectPromptPlan(plan,studio.resolveProjectSettings(project)),tagVerificationNote:'형식 검사 결과이며 태그의 학습 여부·그림 품질을 보증하지 않습니다. 불확실한 태그는 lookup_prompt_tags로 확인하세요.'};}
+    case 'delete_presets':{const spec=z.object({projectId:name,all:z.boolean().optional(),presetIds:z.array(name).min(1).max(1000).optional()}).strict().parse(args);return studio.deletePresets(spec.projectId,{all:spec.all,presetIds:spec.presetIds});}
     case 'set_preset_seed':return studio.setPresetSeed(args);
     case 'update_style_prompts':return studio.updateStylePromptsByAgent(args);
     case 'list_modules':z.object({}).strict().parse(args);return {modules:studio.listEnabledModules(),note:'현재 ON(활성) 상태인 모듈 목록입니다. 필요한 모듈의 본문은 read_module(moduleId)로 읽어 참고하세요. OFF 모듈은 숨겨져 있으며 읽을 수 없습니다.'};
