@@ -5,11 +5,12 @@ import { api } from './api';
 import type { RequestGenerateFn } from './App';
 import { Button, Dialog, EmptyState, ErrorNotice, useTask } from './components';
 
-export function ReviewWorldcupModal({ project, assets, initialRejectedIds, onSyncRejected, onRequestGenerate, onClose, refresh }: {
+export function ReviewWorldcupModal({ project, assets, initialRejectedIds, onSyncRejected, onMarkAssetSeen, onRequestGenerate, onClose, refresh }: {
   project: Project;
   assets: Asset[];
   initialRejectedIds: string[];
   onSyncRejected: (presetIds: string[]) => void;
+  onMarkAssetSeen?: (assetId: string) => void;
   onRequestGenerate: RequestGenerateFn;
   onClose: () => void;
   refresh: () => Promise<void>;
@@ -33,6 +34,9 @@ export function ReviewWorldcupModal({ project, assets, initialRejectedIds, onSyn
   }, [items.length, index]);
 
   const current = items[index];
+  useEffect(() => {
+    if (current?.asset.id) onMarkAssetSeen?.(current.asset.id);
+  }, [current?.asset.id, onMarkAssetSeen]);
   const prevPresetItem = useMemo(() => {
     for (let i = index - 1; i >= 0; i--) {
       const candidate = items[i];
