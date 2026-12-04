@@ -27,6 +27,7 @@ export interface Preset {
   id: string; key: string; label: string; prompt: string; negativePrompt: string; enabled: boolean;
   resultAssetId: string | null; revision: number; suppressed: boolean; interpretation?: string; naturalLanguage?: string;
   framing?: string; background?: string; width?: number | null; height?: number | null; seed?: number | null;
+  detachCharacterDesign?: boolean;
 }
 export interface Project {
   id: string; name: string; exportName: string; sheet: string; characterTags: string; negativeTags: string; characterNaturalLanguage?: string;

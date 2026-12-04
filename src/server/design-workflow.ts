@@ -204,7 +204,7 @@ export function buildDesignBrief(project: Project, settings: Settings, modules?:
     appliedStylePreset: appliedStylePreset ?? null,
     lockedSettings: settings, existingDesign: project.design ?? null,
     existingCharacterTags: project.characterTags, existingCharacterNaturalLanguage: project.characterNaturalLanguage ?? '', existingNegativeTags: project.negativeTags,
-    requiredPresets: project.presets.filter(p => p.enabled).map(p => ({ key: p.key, label: p.label, existingPrompt: p.prompt, existingFraming: p.framing ?? '', existingBackground: p.background ?? '', existingWidth: p.width ?? null, existingHeight: p.height ?? null, existingSeed: p.seed ?? null, existingNaturalLanguage: p.naturalLanguage ?? '', existingInterpretation: p.interpretation ?? null, hasImage: !!p.resultAssetId })),
+    requiredPresets: project.presets.filter(p => p.enabled).map(p => ({ key: p.key, label: p.label, existingPrompt: p.prompt, existingFraming: p.framing ?? '', existingBackground: p.background ?? '', existingWidth: p.width ?? null, existingHeight: p.height ?? null, existingSeed: p.seed ?? null, existingNaturalLanguage: p.naturalLanguage ?? '', existingInterpretation: p.interpretation ?? null, detachCharacterDesign: Boolean(p.detachCharacterDesign), hasImage: !!p.resultAssetId })),
     disabledPresets: project.presets.filter(p => !p.enabled).map(p => ({ key: p.key, label: p.label })),
     instructions, availableModules, promptPolicy: promptWritingPolicy(settings.model), request: makeDesignRequest(project, settings),
     planShape: {

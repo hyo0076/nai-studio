@@ -98,7 +98,7 @@ export function App() {
   const [confirmClearPresets, setConfirmClearPresets] = useState(false);
   useEffect(() => { setConfirmClearPresets(false); }, [selectedProjectId]);
   const openRollback = (tab: RollbackTab) => { setRollbackTab(tab); setModal('rollback'); };
-  const prepared = (item: Project) => item.characterTags.trim() ? item.presets.filter(slot => slot.enabled && !slot.resultAssetId && !slot.suppressed && slot.prompt.trim()) : [];
+  const prepared = (item: Project) => item.presets.filter(slot => slot.enabled && !slot.resultAssetId && !slot.suppressed && slot.prompt.trim() && (slot.detachCharacterDesign || item.characterTags.trim()));
   const preparedCount = project ? prepared(project).length : 0;
   const activeRefCount = project?.references.filter(r => r.enabled).length ?? 0;
   const folderProjects = state?.projects.filter(item => (item.folderId ?? null) === selectedFolderId) ?? [];

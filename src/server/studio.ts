@@ -24,10 +24,11 @@ export function composePrompt(settings: Settings, project: Project, preset: Pres
       : settings.background === 'ai'
         ? (preset.background?.trim() ?? '')
         : 'white background';
-  const tags = joinPrompt(settings.stylePrompt, settings.qualityPrompt, settings.addQualityTags ? 'best quality, amazing quality, very aesthetic' : '', project.characterTags, preset.prompt, framing, background);
-  const descriptions = settings.model.startsWith('v5') ? [project.characterNaturalLanguage ?? '', preset.naturalLanguage ?? ''].filter(part => part.trim().length > 0) : [];
+  const detached = Boolean(preset.detachCharacterDesign);
+  const tags = joinPrompt(settings.stylePrompt, settings.qualityPrompt, settings.addQualityTags ? 'best quality, amazing quality, very aesthetic' : '', detached ? '' : project.characterTags, preset.prompt, framing, background);
+  const descriptions = settings.model.startsWith('v5') ? [detached ? '' : (project.characterNaturalLanguage ?? ''), preset.naturalLanguage ?? ''].filter(part => part.trim().length > 0) : [];
   const prompt = descriptions.length ? [tags, ...descriptions, settings.suffixPrompt].filter(part => part.length > 0).join('\n\n') : joinPrompt(tags, settings.suffixPrompt);
-  return { prompt, negativePrompt: joinPrompt(settings.negativePrompt, project.negativeTags, preset.negativePrompt) };
+  return { prompt, negativePrompt: joinPrompt(settings.negativePrompt, detached ? '' : project.negativeTags, preset.negativePrompt) };
 }
 function makePreset(key: string, label: string, prompt: string): Preset { return { id: id(), key, label, prompt, negativePrompt: '', enabled: true, resultAssetId: null, revision: 1, suppressed: false }; }
 type Dependencies = { generate?: typeof generateImage; subscription?: typeof fetchSubscription; startWorker?: boolean };
@@ -533,7 +534,7 @@ export class Studio {
         if (!preset.enabled || (data.presetIds && !data.presetIds.includes(preset.id))) continue;
         if (!data.force && (preset.resultAssetId || preset.suppressed)) continue;
         if (active.some(j => j.projectId === p.id && j.presetId === preset.id)) continue;
-        if (!p.characterTags.trim()) throw new StudioError(`${p.name}: 캐릭터 외형 태그가 비어 있습니다. 시트로 디자인을 설계하거나 외형 태그를 직접 작성하세요.`);
+        if (!preset.detachCharacterDesign && !p.characterTags.trim()) throw new StudioError(`${p.name}: 캐릭터 외형 태그가 비어 있습니다. 시트로 디자인을 설계하거나 외형 태그를 직접 작성하세요.`);
         if (!preset.prompt.trim()) throw new StudioError(`${p.name} · ${preset.label}: 감정 프리셋이 아직 비어 있습니다. 캐릭터에 맞는 표정·행동을 설계하거나 직접 작성하세요.`);
         candidates.push({ p,preset,refs,projectSettings });
       }

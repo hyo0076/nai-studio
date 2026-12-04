@@ -296,3 +296,37 @@ test('manual natural-language fields remain editable and invalidate a plan read 
   assert.equal(studio.enqueue({ projectIds: [project.id], presetIds: [preset.id] }).queued, 1);
   assert.ok(store.list<Job>('jobs')[0]!.prompt.includes(edited.presets[0]!.naturalLanguage!));
 });
+
+test('detached preset omits shared character tags, natural language, and character negatives while preserving studio style', async t => {
+  const { studio, store } = await harness(t);
+  studio.saveSettings({ model: 'v5-full', stylePrompt: 'my-style', qualityPrompt: 'my-quality', negativePrompt: 'global-neg' });
+  const project = studio.createProject({
+    name: '독립 테스트',
+    characterTags: '1girl, black jacket, white shirt',
+    characterNaturalLanguage: 'Her dark uniform jacket hangs cleanly.',
+    negativeTags: 'char-neg',
+  });
+  const preset = studio.updatePreset(project.id, project.presets[0]!.id, {
+    prompt: '1girl, swimsuit, beach',
+    naturalLanguage: 'She stands barefoot on warm sand.',
+    negativePrompt: 'preset-neg',
+    detachCharacterDesign: true,
+  });
+  const composed = composePrompt(store.settings, studio.project(project.id), preset);
+  assert.ok(composed.prompt.includes('my-style'));
+  assert.ok(composed.prompt.includes('1girl, swimsuit, beach'));
+  assert.ok(composed.prompt.includes('She stands barefoot on warm sand.'));
+  assert.ok(!composed.prompt.includes('black jacket'));
+  assert.ok(!composed.prompt.includes('dark uniform jacket'));
+  assert.ok(composed.negativePrompt.includes('global-neg'));
+  assert.ok(composed.negativePrompt.includes('preset-neg'));
+  assert.ok(!composed.negativePrompt.includes('char-neg'));
+
+  // Detached preset can also queue even when characterTags is completely empty
+  const emptyChar = studio.createProject({ name: '빈 캐릭터', characterTags: '' });
+  const detachedOnly = studio.updatePreset(emptyChar.id, emptyChar.presets[0]!.id, {
+    prompt: '1girl, sunset',
+    detachCharacterDesign: true,
+  });
+  assert.equal(studio.enqueue({ projectIds: [emptyChar.id], presetIds: [detachedOnly.id] }).queued, 1);
+});
