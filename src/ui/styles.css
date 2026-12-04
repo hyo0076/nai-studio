@@ -838,6 +838,9 @@ details[open] > summary { color: var(--color-ink); }
 .agent-dialog-wide .agent-chat-area { flex: 1; min-height: 0; }
 .agent-dialog-wide .agent-chat-thread { min-height: 310px; max-height: 48vh; flex: 1; }
 .risu-preset-item.locked { opacity: 0.62; }
+.risu-controller-toggle { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px; border: 0; background: transparent; padding: 2px 0; cursor: pointer; font-size: var(--text-sm); color: var(--color-ink); text-align: left; }
+.risu-controller-toggle > span { display: inline-flex; align-items: center; gap: 6px; }
+.risu-controller-toggle:hover { color: var(--color-accent); }
 @media (max-width: 760px) {
   .agent-workspace { grid-template-columns: 1fr; }
   .agent-sidebar { max-height: 180px; }

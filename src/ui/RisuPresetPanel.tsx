@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Eye, FileUp, LockKeyhole, Plus, SlidersHorizontal, Trash2 } from 'lucide-react';
+import { Check, ChevronDown, ChevronUp, FileUp, LockKeyhole, SlidersHorizontal, Trash2 } from 'lucide-react';
 import type { RisuPromptPresetSummary, RisuToggleControl } from '../shared/types';
 import { api, errorMessage } from './api';
 import { Button, ErrorNotice, Field, IconButton, Toggle, useTask } from './components';
@@ -33,10 +33,7 @@ function groupControls(controls: RisuToggleControl[]): ControlSection[] {
 export function RisuPresetPanel({ compact = false, locked = false, onChanged }: { compact?: boolean; locked?: boolean; onChanged?: () => void }) {
   const [presets, setPresets] = useState<RisuPromptPresetSummary[]>([]);
   const [selectedId, setSelectedId] = useState<string>('');
-  const [preview, setPreview] = useState<{ rendered: string; activeBlockCount: number; totalBlockCount: number; charCount: number } | null>(null);
-  const [showPreview, setShowPreview] = useState(false);
-  const [customKey, setCustomKey] = useState('');
-  const [customVal, setCustomVal] = useState('');
+  const [controllerOpen, setControllerOpen] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const task = useTask();
 
@@ -57,19 +54,7 @@ export function RisuPresetPanel({ compact = false, locked = false, onChanged }: 
 
   const selected = useMemo(() => presets.find(p => p.id === selectedId) ?? null, [presets, selectedId]);
   const sections = useMemo(() => (selected ? groupControls(selected.controls) : []), [selected]);
-
-  const loadPreview = async (presetId: string) => {
-    try {
-      setPreview(await api(`/api/llm/risu-presets/${presetId}/preview`));
-    } catch (error) {
-      task.setError(errorMessage(error));
-    }
-  };
-
-  useEffect(() => {
-    if (selected && showPreview) void loadPreview(selected.id);
-    else if (!selected) setPreview(null);
-  }, [selected?.id, selected?.updatedAt, showPreview]);
+  const controlCount = useMemo(() => (selected ? selected.controls.filter(c => 'key' in c).length : 0), [selected]);
 
   const handleImport = async (file: File) => {
     await task.run(async () => {
@@ -90,7 +75,6 @@ export function RisuPresetPanel({ compact = false, locked = false, onChanged }: 
         variables: { [varKey]: value },
       });
       setPresets(prev => prev.map(p => p.id === updated.id ? updated : p));
-      if (showPreview) void loadPreview(updated.id);
       onChanged?.();
     } catch (error) {
       task.setError(errorMessage(error));
@@ -113,28 +97,6 @@ export function RisuPresetPanel({ compact = false, locked = false, onChanged }: 
       onChanged?.();
     });
   };
-
-  const addCustomVariable = async (event: React.FormEvent) => {
-    event.preventDefault();
-    if (!selected || !customKey.trim()) return;
-    await updateVariable(customKey.trim(), customVal);
-    setCustomKey('');
-    setCustomVal('');
-  };
-
-  const knownToggleKeys = useMemo(() => {
-    const s = new Set<string>();
-    if (!selected) return s;
-    for (const c of selected.controls) {
-      if ('key' in c) s.add(`toggle_${c.key}`);
-    }
-    return s;
-  }, [selected]);
-
-  const extraVariables = useMemo(() => {
-    if (!selected) return [];
-    return Object.entries(selected.variables).filter(([k]) => !knownToggleKeys.has(k));
-  }, [selected, knownToggleKeys]);
 
   return <section className={`form-section risu-preset-section ${compact ? 'compact' : ''}`}>
     <div className="section-heading">
@@ -204,103 +166,75 @@ export function RisuPresetPanel({ compact = false, locked = false, onChanged }: 
 
     {selected && (!locked || selected.builtin) && (
       <div className="risu-controller-box">
-        <div className="risu-controller-head">
-          <span><SlidersHorizontal size={14} /><strong>{selected.name}</strong> 변수·토글 컨트롤러</span>
-          <Button variant="ghost" onClick={() => {
-            const next = !showPreview;
-            setShowPreview(next);
-            if (next) void loadPreview(selected.id);
-          }}>
-            <Eye size={14} />{showPreview ? '미리보기 닫기' : '렌더링 결과 미리보기'}
-          </Button>
-        </div>
+        <button
+          type="button"
+          className="risu-controller-toggle"
+          aria-expanded={controllerOpen}
+          onClick={() => setControllerOpen(v => !v)}
+        >
+          <span><SlidersHorizontal size={14} /><strong>{selected.name}</strong> 변수·토글 컨트롤러 ({controlCount}개)</span>
+          {controllerOpen ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+        </button>
 
-        {showPreview && preview && (
-          <div className="risu-preview-box">
-            <div className="risu-preview-meta">
-              <span>활성 블록 <strong>{preview.activeBlockCount}</strong> / {preview.totalBlockCount}개</span>
-              <span>총 {preview.charCount.toLocaleString()}자 (약 {Math.round(preview.charCount / 2.5).toLocaleString()} 토큰)</span>
-            </div>
-            <pre>{preview.rendered || '(활성화된 프롬프트 본문이 비어 있어요. 토글을 켜 보세요!)'}</pre>
-          </div>
-        )}
-
-        <div className="risu-sections">
-          {sections.map((sec, sIdx) => {
-            const content = (
-              <div className="risu-controls-grid">
-                {sec.items.map((ctrl, idx) => {
-                  if (ctrl.kind === 'divider') {
-                    return <div key={`div-${idx}`} className="risu-divider">{ctrl.label}</div>;
-                  }
-                  const varKey = `toggle_${ctrl.key}`;
-                  const curVal = selected.variables[varKey] ?? (ctrl.kind === 'text' ? '' : '0');
-                  if (ctrl.kind === 'boolean') {
-                    return (
-                      <Toggle
-                        key={ctrl.key}
-                        label={ctrl.label}
-                        checked={curVal === '1' || curVal === 'true'}
-                        onChange={checked => void updateVariable(varKey, checked ? '1' : '0')}
-                      />
-                    );
-                  }
-                  if (ctrl.kind === 'select') {
+        {controllerOpen && (sections.length === 0 ? (
+          <p className="field-hint" style={{ margin: 0 }}>이 프리셋에는 조절 가능한 변수·토글 컨트롤이 없어요.</p>
+        ) : (
+          <div className="risu-sections">
+            {sections.map((sec, sIdx) => {
+              const content = (
+                <div className="risu-controls-grid">
+                  {sec.items.map((ctrl, idx) => {
+                    if (ctrl.kind === 'divider') {
+                      return <div key={`div-${idx}`} className="risu-divider">{ctrl.label}</div>;
+                    }
+                    const varKey = `toggle_${ctrl.key}`;
+                    const curVal = selected.variables[varKey] ?? (ctrl.kind === 'text' ? '' : '0');
+                    if (ctrl.kind === 'boolean') {
+                      return (
+                        <Toggle
+                          key={ctrl.key}
+                          label={ctrl.label}
+                          checked={curVal === '1' || curVal === 'true'}
+                          onChange={checked => void updateVariable(varKey, checked ? '1' : '0')}
+                        />
+                      );
+                    }
+                    if (ctrl.kind === 'select') {
+                      return (
+                        <Field key={ctrl.key} label={ctrl.label}>
+                          <select value={curVal} onChange={event => void updateVariable(varKey, event.target.value)}>
+                            {ctrl.options.map((opt, optIdx) => (
+                              <option key={`${ctrl.key}-${optIdx}`} value={String(optIdx)}>{opt}</option>
+                            ))}
+                          </select>
+                        </Field>
+                      );
+                    }
                     return (
                       <Field key={ctrl.key} label={ctrl.label}>
-                        <select value={curVal} onChange={event => void updateVariable(varKey, event.target.value)}>
-                          {ctrl.options.map((opt, optIdx) => (
-                            <option key={`${ctrl.key}-${optIdx}`} value={String(optIdx)}>{opt}</option>
-                          ))}
-                        </select>
+                        <input
+                          value={curVal}
+                          onChange={event => setPresets(prev => prev.map(p => p.id === selected.id ? { ...p, variables: { ...p.variables, [varKey]: event.target.value } } : p))}
+                          onBlur={event => void updateVariable(varKey, event.target.value)}
+                          placeholder={ctrl.label}
+                        />
                       </Field>
                     );
-                  }
-                  return (
-                    <Field key={ctrl.key} label={ctrl.label}>
-                      <input
-                        value={curVal}
-                        onChange={event => setPresets(prev => prev.map(p => p.id === selected.id ? { ...p, variables: { ...p.variables, [varKey]: event.target.value } } : p))}
-                        onBlur={event => void updateVariable(varKey, event.target.value)}
-                        placeholder={ctrl.label}
-                      />
-                    </Field>
-                  );
-                })}
-              </div>
-            );
-            if (sec.title) {
-              return (
-                <details key={`sec-${sIdx}`} className="risu-group" open={sIdx <= 1}>
-                  <summary>{sec.title}</summary>
-                  {content}
-                </details>
+                  })}
+                </div>
               );
-            }
-            return <div key={`sec-${sIdx}`} className="risu-ungrouped">{content}</div>;
-          })}
-        </div>
-
-        <details className="risu-group">
-          <summary>추가 변수 직접 설정 ({extraVariables.length}개)</summary>
-          <div className="risu-extra-vars">
-            {extraVariables.map(([k, v]) => (
-              <div key={k} className="risu-extra-var-row">
-                <code>{k}</code>
-                <input
-                  value={v}
-                  onChange={event => setPresets(prev => prev.map(p => p.id === selected.id ? { ...p, variables: { ...p.variables, [k]: event.target.value } } : p))}
-                  onBlur={event => void updateVariable(k, event.target.value)}
-                />
-              </div>
-            ))}
-            <form className="risu-extra-var-add" onSubmit={event => void addCustomVariable(event)}>
-              <input value={customKey} onChange={e => setCustomKey(e.target.value)} placeholder="변수 키 (예: toggle_gemini)" spellCheck={false} />
-              <input value={customVal} onChange={e => setCustomVal(e.target.value)} placeholder="값 (예: 1)" spellCheck={false} />
-              <Button type="submit" disabled={!customKey.trim()}><Plus size={14} />추가</Button>
-            </form>
+              if (sec.title) {
+                return (
+                  <details key={`sec-${sIdx}`} className="risu-group" open={sIdx <= 1}>
+                    <summary>{sec.title}</summary>
+                    {content}
+                  </details>
+                );
+              }
+              return <div key={`sec-${sIdx}`} className="risu-ungrouped">{content}</div>;
+            })}
           </div>
-        </details>
+        ))}
       </div>
     )}
   </section>;
