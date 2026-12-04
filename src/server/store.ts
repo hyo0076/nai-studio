@@ -49,6 +49,10 @@ export class Store {
       CREATE TABLE IF NOT EXISTS risu_presets (id TEXT PRIMARY KEY, value TEXT NOT NULL);`);
     if (!this.meta('settings')) this.setMeta('settings', DEFAULT_SETTINGS);
     if (this.meta('paused') === undefined) this.setMeta('paused', true);
+    if (!this.meta<boolean>('removedObsoleteTagGuideModuleV1')) {
+      this.remove('modules', 'builtin-tag-guide');
+      this.setMeta('removedObsoleteTagGuideModuleV1', true);
+    }
     for (const def of DEFAULT_GUIDE_MODULES) {
       const existing = this.get<GuideModule>('modules', def.id);
       if (!existing) {

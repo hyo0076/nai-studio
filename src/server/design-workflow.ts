@@ -100,7 +100,6 @@ export function makeDesignRequest(project: Project, settings: Settings) {
 }
 
 export const BUILTIN_WORKFLOW_MODULE_ID = 'builtin-design-workflow';
-export const BUILTIN_TAG_GUIDE_MODULE_ID = 'builtin-tag-guide';
 export const BUILTIN_DANBOORU_OFFLINE_MODULE_ID = 'builtin-danbooru-offline';
 export const BUILTIN_E621_FURRY_MODULE_ID = 'builtin-e621-furry';
 
@@ -110,18 +109,6 @@ export const DEFAULT_GUIDE_MODULES: Omit<GuideModule, 'createdAt' | 'updatedAt'>
     name: '기본 캐릭터 디자인 지침',
     description: 'AI가 시트를 읽고 외형·눈·감정 프리셋을 설계할 때 따르는 핵심 내장 지침입니다. 직접 수정하거나 기본값으로 복원할 수 있습니다.',
     content: DESIGN_WORKFLOW,
-    enabled: true,
-    builtin: true,
-  },
-  {
-    id: BUILTIN_TAG_GUIDE_MODULE_ID,
-    name: '태그·눈매·표현 작성 가이드',
-    description: '눈매(tareme/tsurime/sanpaku), 가중치 문법({tag}, 1.2::tag::), V5 자연어 보완 원칙 등 실전 프롬프트 작성 요약입니다.',
-    content: `Tag & Expression Writing Tips:
-- Eye structure vs expression: Distinguish fixed anatomy (tareme, tsurime, sanpaku, eye color) from per-emotion gaze/eyelids (looking down, half-closed eyes, wide-eyed, constricted pupils).
-- Weighting syntax: Use NAI syntax {tag}, [tag], or closed numeric spans like 1.2::tag::. Never use Stable Diffusion (tag:1.2) syntax.
-- Avoid fake tags: Keep tag fields strictly concise lowercase NAI/Danbooru tags separated by ", ". Put nuanced spatial/pose relationships into V5 naturalLanguage instead of inventing English-sentence tags.
-- Character UC: Put specifically unwanted features (e.g., glasses, sagging breasts) in negativeTags rather than inventing fake "no-X" tags.`,
     enabled: true,
     builtin: true,
   },
