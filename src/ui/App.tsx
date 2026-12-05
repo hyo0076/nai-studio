@@ -16,6 +16,7 @@ import { ReviewWorldcupModal } from './ReviewWorldcupModal';
 import { isSkipReferenceAnlasConfirm, ReferenceAnlasConfirmDialog, ReferenceDialog, setSkipReferenceAnlasConfirm } from './ReferenceDialog';
 import { RollbackDialog, type RollbackTab } from './RollbackDialog';
 import { AgentDialog } from './AgentDialog';
+import { ExternalImageDialog } from './ExternalImageDialog';
 import { applyThemeToDocument, getInitialTheme, type ThemeId } from './ThemePicker';
 
 type Modal = 'new-project' | 'import' | 'export' | 'settings' | 'modules' | 'llm' | 'accounts' | 'integration' | 'queue' | 'new-preset' | 'worldcup' | 'references' | 'rollback' | 'agent' | null;
@@ -31,6 +32,7 @@ export function App() {
   const [exportFolder, setExportFolder] = useState(false);
   const [selectedPresetId, setSelectedPresetId] = useState<string>(''); const [selectedAssets, setSelectedAssets] = useState<Set<string>>(new Set());
   const [selectedPresetIds, setSelectedPresetIds] = useState<string[]>([]);
+  const [externalGenPresetIds, setExternalGenPresetIds] = useState<string[] | null>(null);
   const [syncedPresetIds, setSyncedPresetIds] = useState<string[] | null>(null);
   const [tileSize, setTileSize] = useState<'sm' | 'md' | 'lg'>(() => { const saved = localStorage.getItem('nai-studio-tile-size'); return saved === 'sm' || saved === 'lg' ? saved : 'md'; });
   const [theme, setTheme] = useState<ThemeId>(getInitialTheme);
@@ -259,7 +261,7 @@ export function App() {
           </div>
 
           <div className="asset-toolbar"><div className="asset-view-tabs" role="tablist" aria-label="에셋 상태">{([['all', '전체', project.presets.length], ['ready', '완성', readyCount], ['empty', '미생성', project.presets.length - readyCount], ['new', '알림', newCount]] as const).map(([value, label, count]) => <button role="tab" aria-selected={filter === value} className={filter === value ? 'active' : ''} onClick={() => setFilter(value)} key={value}>{label}<span>{count}</span></button>)}</div><div className="asset-toolbar-actions"><div className="size-switcher" role="group" aria-label="타일 크기">{([['sm', 'S'], ['md', 'M'], ['lg', 'L']] as const).map(([val, lbl]) => <button type="button" key={val} className={tileSize === val ? 'active' : ''} aria-pressed={tileSize === val} onClick={() => setTileSize(val)}>{lbl}</button>)}</div><Button variant="ghost" disabled={unseenAssetIds.size === 0} onClick={markAllAssetsSeen} title="모든 새 이미지 알림 점을 한 번에 해제해요"><BellOff size={15} /><span>알림 모두 끄기{unseenAssetIds.size > 0 ? ` (${unseenAssetIds.size})` : ''}</span></Button><Button variant="ghost" disabled={!readyCount} onClick={() => setModal('worldcup')}><Trophy size={15} /><span>검수 월드컵</span></Button><Button variant="ghost" onClick={() => setModal('new-preset')}><Plus size={15} /><span>프리셋 추가</span></Button>{project.presets.length > 0 && (!confirmClearPresets ? <Button variant="ghost" disabled={task.busy} onClick={() => setConfirmClearPresets(true)}><Trash2 size={15} /><span>프리셋 전체 삭제</span></Button> : <><Button variant="danger" busy={task.busy} onClick={() => void task.run(async () => { await api(`/api/projects/${project.id}/presets/delete`, 'POST', { all: true }); setConfirmClearPresets(false); setSelectedPresetId(''); setSelectedPresetIds([]); })}><Trash2 size={15} /><span>정말 {project.presets.length}개 전체 삭제</span></Button><IconButton label="전체 삭제 취소" onClick={() => setConfirmClearPresets(false)}><X size={15} /></IconButton></>)}<IconButton label={inspectorOpen ? '편집 패널 닫기' : '편집 패널 열기'} onClick={() => setInspectorOpen(value => !value)}>{inspectorOpen ? <PanelRightClose size={18} /> : <PanelRightOpen size={18} />}</IconButton></div></div>
-          {displayedPresets.length ? <AssetBoard key={project.id} project={project} presets={displayedPresets} state={state} inspectedId={selectedPresetId} tileSize={tileSize} unseenAssetIds={unseenAssetIds} onMarkAssetSeen={markAssetSeen} syncedPresetIds={syncedPresetIds} onPresetSelectionChange={setSelectedPresetIds} onRequestGenerate={requestGenerate} refresh={refresh} onInspect={id => { setSelectedPresetId(id); setInspectorOpen(true); setDesignFocus(0); }} onEdit={asset => setEditingAsset(asset)} onExport={ids => { setSelectedAssets(new Set(ids)); setExportFolder(false); setModal('export'); }} onAssetSelectionChange={ids => setSelectedAssets(new Set(ids))} /> : <EmptyState icon={<Images size={30} />} title={filter === 'ready' ? '완성된 에셋이 아직 없어요' : filter === 'empty' ? '모든 프리셋에 이미지가 있어요' : filter === 'new' ? '확인하지 않은 새 이미지가 없어요' : '감정 프리셋을 추가하세요'} action={<Button onClick={() => filter !== 'all' ? setFilter('all') : setModal('new-preset')}>{filter !== 'all' ? '전체 보기' : '프리셋 추가'}</Button>} />}
+          {displayedPresets.length ? <AssetBoard key={project.id} project={project} presets={displayedPresets} state={state} inspectedId={selectedPresetId} tileSize={tileSize} unseenAssetIds={unseenAssetIds} onMarkAssetSeen={markAssetSeen} syncedPresetIds={syncedPresetIds} onPresetSelectionChange={setSelectedPresetIds} onRequestGenerate={requestGenerate} onOpenExternalGenerate={ids => setExternalGenPresetIds(ids)} refresh={refresh} onInspect={id => { setSelectedPresetId(id); setInspectorOpen(true); setDesignFocus(0); }} onEdit={asset => setEditingAsset(asset)} onExport={ids => { setSelectedAssets(new Set(ids)); setExportFolder(false); setModal('export'); }} onAssetSelectionChange={ids => setSelectedAssets(new Set(ids))} /> : <EmptyState icon={<Images size={30} />} title={filter === 'ready' ? '완성된 에셋이 아직 없어요' : filter === 'empty' ? '모든 프리셋에 이미지가 있어요' : filter === 'new' ? '확인하지 않은 새 이미지가 없어요' : '감정 프리셋을 추가하세요'} action={<Button onClick={() => filter !== 'all' ? setFilter('all') : setModal('new-preset')}>{filter !== 'all' ? '전체 보기' : '프리셋 추가'}</Button>} />}
         </> : <div className="welcome folder-welcome"><div className="welcome-title"><span className="welcome-line" /><h1>{folderName}</h1><p>이 폴더에 아직 캐릭터가 없어요.<br />새 캐릭터를 만들거나 파일을 가져오세요.</p></div><div className="welcome-actions"><Button variant="primary" onClick={() => setModal('import')}><FolderInput size={17} />이 폴더로 가져오기</Button><Button onClick={() => setModal('new-project')}><Plus size={17} />캐릭터 만들기</Button></div></div>}
       </div>
       <footer className="workspace-bottom-bar">
@@ -280,7 +282,7 @@ export function App() {
       </footer>
       {runningJob && <button className="queue-dock" onClick={() => setModal('queue')}><span className="queue-dock-icon">{state.paused ? <Pause size={17} /> : <LoaderCircle size={17} className="spin" />}</span><span className="grow"><strong>{state.paused ? '생성을 잠시 멈췄어요' : `${runningJob.projectName} · ${runningJob.presetLabel}`}</strong><small>{state.paused ? '대기열에서 이어서 생성할 수 있어요.' : `${jobLabels[runningJob.status]} · 남은 작업 ${activeJobs.length}개`}</small></span><span>대기열 보기</span><ChevronRight size={16} /></button>}
     </main>
-    {project && inspectorOpen && <><button className="inspector-backdrop" aria-label="편집 패널 닫기" onClick={() => setInspectorOpen(false)} /><Inspector designFocus={designFocus} project={project} preset={preset} state={state} refresh={refresh} onRequestGenerate={requestGenerate} onOpenReferences={() => setModal('references')} onOpenRollback={openRollback} onEdit={asset => setEditingAsset(asset)} onPresetDeleted={() => setSelectedPresetId('')} onClose={() => setInspectorOpen(false)} /></>}
+    {project && inspectorOpen && <><button className="inspector-backdrop" aria-label="편집 패널 닫기" onClick={() => setInspectorOpen(false)} /><Inspector designFocus={designFocus} project={project} preset={preset} state={state} refresh={refresh} onRequestGenerate={requestGenerate} onOpenExternalGenerate={ids => setExternalGenPresetIds(ids)} onOpenReferences={() => setModal('references')} onOpenRollback={openRollback} onEdit={asset => setEditingAsset(asset)} onPresetDeleted={() => setSelectedPresetId('')} onClose={() => setInspectorOpen(false)} /></>}
     {modal === 'new-project' && <NewProjectDialog folders={state.folders ?? []} defaultFolderId={selectedFolderId ?? null} onClose={() => setModal(null)} refresh={refresh} onCreated={created => { chooseProject(created.id, created.folderId ?? null); setModal(null); }} />}
     {modal === 'import' && <ImportDialog folders={state.folders ?? []} defaultFolderId={selectedFolderId ?? null} onClose={() => setModal(null)} refresh={refresh} onImported={(id, folderId) => { if (id) chooseProject(id, folderId); }} />}
     {modal === 'export' && <ExportDialog state={state} project={project} folderId={selectedFolderId ?? null} folderProjectIds={folderProjects.map(item => item.id)} folderName={folderName} initialFolder={exportFolder} selectedAssetIds={[...selectedAssets]} onClose={() => setModal(null)} />}
@@ -291,6 +293,15 @@ export function App() {
     {modal === 'worldcup' && project && <ReviewWorldcupModal project={project} assets={state.assets} initialRejectedIds={selectedPresetIds} onSyncRejected={ids => { setSelectedPresetIds(ids); setSyncedPresetIds([...ids]); }} onMarkAssetSeen={markAssetSeen} onRequestGenerate={requestGenerate} onClose={() => setModal(null)} refresh={refresh} />}
     {modal === 'references' && project && <ReferenceDialog project={project} state={state} refresh={refresh} onClose={() => setModal(null)} />}
     {modal === 'rollback' && <RollbackDialog state={state} project={project} preset={preset} folderId={selectedFolderId ?? null} folderName={folderName} initialTab={rollbackTab} refresh={refresh} onClose={() => setModal(null)} />}
+    {externalGenPresetIds && project && (
+      <ExternalImageDialog
+        project={project}
+        presetIds={externalGenPresetIds}
+        onOpenLlmSettings={() => { setExternalGenPresetIds(null); setModal('llm'); }}
+        refresh={refresh}
+        onClose={() => setExternalGenPresetIds(null)}
+      />
+    )}
     {pendingGenerate && <ReferenceAnlasConfirmDialog
       activeRefCount={pendingGenerate.activeRefCount}
       busy={task.busy}

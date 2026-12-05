@@ -14,7 +14,8 @@ import { buildDesignBrief, DEFAULT_GUIDE_MODULES } from './design-workflow.js';
 import { designStatus } from './design.js';
 import { lookupPromptTags, tagLookupSchema } from './tag-lookup.js';
 import { inspectPromptPlan } from './prompt-policy.js';
-import { getAssetForEdit, importEditedAsset } from './codex-repair.js';
+import { getAssetForEdit, importEditedAsset, importPresetImage } from './codex-repair.js';
+import { generateExternalPresetImages } from './external-image.js';
 import { createHttpMcp } from './http-mcp.js';
 import { checkGithubUpdate, applyGithubUpdate } from './updater.js';
 import { LlmAgentManager, llmProfileCreateSchema, llmProfilePatchSchema } from './llm-agent.js';
@@ -131,6 +132,7 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.post('/api/llm/runs/:id/undo',(req,res)=>res.json(llmAgent.undoChatTurn(studio,String(req.params.id),req.body)));
   app.post('/api/llm/runs/:id/cancel',(req,res)=>res.json(llmAgent.cancelRun(studio,String(req.params.id))));
   app.post('/api/llm/runs/:id/resume',(req,res)=>res.json(llmAgent.resumeRun(studio,String(req.params.id))));
+  app.post('/api/external-image/generate',async(req,res)=>res.json(await generateExternalPresetImages(studio,req.body)));
   const uploadTotals=new WeakMap<Request,number>();
   const storage:multer.StorageEngine={
     _handleFile(req,file,callback){
@@ -237,6 +239,7 @@ export async function runAutomation(studio:Studio,tool:string,args:unknown,llmAg
     }
     case 'get_asset_for_edit':return getAssetForEdit(studio,args);
     case 'import_edited_asset':return importEditedAsset(studio,args);
+    case 'import_preset_image':return importPresetImage(studio,args);
     case 'list_folders':z.object({}).strict().parse(args);return studio.listFolders();
     case 'create_folder':return studio.createFolder(args);
     case 'move_characters':return studio.moveProjects(args);

@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowDownToLine, Check, Circle, CircleCheck, Copy, ExternalLink, History, ImagePlus, ListChecks, LoaderCircle, Paintbrush, Play, SlidersHorizontal, Trash2, X, ZoomIn } from 'lucide-react';
+import { ArrowDownToLine, Check, Circle, CircleCheck, Copy, ExternalLink, History, ImagePlus, ListChecks, LoaderCircle, Paintbrush, Play, SlidersHorizontal, Sparkles, Trash2, X, ZoomIn } from 'lucide-react';
 import type { Asset, Preset, Project, StudioState } from '../shared/types';
 import { api } from './api';
 import { Button, Dialog, ErrorNotice, useTask } from './components';
@@ -21,11 +21,12 @@ type Props = {
   syncedPresetIds?: string[] | null;
   onPresetSelectionChange?: (presetIds: string[]) => void;
   onRequestGenerate: RequestGenerateFn;
+  onOpenExternalGenerate: (presetIds: string[]) => void;
   onInspect: (id: string) => void; onEdit: (asset: Asset) => void; onExport: (assetIds: string[]) => void;
   onAssetSelectionChange: (assetIds: string[]) => void; refresh: () => Promise<void>;
 };
 
-export function AssetBoard({ project, presets, state, inspectedId, tileSize = 'md', unseenAssetIds, onMarkAssetSeen, syncedPresetIds, onPresetSelectionChange, onRequestGenerate, onInspect, onEdit, onExport, onAssetSelectionChange, refresh }: Props) {
+export function AssetBoard({ project, presets, state, inspectedId, tileSize = 'md', unseenAssetIds, onMarkAssetSeen, syncedPresetIds, onPresetSelectionChange, onRequestGenerate, onOpenExternalGenerate, onInspect, onEdit, onExport, onAssetSelectionChange, refresh }: Props) {
   const grid = useRef<HTMLDivElement>(null), selection = useRef(new Set<string>()), anchor = useRef<string | null>(null);
   const drag = useRef<Drag | null>(null), suppressClickUntil = useRef(0);
   const [selected, setSelected] = useState<Set<string>>(new Set()), [marquee, setMarquee] = useState<SelectionRect | null>(null), [menu, setMenu] = useState<QuickMenu | null>(null);
@@ -166,6 +167,7 @@ export function AssetBoard({ project, presets, state, inspectedId, tileSize = 'm
       </div>
       <div className="selection-buttons">
         <Button variant="ghost" busy={task.busy} disabled={!generatable([...selected])} onClick={() => void generate([...selected])}><Play size={14} />선택 생성</Button>
+        <Button variant="ghost" busy={task.busy} disabled={!selected.size} onClick={() => onOpenExternalGenerate([...selected])}><Sparkles size={14} />GPT / Gemini 생성</Button>
         <Button variant="ghost" busy={task.busy} disabled={!selectedAssetIds.length} onClick={() => void addToReferences(selectedAssetIds)}><ImagePlus size={14} />레퍼런스에 추가</Button>
         <Button variant="ghost" disabled={!selectedAssetIds.length} onClick={() => exportImages(selectedAssetIds)}><ArrowDownToLine size={14} />WebP 내보내기</Button>
         <Button variant="ghost" busy={copying} disabled={!selectedAssetIds.length || task.busy} title="선택한 이미지의 수정 요청문을 복사해요. Codex 채팅에 붙여넣어 보내세요." onClick={() => void requestCodex(selectedAssetIds)}><Copy size={14} />Codex 수정</Button>
@@ -190,6 +192,7 @@ export function AssetBoard({ project, presets, state, inspectedId, tileSize = 'm
       <button role="menuitem" disabled={task.busy || !menu.assetIds.length} onClick={() => void addToReferences(menu.assetIds)}><ImagePlus size={16} />{menu.assetIds.length > 1 ? `선택 이미지 ${menu.assetIds.length}개를 레퍼런스에 추가` : '이 이미지를 레퍼런스에 추가'}</button>
       <button role="menuitem" disabled={copying || task.busy || !menu.assetIds.length} onClick={() => void requestCodex(menu.assetIds)}><Copy size={16} />Codex에 수정 요청 복사</button>
       <button role="menuitem" disabled={task.busy || !generatable(menu.presetIds)} onClick={() => void generate(menu.presetIds)}><Play size={16} />선택 프리셋 생성·재생성</button>
+      <button role="menuitem" disabled={task.busy || !menu.presetIds.length} onClick={() => { const ids = [...menu.presetIds]; setMenu(null); onOpenExternalGenerate(ids); }}><Sparkles size={16} />GPT / Gemini로 생성 ({menu.presetIds.length})</button>
       {menu.presetIds.length > 0 && !generatable(menu.presetIds) && <p className="quick-menu-hint">외형·감정 태그가 있고 활성화된 프리셋만 생성할 수 있어요.</p>}
       <button role="menuitem" disabled={menu.presetIds.length !== 1} onClick={() => { onInspect(menu.presetIds[0]!); setMenu(null); }}><SlidersHorizontal size={16} />프리셋 편집</button>
       <button role="menuitem" disabled={menu.presetIds.length !== 1 || menu.assetIds.length !== 1} onClick={() => editImage(menu.assetIds[0]!)}><Paintbrush size={16} />이미지 편집</button>

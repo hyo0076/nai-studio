@@ -23,7 +23,7 @@ const isValidHttpUrl = (v: string) => {
   try { const u = new URL(v); return u.protocol === 'https:' || u.protocol === 'http:'; } catch { return false; }
 };
 
-function validateServiceAccountJsonText(raw: string): { client_email: string; private_key: string; project_id?: string; token_uri?: string; private_key_id?: string } {
+export function validateServiceAccountJsonText(raw: string): { client_email: string; private_key: string; project_id?: string; token_uri?: string; private_key_id?: string } {
   let parsed: Record<string, unknown>;
   try {
     parsed = JSON.parse(raw) as Record<string, unknown>;
@@ -202,7 +202,7 @@ function base64UrlEncode(input: string | Buffer): string {
   return Buffer.from(input).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
-async function getVertexAccessToken(
+export async function getVertexAccessToken(
   sa: { client_email: string; private_key: string; token_uri?: string; private_key_id?: string },
   signal: AbortSignal,
 ): Promise<string> {
@@ -252,7 +252,7 @@ async function getVertexAccessToken(
   return json.access_token;
 }
 
-function resolveVertexEndpoint(
+export function resolveVertexEndpoint(
   baseUrl: string,
   model: string,
   options: { useServiceAccount: boolean; projectId?: string; location?: string },

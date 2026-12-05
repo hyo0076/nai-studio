@@ -7,6 +7,7 @@ import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import type { Express } from 'express';
+import sharp from 'sharp';
 import { Store } from '../src/server/store.js';
 import { Studio } from '../src/server/studio.js';
 import { createApp, runAutomation } from '../src/server/index.js';
@@ -875,6 +876,121 @@ test('Vertex AI supports both API-key (Express) and Service Account JSON (RS256 
     assert.equal(oauthCalled, 1);
     assert.equal(saEndpointSeen, 'https://us-central1-aiplatform.googleapis.com/v1/projects/nyoru-gcp-test-proj/locations/us-central1/publishers/google/models/gemini-2.5-pro:generateContent');
     assert.equal(saAuthHeaderSeen, 'Bearer ya29.mock-vertex-bearer-token');
+  } finally {
+    globalThis.fetch = origFetch;
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    store.close();
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('MCP import_preset_image attaches images to empty presets (with optional fitTargetSize) AND built-in GPT/Gemini image generation works', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-ext-img-'));
+  const key = randomBytes(32);
+  const store = new Store(dir, key);
+  const studio = new Studio(store, { startWorker: false });
+  const app = createApp(studio);
+  const { server, baseUrl } = await listenServer(app);
+  const origFetch = globalThis.fetch;
+
+  try {
+    const { csrfToken } = await (await origFetch(`${baseUrl}/api/session`)).json() as { csrfToken: string };
+    const project = studio.createProject({ name: '이미지생성캐', characterTags: '1girl, pink hair, red eyes' });
+    const p0 = studio.updatePreset(project.id, project.presets[0]!.id, { prompt: 'smile' });
+    const p1 = studio.updatePreset(project.id, project.presets[1]!.id, { prompt: 'laughing' });
+    const p2 = studio.updatePreset(project.id, project.presets[2]!.id, { prompt: 'crying' });
+
+    const squarePng = await sharp({ create: { width: 1024, height: 1024, channels: 4, background: { r: 230, g: 140, b: 180, alpha: 1 } } }).png().toBuffer();
+
+    // 1. MCP import_preset_image into an EMPTY preset with fitTargetSize: true (archives 1024x1024 original + selects 832x1216 cropped copy!)
+    const mcpImported = await runAutomation(studio, 'import_preset_image', {
+      projectId: project.id,
+      presetKey: p0.key,
+      imageBase64: squarePng.toString('base64'),
+      fitTargetSize: true,
+    }) as { asset: { id: string; width: number; height: number }; originalAsset?: { id: string; width: number; height: number }; fitted: boolean };
+    assert.equal(mcpImported.fitted, true);
+    assert.equal(mcpImported.asset.width, 832);
+    assert.equal(mcpImported.asset.height, 1216);
+    assert.equal(mcpImported.originalAsset?.width, 1024);
+    assert.equal(studio.project(project.id).presets[0]!.resultAssetId, mcpImported.asset.id);
+
+    // 2. Built-in GPT & Gemini image generation via /api/external-image/generate
+    const gptProfile = store.addLlmProfile({
+      name: 'OpenAI Img', provider: 'openai-compatible', baseUrl: 'https://mock.gptimg.local/v1', model: 'gpt-4.1', apiKey: 'sk-gpt-img-1234',
+    });
+    const gemProfile = store.addLlmProfile({
+      name: 'Gemini Img', provider: 'gemini', baseUrl: 'https://mock.gemimg.local/v1beta', model: 'gemini-2.5-pro', apiKey: 'AIza-gem-img-5678',
+    });
+
+    let gptCalled = false;
+    let gemCalled = false;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith(baseUrl)) return origFetch(input, init);
+
+      if (url === 'https://mock.gptimg.local/v1/images/generations') {
+        gptCalled = true;
+        const body = JSON.parse(String(init?.body ?? '{}')) as { model: string; size: string; quality: string };
+        assert.equal(body.model, 'gpt-image-1');
+        assert.equal(body.size, '1024x1536');
+        assert.equal(body.quality, 'medium');
+        return new Response(JSON.stringify({ data: [{ b64_json: squarePng.toString('base64') }] }), {
+          status: 200, headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      if (url === 'https://mock.gemimg.local/v1beta/models/gemini-2.5-flash-image:generateContent') {
+        gemCalled = true;
+        const body = JSON.parse(String(init?.body ?? '{}')) as { generationConfig?: { responseModalities?: string[]; imageConfig?: { aspectRatio?: string } } };
+        assert.deepEqual(body.generationConfig?.responseModalities, ['TEXT', 'IMAGE']);
+        assert.equal(body.generationConfig?.imageConfig?.aspectRatio, '2:3');
+        return new Response(JSON.stringify({
+          candidates: [{ content: { role: 'model', parts: [{ inlineData: { mimeType: 'image/png', data: squarePng.toString('base64') } }] } }],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    const gptRes = await origFetch(`${baseUrl}/api/external-image/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({
+        projectId: project.id,
+        presetIds: [p1.id],
+        engine: 'gpt',
+        profileId: gptProfile.id,
+        model: 'gpt-image-1',
+        quality: 'medium',
+        fitTargetSize: true,
+      }),
+    });
+    assert.equal(gptRes.status, 200);
+    const gptData = await gptRes.json() as { count: number; results: Array<{ asset: { id: string; width: number; height: number } }> };
+    assert.equal(gptCalled, true);
+    assert.equal(gptData.count, 1);
+    assert.equal(gptData.results[0]!.asset.width, 832);
+    assert.equal(gptData.results[0]!.asset.height, 1216);
+    assert.equal(studio.project(project.id).presets[1]!.resultAssetId, gptData.results[0]!.asset.id);
+
+    const gemRes = await origFetch(`${baseUrl}/api/external-image/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({
+        projectId: project.id,
+        presetIds: [p2.id],
+        engine: 'gemini',
+        profileId: gemProfile.id,
+        model: 'gemini-2.5-flash-image',
+        fitTargetSize: false,
+      }),
+    });
+    assert.equal(gemRes.status, 200);
+    const gemData = await gemRes.json() as { count: number; results: Array<{ asset: { id: string; width: number; height: number } }> };
+    assert.equal(gemCalled, true);
+    assert.equal(gemData.count, 1);
+    assert.equal(gemData.results[0]!.asset.width, 1024);
+    assert.equal(studio.project(project.id).presets[2]!.resultAssetId, gemData.results[0]!.asset.id);
   } finally {
     globalThis.fetch = origFetch;
     await new Promise<void>(resolve => server.close(() => resolve()));
