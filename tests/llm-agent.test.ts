@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import type { Express } from 'express';
@@ -703,6 +703,178 @@ test('Chat agent undo rewinds to previous response, restores prompt, and exclude
       sentHistories[sentHistories.length - 1]!.map(m => m.content),
       ['새로 시작하는 첫 질문'],
     );
+  } finally {
+    globalThis.fetch = origFetch;
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    store.close();
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('Vertex AI supports both API-key (Express) and Service Account JSON (RS256 JWT) with Vertex-strict tool schemas', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-llm-vertex-'));
+  const key = randomBytes(32);
+  const store = new Store(dir, key);
+  const studio = new Studio(store, { startWorker: false });
+  const app = createApp(studio);
+  const { server, baseUrl } = await listenServer(app);
+  const origFetch = globalThis.fetch;
+
+  try {
+    const { csrfToken } = await (await origFetch(`${baseUrl}/api/session`)).json() as { csrfToken: string };
+    const { privateKey } = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+    });
+    const saJson = JSON.stringify({
+      type: 'service_account',
+      project_id: 'nyoru-gcp-test-proj',
+      private_key_id: 'kid-test-1',
+      private_key: privateKey,
+      client_email: 'nyoru-vertex@nyoru-gcp-test-proj.iam.gserviceaccount.com',
+      token_uri: 'https://mock.oauth.vertex.local/token',
+    });
+
+    // 1. Register Vertex API-key profile (Express Mode)
+    const apiProfileRes = await origFetch(`${baseUrl}/api/llm/profiles`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({
+        name: 'Vertex Express',
+        provider: 'vertex',
+        baseUrl: 'https://aiplatform.googleapis.com/v1',
+        model: 'gemini-2.5-pro',
+        apiKey: 'AQ.test-vertex-express-key-9999',
+        vertexAuthMode: 'api-key',
+        vertexLocation: 'global',
+      }),
+    });
+    assert.equal(apiProfileRes.status, 201);
+    const apiProfile = await apiProfileRes.json() as LlmProfile;
+    assert.equal(apiProfile.provider, 'vertex');
+    assert.equal(apiProfile.vertexAuthMode, 'api-key');
+
+    // 2. Register Vertex Service Account JSON profile (auto-extracts project_id & SA keyHint)
+    const saProfileRes = await origFetch(`${baseUrl}/api/llm/profiles`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({
+        name: 'Vertex SA',
+        provider: 'vertex',
+        baseUrl: 'https://aiplatform.googleapis.com/v1',
+        model: 'gemini-2.5-pro',
+        apiKey: saJson,
+        vertexAuthMode: 'service-account',
+        vertexLocation: 'us-central1',
+      }),
+    });
+    assert.equal(saProfileRes.status, 201);
+    const saProfile = await saProfileRes.json() as LlmProfile;
+    assert.equal(saProfile.vertexAuthMode, 'service-account');
+    assert.equal(saProfile.vertexProjectId, 'nyoru-gcp-test-proj');
+    assert.equal(saProfile.keyHint, 'SA: nyoru-vertex@nyoru-gcp-test-proj.iam.gserviceaccount.com');
+    assert.ok(!JSON.stringify(saProfile).includes('PRIVATE KEY'));
+
+    // Mock Vertex Express, OAuth token exchange, and Vertex Regional SA endpoints
+    let expressTurn = 0;
+    let oauthCalled = 0;
+    let saEndpointSeen = '';
+    let saAuthHeaderSeen = '';
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith(baseUrl)) return origFetch(input, init);
+      const reqHeaders = new Headers(init?.headers);
+      const bodyStr = String(init?.body ?? '');
+
+      if (url === 'https://mock.oauth.vertex.local/token') {
+        oauthCalled++;
+        assert.ok(bodyStr.includes('grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer'));
+        assert.ok(bodyStr.includes('assertion='));
+        return new Response(JSON.stringify({ access_token: 'ya29.mock-vertex-bearer-token', expires_in: 3600 }), {
+          status: 200, headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      if (url === 'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-pro:generateContent') {
+        assert.equal(reqHeaders.get('x-goog-api-key'), 'AQ.test-vertex-express-key-9999');
+        const payload = JSON.parse(bodyStr) as {
+          systemInstruction?: unknown;
+          contents: Array<{ role: string; parts: Array<Record<string, unknown>> }>;
+          tools?: Array<{ functionDeclarations: Array<{ name: string; parameters?: Record<string, unknown> }> }>;
+        };
+        assert.ok(payload.systemInstruction, 'Vertex payload must use camelCase systemInstruction');
+        // Verify zero-arg tools omit parameters and NO forbidden schema keys exist anywhere in tools
+        const toolsJson = JSON.stringify(payload.tools ?? []);
+        for (const bad of ['additionalProperties', '$schema', 'exclusiveMinimum', 'multipleOf', 'pattern', 'minLength', 'maxLength']) {
+          assert.equal(toolsJson.includes(bad), false, `Vertex tools must not contain ${bad}`);
+        }
+        const decls = payload.tools?.[0]?.functionDeclarations ?? [];
+        const listFoldersDecl = decls.find(d => d.name === 'list_folders');
+        assert.ok(listFoldersDecl);
+        assert.equal('parameters' in listFoldersDecl, false, 'Zero-arg Vertex tool must omit parameters');
+
+        expressTurn++;
+        if (expressTurn === 1) {
+          return new Response(JSON.stringify({
+            candidates: [{
+              content: {
+                role: 'model',
+                parts: [
+                  { text: 'internal reasoning hidden', thought: true },
+                  { functionCall: { name: 'list_folders', args: {} }, thoughtSignature: 'sig_abc_123' },
+                ],
+              },
+            }],
+            usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 20, totalTokenCount: 120 },
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        // Turn 2: verify thoughtSignature was echoed back AND functionResponse turn does NOT mix text parts
+        const modelTurn = payload.contents.find(c => c.role === 'model');
+        assert.ok(JSON.stringify(modelTurn).includes('sig_abc_123'), 'thoughtSignature must be preserved');
+        const fnRespTurn = payload.contents[payload.contents.length - 1]!;
+        assert.equal(fnRespTurn.role, 'user');
+        assert.ok(fnRespTurn.parts.every(p => 'functionResponse' in p), 'functionResponse turn must not mix text parts');
+        return new Response(JSON.stringify({
+          candidates: [{ content: { role: 'model', parts: [{ text: 'Vertex Express 도구 호출 성공!' }] } }],
+          usageMetadata: { promptTokenCount: 130, candidatesTokenCount: 15, totalTokenCount: 145 },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+
+      if (url.includes('us-central1-aiplatform.googleapis.com')) {
+        saEndpointSeen = url;
+        saAuthHeaderSeen = reqHeaders.get('authorization') ?? '';
+        return new Response(JSON.stringify({
+          candidates: [{ content: { role: 'model', parts: [{ text: 'OK' }] } }],
+          usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 2, totalTokenCount: 12 },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as typeof fetch;
+
+    // Run chat tool-call loop against Vertex Express
+    const expressRun = await (await origFetch(`${baseUrl}/api/llm/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ profileId: apiProfile.id, mode: 'chat', instruction: '폴더 목록 조회해 줘' }),
+    })).json() as LlmRunState;
+    const expressDone = await waitForRunDone(baseUrl, expressRun.id);
+    assert.equal(expressDone.status, 'completed');
+    assert.equal(expressDone.reply, 'Vertex Express 도구 호출 성공!');
+    assert.ok(!expressDone.reply.includes('internal reasoning hidden'));
+
+    // Test connectivity against Vertex Service Account JSON profile
+    const saTestRes = await origFetch(`${baseUrl}/api/llm/profiles/${saProfile.id}/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: '{}',
+    });
+    assert.equal(saTestRes.status, 200);
+    const saTest = await saTestRes.json() as { ok: boolean; reply: string };
+    assert.equal(saTest.ok, true);
+    assert.equal(oauthCalled, 1);
+    assert.equal(saEndpointSeen, 'https://us-central1-aiplatform.googleapis.com/v1/projects/nyoru-gcp-test-proj/locations/us-central1/publishers/google/models/gemini-2.5-pro:generateContent');
+    assert.equal(saAuthHeaderSeen, 'Bearer ya29.mock-vertex-bearer-token');
   } finally {
     globalThis.fetch = origFetch;
     await new Promise<void>(resolve => server.close(() => resolve()));

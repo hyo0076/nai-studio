@@ -1,5 +1,6 @@
+import { createSign } from 'node:crypto';
 import { z } from 'zod';
-import type { GeminiSafetyThreshold, GuideModule, Job, LlmProfile, LlmProviderKind, LlmReasoningEffort, LlmRunState, LlmRunStep, LlmServiceTier, Project } from '../shared/types.js';
+import type { GeminiSafetyThreshold, GuideModule, Job, LlmProfile, LlmProviderKind, LlmReasoningEffort, LlmRunState, LlmRunStep, LlmServiceTier, Project, VertexAuthMode } from '../shared/types.js';
 import { Studio, StudioError } from './studio.js';
 import { id, now } from './store.js';
 import { buildDesignBrief, DESIGN_WORKFLOW } from './design-workflow.js';
@@ -10,6 +11,7 @@ import { inspectPromptPlan } from './prompt-policy.js';
 import { renderRisuPresetMessages, type RisuStructuredMessage } from './risup.js';
 
 const serviceTierSchema = z.enum(['auto', 'flex']);
+const vertexAuthModeSchema = z.enum(['api-key', 'service-account']);
 const reasoningEffortSchema = z.enum(['default', 'none', 'low', 'medium', 'high']);
 const geminiSafetyThresholdSchema = z.enum(['default', 'BLOCK_MEDIUM_AND_ABOVE', 'BLOCK_ONLY_HIGH', 'BLOCK_NONE', 'OFF']);
 const temperatureSchema = z.number().min(0).max(2).nullable();
@@ -17,14 +19,37 @@ const topPSchema = z.number().min(0).max(1).nullable();
 const maxTokensSchema = z.number().int().min(256).max(65536).nullable();
 const penaltySchema = z.number().min(-2).max(2).nullable();
 
+const isValidHttpUrl = (v: string) => {
+  try { const u = new URL(v); return u.protocol === 'https:' || u.protocol === 'http:'; } catch { return false; }
+};
+
+function validateServiceAccountJsonText(raw: string): { client_email: string; private_key: string; project_id?: string; token_uri?: string; private_key_id?: string } {
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    throw new StudioError('Vertex 서비스 계정 JSON 형식이 올바르지 않습니다. GCP에서 다운로드한 JSON 원문을 그대로 붙여넣어 주세요.');
+  }
+  const client_email = typeof parsed.client_email === 'string' ? parsed.client_email.trim() : '';
+  const private_key = typeof parsed.private_key === 'string' ? parsed.private_key.replace(/\\n/g, '\n').trim() : '';
+  const project_id = typeof parsed.project_id === 'string' ? parsed.project_id.trim() : undefined;
+  const token_uri = typeof parsed.token_uri === 'string' && isValidHttpUrl(parsed.token_uri.trim()) ? parsed.token_uri.trim() : undefined;
+  const private_key_id = typeof parsed.private_key_id === 'string' ? parsed.private_key_id.trim() : undefined;
+  if (!client_email || !private_key || !private_key.includes('PRIVATE KEY')) {
+    throw new StudioError('Vertex 서비스 계정 JSON에 client_email 또는 private_key가 누락되어 있습니다.');
+  }
+  return { client_email, private_key, project_id, token_uri, private_key_id };
+}
+
 export const llmProfileCreateSchema = z.object({
   name: z.string().trim().min(1).max(120),
-  provider: z.enum(['openai-compatible', 'gemini', 'anthropic']),
-  baseUrl: z.string().trim().min(1).max(500).refine(v => {
-    try { const u = new URL(v); return u.protocol === 'https:' || u.protocol === 'http:'; } catch { return false; }
-  }, '올바른 http:// 또는 https:// API 주소를 입력해 주세요.'),
+  provider: z.enum(['openai-compatible', 'gemini', 'vertex', 'anthropic']),
+  baseUrl: z.string().trim().max(500).default(''),
   model: z.string().trim().min(1).max(200),
-  apiKey: z.string().max(4096).default(''),
+  apiKey: z.string().max(16384).default(''),
+  vertexAuthMode: vertexAuthModeSchema.optional(),
+  vertexProjectId: z.string().trim().max(160).optional(),
+  vertexLocation: z.string().trim().max(64).optional(),
   maxTurns: z.number().int().min(1).max(20).optional(),
   serviceTier: serviceTierSchema.optional(),
   temperature: temperatureSchema.optional(),
@@ -35,16 +60,38 @@ export const llmProfileCreateSchema = z.object({
   reasoningEffort: reasoningEffortSchema.optional(),
   geminiSafetyThreshold: geminiSafetyThresholdSchema.optional(),
   isDefault: z.boolean().optional(),
-}).strict();
+}).strict().superRefine((val, ctx) => {
+  if (val.provider !== 'vertex' && (!val.baseUrl || !isValidHttpUrl(val.baseUrl))) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['baseUrl'], message: '올바른 http:// 또는 https:// API 주소를 입력해 주세요.' });
+  }
+  if (val.provider === 'vertex' && val.baseUrl && !isValidHttpUrl(val.baseUrl)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['baseUrl'], message: '올바른 http:// 또는 https:// API 주소를 입력해 주세요.' });
+  }
+  if (val.provider === 'vertex') {
+    const trimmedKey = val.apiKey.trim();
+    const isJsonMode = val.vertexAuthMode === 'service-account' || trimmedKey.startsWith('{');
+    if (isJsonMode) {
+      try {
+        const sa = validateServiceAccountJsonText(trimmedKey);
+        if (!val.vertexProjectId?.trim() && !sa.project_id) {
+          ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['vertexProjectId'], message: 'JSON에 project_id가 없어 GCP 프로젝트 ID를 직접 입력해 주세요.' });
+        }
+      } catch (err) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['apiKey'], message: err instanceof Error ? err.message : '올바른 Vertex JSON을 입력해 주세요.' });
+      }
+    }
+  }
+});
 
 export const llmProfilePatchSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
-  provider: z.enum(['openai-compatible', 'gemini', 'anthropic']).optional(),
-  baseUrl: z.string().trim().min(1).max(500).refine(v => {
-    try { const u = new URL(v); return u.protocol === 'https:' || u.protocol === 'http:'; } catch { return false; }
-  }, '올바른 http:// 또는 https:// API 주소를 입력해 주세요.').optional(),
+  provider: z.enum(['openai-compatible', 'gemini', 'vertex', 'anthropic']).optional(),
+  baseUrl: z.string().trim().max(500).optional(),
   model: z.string().trim().min(1).max(200).optional(),
-  apiKey: z.string().max(4096).optional(),
+  apiKey: z.string().max(16384).optional(),
+  vertexAuthMode: vertexAuthModeSchema.optional(),
+  vertexProjectId: z.string().trim().max(160).optional(),
+  vertexLocation: z.string().trim().max(64).optional(),
   maxTurns: z.number().int().min(1).max(20).optional(),
   serviceTier: serviceTierSchema.optional(),
   temperature: temperatureSchema.optional(),
@@ -55,7 +102,18 @@ export const llmProfilePatchSchema = z.object({
   reasoningEffort: reasoningEffortSchema.optional(),
   geminiSafetyThreshold: geminiSafetyThresholdSchema.optional(),
   isDefault: z.boolean().optional(),
-}).strict();
+}).strict().superRefine((val, ctx) => {
+  if (val.baseUrl !== undefined && val.baseUrl !== '' && !isValidHttpUrl(val.baseUrl)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['baseUrl'], message: '올바른 http:// 또는 https:// API 주소를 입력해 주세요.' });
+  }
+  if (val.apiKey !== undefined && val.apiKey.trim().startsWith('{')) {
+    try {
+      validateServiceAccountJsonText(val.apiKey.trim());
+    } catch (err) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['apiKey'], message: err instanceof Error ? err.message : '올바른 Vertex JSON을 입력해 주세요.' });
+    }
+  }
+});
 
 export const llmRunStartSchema = z.object({
   profileId: z.string().trim().min(1).max(160).optional(),
@@ -95,6 +153,9 @@ export const llmRunUndoSchema = z.object({
 }).strict();
 
 interface TurnTuningOptions {
+  vertexAuthMode?: VertexAuthMode;
+  vertexProjectId?: string;
+  vertexLocation?: string;
   serviceTier?: LlmServiceTier;
   temperature?: number | null;
   topP?: number | null;
@@ -113,6 +174,7 @@ interface ToolDef {
 
 interface ProviderToolCall {
   id: string;
+  callId?: string;
   name: string;
   args: Record<string, unknown>;
 }
@@ -125,20 +187,143 @@ interface ProviderTurnResult {
   rawAssistantMessage: unknown;
 }
 
+const isGeminiFamily = (provider: LlmProviderKind) => provider === 'gemini' || provider === 'vertex';
+
 function sanitizeMessage(msg: string, secret: string): string {
   let out = msg;
   if (secret && secret.length >= 4) out = out.split(secret).join('[REDACTED]');
+  out = out.replace(/-----BEGIN [A-Z ]+-----[\s\S]*?-----END [A-Z ]+-----/g, '[REDACTED_PRIVATE_KEY]');
   return out.length > 500 ? `${out.slice(0, 500)}…` : out;
 }
 
-/** Gemini functionDeclarations rejects additionalProperties & exclusiveMinimum/etc. */
-function cleanGeminiSchema(node: unknown): unknown {
+const vertexTokenCache = new Map<string, { token: string; expiresAt: number }>();
+
+function base64UrlEncode(input: string | Buffer): string {
+  return Buffer.from(input).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+async function getVertexAccessToken(
+  sa: { client_email: string; private_key: string; token_uri?: string; private_key_id?: string },
+  signal: AbortSignal,
+): Promise<string> {
+  const cacheKey = `${sa.client_email}:${sa.private_key_id ?? ''}`;
+  const cached = vertexTokenCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt - 60_000) {
+    return cached.token;
+  }
+  const tokenUri = sa.token_uri || 'https://oauth2.googleapis.com/token';
+  const iat = Math.floor(Date.now() / 1000);
+  const exp = iat + 3600;
+  const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT', ...(sa.private_key_id ? { kid: sa.private_key_id } : {}) }));
+  const claim = base64UrlEncode(JSON.stringify({
+    iss: sa.client_email,
+    scope: 'https://www.googleapis.com/auth/cloud-platform',
+    aud: tokenUri,
+    iat,
+    exp,
+  }));
+  const unsigned = `${header}.${claim}`;
+  const signer = createSign('RSA-SHA256');
+  signer.update(unsigned);
+  signer.end();
+  const signature = base64UrlEncode(signer.sign(sa.private_key));
+  const assertion = `${unsigned}.${signature}`;
+
+  const body = new URLSearchParams({
+    grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+    assertion,
+  });
+  const res = await fetch(tokenUri, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: body.toString(),
+    signal,
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new ProviderHttpError(res.status, `Vertex OAuth 토큰 발급 오류 (${res.status}): ${sanitizeMessage(errText || res.statusText, sa.private_key)}`);
+  }
+  const json = await res.json() as { access_token?: string; expires_in?: number };
+  if (!json.access_token) throw new Error('Vertex OAuth 응답에 access_token이 없습니다.');
+  vertexTokenCache.set(cacheKey, {
+    token: json.access_token,
+    expiresAt: Date.now() + (json.expires_in ?? 3600) * 1000,
+  });
+  return json.access_token;
+}
+
+function resolveVertexEndpoint(
+  baseUrl: string,
+  model: string,
+  options: { useServiceAccount: boolean; projectId?: string; location?: string },
+): string {
+  const root = baseUrl.trim().replace(/\/+$/, '');
+  const encodedModel = encodeURIComponent(model);
+  const location = (options.location?.trim() || 'global');
+  const projectId = options.projectId?.trim() || '';
+
+  if (root && /:generateContent$/i.test(root)) return root;
+  const isDefaultRoot = !root || /^https:\/\/(?:[a-z0-9-]+-)?aiplatform\.googleapis\.com\/v1(?:beta1)?(?:\/publishers\/google)?$/i.test(root);
+  if (!isDefaultRoot) {
+    return root.endsWith('/models') ? `${root}/${encodedModel}:generateContent` : `${root}/models/${encodedModel}:generateContent`;
+  }
+
+  if (options.useServiceAccount || projectId) {
+    if (!projectId) throw new StudioError('Vertex 서비스 계정 모드에는 GCP 프로젝트 ID가 필요합니다.');
+    const host = location === 'global' ? 'aiplatform.googleapis.com' : `${location}-aiplatform.googleapis.com`;
+    return `https://${host}/v1/projects/${encodeURIComponent(projectId)}/locations/${encodeURIComponent(location)}/publishers/google/models/${encodedModel}:generateContent`;
+  }
+  // Vertex AI Express Mode (API Key only, no project_id required)
+  return `https://aiplatform.googleapis.com/v1/publishers/google/models/${encodedModel}:generateContent`;
+}
+
+const GEMINI_SCHEMA_ALLOWED_KEYS = new Set([
+  'type',
+  'description',
+  'enum',
+  'nullable',
+  'items',
+  'properties',
+  'required',
+  'format',
+  'minimum',
+  'maximum',
+  'minItems',
+  'maxItems',
+]);
+
+/**
+ * Strict OpenAPI 3.0 Schema sanitizer for both Google Gemini API and Vertex AI.
+ * Eliminates every field that causes Vertex 400 INVALID_ARGUMENT (additionalProperties, $schema, exclusiveMinimum,
+ * multipleOf, pattern, anyOf/oneOf null unions, empty OBJECT properties, and invalid required entries).
+ */
+export function cleanGeminiSchema(node: unknown): unknown {
   if (Array.isArray(node)) return node.map(cleanGeminiSchema);
   if (!node || typeof node !== 'object') return node;
   const src = node as Record<string, unknown>;
+
+  for (const unionKey of ['anyOf', 'oneOf'] as const) {
+    if (Array.isArray(src[unionKey])) {
+      const branches = src[unionKey] as Array<Record<string, unknown>>;
+      const nonNull = branches.filter(b => b && b.type !== 'null');
+      const hasNull = nonNull.length < branches.length;
+      if (nonNull.length >= 1) {
+        const merged: Record<string, unknown> = { ...src, ...nonNull[0] };
+        delete merged.anyOf;
+        delete merged.oneOf;
+        if (hasNull) merged.nullable = true;
+        return cleanGeminiSchema(merged);
+      }
+    }
+  }
+
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(src)) {
-    if (['additionalProperties', '$schema', 'multipleOf', 'pattern'].includes(k)) continue;
+    if (k === 'exclusiveMinimum' && typeof v === 'number') {
+      if (out.minimum === undefined) out.minimum = src.type === 'integer' ? Math.floor(v) + 1 : v;
+      continue;
+    }
+    if (!GEMINI_SCHEMA_ALLOWED_KEYS.has(k)) continue;
     if (k === 'type' && Array.isArray(v)) {
       const nonNull = v.find(t => t !== 'null') ?? 'string';
       out.type = String(nonNull).toUpperCase();
@@ -149,9 +334,56 @@ function cleanGeminiSchema(node: unknown): unknown {
       out.type = v.toUpperCase();
       continue;
     }
+    if (k === 'properties' && v && typeof v === 'object' && !Array.isArray(v)) {
+      const cleanedProps: Record<string, unknown> = {};
+      for (const [pk, pv] of Object.entries(v as Record<string, unknown>)) {
+        cleanedProps[pk] = cleanGeminiSchema(pv);
+      }
+      if (Object.keys(cleanedProps).length > 0) out.properties = cleanedProps;
+      continue;
+    }
     out[k] = cleanGeminiSchema(v);
   }
+  if (out.type === 'OBJECT') {
+    const propKeys = out.properties && typeof out.properties === 'object'
+      ? new Set(Object.keys(out.properties as Record<string, unknown>))
+      : new Set<string>();
+    if (Array.isArray(out.required)) {
+      const validReq = (out.required as unknown[]).filter(r => typeof r === 'string' && propKeys.has(r));
+      if (validReq.length > 0) out.required = validReq;
+      else delete out.required;
+    }
+    if (propKeys.size === 0) {
+      delete out.properties;
+      delete out.required;
+    }
+  }
   return out;
+}
+
+function buildGeminiFunctionDeclaration(tool: ToolDef): Record<string, unknown> {
+  const cleaned = cleanGeminiSchema(tool.parameters) as Record<string, unknown> | undefined;
+  const props = cleaned?.properties && typeof cleaned.properties === 'object' ? cleaned.properties as Record<string, unknown> : undefined;
+  const hasProps = Boolean(props && Object.keys(props).length > 0);
+  return {
+    name: tool.name,
+    description: tool.description,
+    ...(hasProps ? { parameters: cleaned } : {}),
+  };
+}
+
+function makeGeminiFunctionResponse(tc: ProviderToolCall, result: { ok: boolean; body: unknown }) {
+  const isPlainObj = Boolean(result.body && typeof result.body === 'object' && !Array.isArray(result.body));
+  const response = result.ok
+    ? { result: result.body }
+    : (isPlainObj ? result.body : { error: String(result.body ?? '도구 실행 실패') });
+  return {
+    functionResponse: {
+      ...(tc.callId ? { id: tc.callId } : {}),
+      name: tc.name,
+      response,
+    },
+  };
 }
 
 function safeJsonParse(raw: unknown): Record<string, unknown> {
@@ -277,17 +509,53 @@ async function callProviderTurn(
     };
   }
 
-  if (provider === 'gemini') {
-    const endpoint = `${root}/models/${encodeURIComponent(model)}:generateContent`;
+  if (provider === 'gemini' || provider === 'vertex') {
+    const isVertex = provider === 'vertex';
+    const trimmedKey = apiKey.trim();
+    const useServiceAccount = isVertex && (tuning.vertexAuthMode === 'service-account' || trimmedKey.startsWith('{'));
+    let endpoint: string;
+    const reqHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (isVertex) {
+      if (useServiceAccount) {
+        const sa = validateServiceAccountJsonText(trimmedKey);
+        const accessToken = await getVertexAccessToken(sa, timeoutSignal);
+        endpoint = resolveVertexEndpoint(baseUrl, model, {
+          useServiceAccount: true,
+          projectId: tuning.vertexProjectId || sa.project_id,
+          location: tuning.vertexLocation,
+        });
+        reqHeaders.Authorization = `Bearer ${accessToken}`;
+      } else {
+        endpoint = resolveVertexEndpoint(baseUrl, model, {
+          useServiceAccount: false,
+          projectId: tuning.vertexProjectId,
+          location: tuning.vertexLocation,
+        });
+        if (trimmedKey) reqHeaders['x-goog-api-key'] = trimmedKey;
+      }
+    } else {
+      endpoint = `${root}/models/${encodeURIComponent(model)}:generateContent`;
+      if (trimmedKey) reqHeaders['x-goog-api-key'] = trimmedKey;
+    }
+
+    const buildThinkingConfig = (): Record<string, unknown> | undefined => {
+      if (!effort) return undefined;
+      if (/gemini-3/i.test(model)) {
+        if (effort === 'none') return undefined;
+        return { thinkingLevel: effort === 'low' ? 'LOW' : effort === 'medium' ? 'MEDIUM' : 'HIGH' };
+      }
+      if (effort === 'none') {
+        // Gemini 2.5 Pro rejects thinkingBudget: 0 with HTTP 400 INVALID_ARGUMENT
+        return /pro/i.test(model) ? undefined : { thinkingBudget: 0 };
+      }
+      return { thinkingBudget: effort === 'low' ? 1024 : effort === 'medium' ? 4096 : 16384 };
+    };
+    const thinkingConfig = buildThinkingConfig();
     const generationConfig: Record<string, unknown> = {
       ...(temp !== undefined ? { temperature: temp } : {}),
       ...(topP !== undefined ? { topP } : {}),
       ...(maxTokens !== undefined ? { maxOutputTokens: maxTokens } : {}),
-      ...(effort ? {
-        thinkingConfig: {
-          thinkingBudget: effort === 'none' ? 0 : effort === 'low' ? 1024 : effort === 'medium' ? 4096 : 16384,
-        },
-      } : {}),
+      ...(thinkingConfig ? { thinkingConfig } : {}),
     };
     const safetySettings = safetyThreshold
       ? [
@@ -298,42 +566,55 @@ async function callProviderTurn(
         ]
       : undefined;
     const body: Record<string, unknown> = {
-      system_instruction: { parts: [{ text: systemPrompt }] },
+      ...(systemPrompt.trim() ? { systemInstruction: { role: 'user', parts: [{ text: systemPrompt }] } } : {}),
       contents: messages,
       ...(Object.keys(generationConfig).length ? { generationConfig } : {}),
       ...(safetySettings ? { safetySettings } : {}),
       ...(tools.length ? {
-        tools: [{ functionDeclarations: tools.map(t => ({ name: t.name, description: t.description, parameters: cleanGeminiSchema(t.parameters) })) }],
+        tools: [{ functionDeclarations: tools.map(buildGeminiFunctionDeclaration) }],
       } : {}),
     };
     const res = await fetch(endpoint, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(apiKey ? { 'x-goog-api-key': apiKey } : {}),
-      },
+      headers: reqHeaders,
       body: JSON.stringify(body),
       signal: timeoutSignal,
     });
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
-      throw new ProviderHttpError(res.status, `Gemini API 오류 (${res.status}): ${sanitizeMessage(errText || res.statusText, apiKey)}`);
+      throw new ProviderHttpError(res.status, `${isVertex ? 'Vertex AI' : 'Gemini'} API 오류 (${res.status}): ${sanitizeMessage(errText || res.statusText, apiKey)}`);
     }
     const json = await res.json() as {
-      candidates?: Array<{ finishReason?: string; content?: { role?: string; parts?: Array<{ text?: string; functionCall?: { name?: string; args?: Record<string, unknown> } }> } }>;
+      candidates?: Array<{
+        finishReason?: string;
+        content?: {
+          role?: string;
+          parts?: Array<{
+            text?: string;
+            thought?: boolean;
+            thoughtSignature?: string;
+            functionCall?: { id?: string; name?: string; args?: Record<string, unknown> };
+          }>;
+        };
+      }>;
       usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number };
     };
     const cand = json.candidates?.[0];
     const content = cand?.content;
     if (!content) {
-      if (cand?.finishReason) throw new Error(`Gemini API가 응답을 중단했습니다 (사유: ${cand.finishReason}).`);
-      throw new Error('Gemini API 응답에 후보 콘텐츠가 없습니다.');
+      if (cand?.finishReason) throw new Error(`${isVertex ? 'Vertex AI' : 'Gemini'} API가 응답을 중단했습니다 (사유: ${cand.finishReason}).`);
+      throw new Error(`${isVertex ? 'Vertex AI' : 'Gemini'} API 응답에 후보 콘텐츠가 없습니다.`);
     }
     const parts = content.parts ?? [];
-    const text = parts.filter(p => typeof p.text === 'string').map(p => p.text!).join('\n');
+    const text = parts.filter(p => !p.thought && typeof p.text === 'string').map(p => p.text!).join('\n');
     const toolCalls: ProviderToolCall[] = parts
       .filter(p => p.functionCall?.name)
-      .map((p, i) => ({ id: `gem_${i}_${Date.now()}`, name: p.functionCall!.name!, args: safeJsonParse(p.functionCall!.args) }));
+      .map((p, i) => ({
+        id: p.functionCall!.id || `gem_${i}_${Date.now()}`,
+        ...(p.functionCall!.id ? { callId: p.functionCall!.id } : {}),
+        name: p.functionCall!.name!,
+        args: safeJsonParse(p.functionCall!.args),
+      }));
     const inputTokens = json.usageMetadata?.promptTokenCount ?? 0;
     const outputTokens = json.usageMetadata?.candidatesTokenCount ?? 0;
     const totalTokens = json.usageMetadata?.totalTokenCount ?? (inputTokens + outputTokens);
@@ -398,6 +679,9 @@ async function callProviderTurn(
 
 function extractTuning(profile: LlmProfile): TurnTuningOptions {
   return {
+    vertexAuthMode: profile.vertexAuthMode,
+    vertexProjectId: profile.vertexProjectId,
+    vertexLocation: profile.vertexLocation,
     serviceTier: profile.serviceTier,
     temperature: profile.temperature,
     topP: profile.topP,
@@ -469,7 +753,7 @@ function buildStructuredMessagesWithRisu(
     mapped.unshift({ role: 'user', content: 'Continue.' });
   }
 
-  if (provider === 'gemini') {
+  if (isGeminiFamily(provider)) {
     return {
       systemPrompt,
       messages: mapped.map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] })),
@@ -493,9 +777,13 @@ function attachAfterChatForTurn(provider: LlmProviderKind, messages: unknown[], 
     return [...messages, ...afterChatMessages.map(m => ({ role: m.role, content: m.content }))];
   }
   const tailText = afterChatMessages.map(m => m.content).join('\n\n');
-  if (provider === 'gemini') {
-    const last = messages[messages.length - 1] as { role?: string; parts?: unknown[] } | undefined;
+  if (isGeminiFamily(provider)) {
+    const last = messages[messages.length - 1] as { role?: string; parts?: Array<Record<string, unknown>> } | undefined;
     if (last && last.role === 'user' && Array.isArray(last.parts)) {
+      // Vertex AI / Gemini strictly forbid mixing text parts into a functionResponse turn (HTTP 400 INVALID_ARGUMENT).
+      if (last.parts.some(p => p && typeof p === 'object' && 'functionResponse' in p)) {
+        return messages;
+      }
       return [...messages.slice(0, -1), { role: 'user', parts: [...last.parts, { text: tailText }] }];
     }
     return [...messages, { role: 'user', parts: [{ text: tailText }] }];
@@ -861,7 +1149,7 @@ export class LlmAgentManager {
     const profile = studio.store.getLlmProfile(profileId);
     if (!profile) throw new StudioError('AI API 프로필을 찾을 수 없습니다.', 404);
     const apiKey = studio.store.llmApiKey(profileId);
-    const initMessages = profile.provider === 'gemini'
+    const initMessages = isGeminiFamily(profile.provider)
       ? [{ role: 'user', parts: [{ text: 'Reply with OK.' }] }]
       : [{ role: 'user', content: 'Reply with OK.' }];
     const result = await callProviderTurn(
@@ -1146,7 +1434,7 @@ export class LlmAgentManager {
             nudgedAfterEmpty = true;
             this.pushStep(state, { kind: 'info', summary: '도구 조회 후 빈 응답이 와서 1회 자동 이어서 진행해요…' });
             const nudge = '도구 결과를 확인했습니다. 요청받은 다음 단계(예: apply_character_plan 저장 또는 결과 답변)를 이어서 진행해 주세요.';
-            if (profile.provider === 'gemini') messages.push({ role: 'user', parts: [{ text: nudge }] });
+            if (isGeminiFamily(profile.provider)) messages.push({ role: 'user', parts: [{ text: nudge }] });
             else messages.push({ role: 'user', content: nudge });
             continue;
           }
@@ -1170,13 +1458,13 @@ export class LlmAgentManager {
           this.persist(studio, state);
           if (profile.provider === 'openai-compatible') {
             messages.push({ role: 'tool', tool_call_id: tc.id, content: resultJson });
-          } else if (profile.provider === 'gemini') {
-            geminiResponses.push({ functionResponse: { name: tc.name, response: result.ok ? { result: result.body } : result.body } });
+          } else if (isGeminiFamily(profile.provider)) {
+            geminiResponses.push(makeGeminiFunctionResponse(tc, result));
           } else {
             anthropicResponses.push({ type: 'tool_result', tool_use_id: tc.id, content: resultJson, ...(result.ok ? {} : { is_error: true }) });
           }
         }
-        if (profile.provider === 'gemini') messages.push({ role: 'user', parts: geminiResponses });
+        if (isGeminiFamily(profile.provider)) messages.push({ role: 'user', parts: geminiResponses });
         if (profile.provider === 'anthropic') messages.push({ role: 'user', content: anthropicResponses });
       }
 
@@ -1383,13 +1671,13 @@ export class LlmAgentManager {
         });
         if (profile.provider === 'openai-compatible') {
           messages.push({ role: 'tool', tool_call_id: tc.id, content: resultJson });
-        } else if (profile.provider === 'gemini') {
-          geminiResponses.push({ functionResponse: { name: tc.name, response: result.ok ? { result: result.body } : result.body } });
+        } else if (isGeminiFamily(profile.provider)) {
+          geminiResponses.push(makeGeminiFunctionResponse(tc, result));
         } else {
           anthropicResponses.push({ type: 'tool_result', tool_use_id: tc.id, content: resultJson, ...(result.ok ? {} : { is_error: true }) });
         }
       }
-      if (profile.provider === 'gemini') messages.push({ role: 'user', parts: geminiResponses });
+      if (isGeminiFamily(profile.provider)) messages.push({ role: 'user', parts: geminiResponses });
       if (profile.provider === 'anthropic') messages.push({ role: 'user', content: anthropicResponses });
     }
   }

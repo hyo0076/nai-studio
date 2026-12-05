@@ -29,8 +29,11 @@ test('MCP wire schemas declare folder selectors as strings and inline every nest
     assert.equal(schema.properties.folderId.type, 'string', `${name}.folderId must survive primitive-only host schema conversion`);
   }
   for (const tool of tools) {
-    assert.ok(!JSON.stringify(tool.inputSchema).includes('"$ref"'), `${tool.name} cannot rely on host reference resolution`);
-    assert.equal(tool.inputSchema.additionalProperties, false, `${tool.name} stays strict`);
+    const wireJson = JSON.stringify(tool.inputSchema);
+    assert.ok(!wireJson.includes('"$ref"'), `${tool.name} cannot rely on host reference resolution`);
+    for (const forbidden of ['"$schema"', '"additionalProperties"', '"exclusiveMinimum"', '"multipleOf"', '"pattern"']) {
+      assert.ok(!wireJson.includes(forbidden), `${tool.name} must strip Vertex-incompatible ${forbidden}`);
+    }
   }
   const plan = tools.find(tool => tool.name === 'apply_character_plan')!.inputSchema;
   for (const part of ['body', 'face', 'hair', 'eyes', 'skin', 'outfit', 'accessories']) {

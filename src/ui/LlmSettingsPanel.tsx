@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
-import { AlertTriangle, Bot, Check, Pencil, PlugZap, Plus, ShieldCheck, Star, Trash2, X } from 'lucide-react';
-import type { GeminiSafetyThreshold, LlmProfile, LlmProviderKind, LlmReasoningEffort, LlmServiceTier, StudioState } from '../shared/types';
+import { useEffect, useRef, useState } from 'react';
+import { AlertTriangle, Bot, Check, Pencil, PlugZap, Plus, ShieldCheck, Star, Trash2, Upload, X } from 'lucide-react';
+import type { GeminiSafetyThreshold, LlmProfile, LlmProviderKind, LlmReasoningEffort, LlmServiceTier, StudioState, VertexAuthMode } from '../shared/types';
 import { api, errorMessage } from './api';
 import { Button, EmptyState, ErrorNotice, Field, IconButton, Toggle, useTask } from './components';
 import { RisuPresetPanel } from './RisuPresetPanel';
@@ -32,13 +32,19 @@ interface QuickPreset {
   provider: LlmProviderKind;
   baseUrl: string;
   model: string;
+  vertexAuthMode?: VertexAuthMode;
+  vertexLocation?: string;
   warnTos?: boolean;
 }
+
+const VERTEX_LOCATION_PRESETS = ['global', 'us-central1', 'us-east5', 'europe-west4', 'asia-northeast3'] as const;
 
 const PROVIDER_PRESETS: QuickPreset[] = [
   { label: 'OpenAI', name: 'OpenAI', provider: 'openai-compatible', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4.1' },
   { label: 'OpenRouter', name: 'OpenRouter', provider: 'openai-compatible', baseUrl: 'https://openrouter.ai/api/v1', model: 'anthropic/claude-sonnet-4' },
   { label: 'Google Gemini', name: 'Gemini', provider: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-2.5-pro' },
+  { label: 'Vertex AI (API 키)', name: 'Vertex AI', provider: 'vertex', baseUrl: 'https://aiplatform.googleapis.com/v1', model: 'gemini-2.5-pro', vertexAuthMode: 'api-key', vertexLocation: 'global' },
+  { label: 'Vertex AI (JSON)', name: 'Vertex AI (JSON)', provider: 'vertex', baseUrl: 'https://aiplatform.googleapis.com/v1', model: 'gemini-2.5-pro', vertexAuthMode: 'service-account', vertexLocation: 'global' },
   { label: 'Anthropic Claude', name: 'Claude', provider: 'anthropic', baseUrl: 'https://api.anthropic.com/v1', model: 'claude-sonnet-4-20250514' },
   { label: 'GitHub / 프록시', name: 'GitHub', provider: 'openai-compatible', baseUrl: 'https://models.github.ai/inference', model: 'openai/gpt-4.1', warnTos: true },
   { label: 'DeepSeek', name: 'DeepSeek', provider: 'openai-compatible', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
@@ -48,6 +54,7 @@ const PROVIDER_PRESETS: QuickPreset[] = [
 const PROVIDER_LABELS: Record<LlmProviderKind, string> = {
   'openai-compatible': 'OpenAI 호환',
   gemini: 'Google Gemini',
+  vertex: 'Google Vertex AI',
   anthropic: 'Anthropic Claude',
 };
 
@@ -60,6 +67,11 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
   const [baseUrl, setBaseUrl] = useState('https://api.openai.com/v1');
   const [model, setModel] = useState('');
   const [apiKey, setApiKey] = useState('');
+  const [vertexAuthMode, setVertexAuthMode] = useState<VertexAuthMode>('api-key');
+  const [vertexProjectId, setVertexProjectId] = useState('');
+  const [vertexLocation, setVertexLocation] = useState('global');
+  const [parsedSaEmail, setParsedSaEmail] = useState('');
+  const jsonFileRef = useRef<HTMLInputElement>(null);
   const [serviceTier, setServiceTier] = useState<LlmServiceTier>('auto');
   const [temperature, setTemperature] = useState<number | null>(null);
   const [topP, setTopP] = useState<number | null>(null);
@@ -99,6 +111,10 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
     setBaseUrl('https://api.openai.com/v1');
     setModel('');
     setApiKey('');
+    setVertexAuthMode('api-key');
+    setVertexProjectId('');
+    setVertexLocation('global');
+    setParsedSaEmail('');
     setServiceTier('auto');
     setTemperature(null);
     setTopP(null);
@@ -117,7 +133,25 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
     setProvider(preset.provider);
     setBaseUrl(preset.baseUrl);
     setModel(preset.model);
+    if (preset.provider === 'vertex') {
+      setVertexAuthMode(preset.vertexAuthMode ?? 'api-key');
+      setVertexLocation(preset.vertexLocation ?? 'global');
+    }
     setShowTosWarning(Boolean(preset.warnTos));
+  };
+
+  const inspectServiceAccountInput = (raw: string) => {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith('{')) { setParsedSaEmail(''); return; }
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (typeof parsed.project_id === 'string' && parsed.project_id.trim()) {
+        setVertexProjectId(parsed.project_id.trim());
+      }
+      setParsedSaEmail(typeof parsed.client_email === 'string' ? parsed.client_email.trim() : '');
+    } catch {
+      setParsedSaEmail('');
+    }
   };
 
   const startEdit = (profile: LlmProfile) => {
@@ -127,6 +161,10 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
     setBaseUrl(profile.baseUrl);
     setModel(profile.model);
     setApiKey('');
+    setVertexAuthMode(profile.vertexAuthMode ?? (profile.keyHint.startsWith('SA:') ? 'service-account' : 'api-key'));
+    setVertexProjectId(profile.vertexProjectId ?? '');
+    setVertexLocation(profile.vertexLocation ?? 'global');
+    setParsedSaEmail('');
     setServiceTier(profile.serviceTier ?? 'auto');
     setTemperature(profile.temperature ?? null);
     setTopP(profile.topP ?? null);
@@ -143,6 +181,11 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
     event.preventDefault();
     await task.run(async () => {
       const sharedTuning = {
+        ...(provider === 'vertex' ? {
+          vertexAuthMode,
+          vertexProjectId: vertexProjectId.trim(),
+          vertexLocation: vertexLocation.trim() || 'global',
+        } : {}),
         serviceTier,
         temperature,
         topP,
@@ -278,6 +321,13 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
           </div>
           <div className="account-summary">
             <span>키: {profile.keyHint}</span>
+            {profile.provider === 'vertex' && (
+              <>
+                <span className="tag">{profile.vertexAuthMode === 'service-account' ? 'JSON 인증' : 'API 키'}</span>
+                {profile.vertexLocation && <span>리전: {profile.vertexLocation}</span>}
+                {profile.vertexProjectId && <span>프로젝트: {profile.vertexProjectId}</span>}
+              </>
+            )}
             {profile.serviceTier === 'flex' && <span className="tag accent">Flex</span>}
             {profile.reasoningEffort && profile.reasoningEffort !== 'default' && <span>추론: {profile.reasoningEffort}</span>}
             {profile.temperature != null && <span>온도: {profile.temperature}</span>}
@@ -339,29 +389,112 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
           <input value={name} onChange={event => setName(event.target.value)} placeholder="예: 내 Gemini Pro" required autoComplete="off" />
         </Field>
         <Field label="API 형식">
-          <select value={provider} onChange={event => setProvider(event.target.value as LlmProviderKind)}>
+          <select value={provider} onChange={event => {
+            const next = event.target.value as LlmProviderKind;
+            setProvider(next);
+            if (next === 'vertex' && (!baseUrl.trim() || /api\.openai\.com|generativelanguage\.googleapis\.com|api\.anthropic\.com/.test(baseUrl))) {
+              setBaseUrl('https://aiplatform.googleapis.com/v1');
+            }
+          }}>
             <option value="openai-compatible">OpenAI 호환 (OpenAI · OpenRouter · DeepSeek · Ollama 등)</option>
             <option value="gemini">Google Gemini (generativelanguage)</option>
+            <option value="vertex">Google Vertex AI (API 키 / 서비스 계정 JSON)</option>
             <option value="anthropic">Anthropic Claude (/v1/messages)</option>
           </select>
         </Field>
       </div>
 
+      {provider === 'vertex' && (
+        <>
+          <div className="field">
+            <span className="field-label">Vertex AI 인증 방식</span>
+            <div className="llm-preset-chips" role="group" aria-label="Vertex AI 인증 방식">
+              <button type="button" className={`llm-preset-chip ${vertexAuthMode === 'api-key' ? 'active' : ''}`} onClick={() => setVertexAuthMode('api-key')}>
+                API 키 방식 (Express / API Key)
+              </button>
+              <button type="button" className={`llm-preset-chip ${vertexAuthMode === 'service-account' ? 'active' : ''}`} onClick={() => setVertexAuthMode('service-account')}>
+                서비스 계정 JSON 방식 (GCP JSON)
+              </button>
+            </div>
+            <span className="field-hint">
+              {vertexAuthMode === 'service-account'
+                ? 'GCP 서비스 계정 JSON 키를 붙여넣거나 .json 파일을 불러오면 OAuth2 토큰을 자동 발급해요.'
+                : 'Vertex AI Express Mode API 키(AQ....)로 바로 호출하거나, 아래 프로젝트 ID를 함께 지정해 리전 엔드포인트를 쓸 수 있어요.'}
+            </span>
+          </div>
+
+          <div className="form-grid">
+            <Field label="GCP 프로젝트 ID" hint={vertexAuthMode === 'service-account' ? 'JSON을 넣으면 project_id가 자동 입력돼요.' : 'Vertex Express API 키만 쓸 때는 비워 두세요.'}>
+              <input value={vertexProjectId} onChange={event => setVertexProjectId(event.target.value)} placeholder="my-gcp-project-id" spellCheck={false} />
+            </Field>
+            <Field label="리전 (Location)" hint="Gemini 2.5 / 3 모델은 global을 추천해요.">
+              <input value={vertexLocation} onChange={event => setVertexLocation(event.target.value)} placeholder="global" spellCheck={false} />
+              <div className="llm-preset-chips" style={{ marginTop: 6 }}>
+                {VERTEX_LOCATION_PRESETS.map(loc => (
+                  <button key={loc} type="button" className={`llm-preset-chip ${vertexLocation === loc ? 'active' : ''}`} onClick={() => setVertexLocation(loc)}>
+                    {loc}
+                  </button>
+                ))}
+              </div>
+            </Field>
+          </div>
+        </>
+      )}
+
       <div className="form-grid">
-        <Field label="API Base URL" hint="예: https://api.openai.com/v1">
-          <input value={baseUrl} onChange={event => setBaseUrl(event.target.value)} placeholder="https://api.openai.com/v1" required spellCheck={false} />
+        <Field label="API Base URL" hint={provider === 'vertex' ? '기본값 https://aiplatform.googleapis.com/v1 (커스텀 프록시 주소도 가능)' : '예: https://api.openai.com/v1'}>
+          <input value={baseUrl} onChange={event => setBaseUrl(event.target.value)} placeholder={provider === 'vertex' ? 'https://aiplatform.googleapis.com/v1' : 'https://api.openai.com/v1'} required={provider !== 'vertex'} spellCheck={false} />
         </Field>
-        <Field label="모델 ID" hint="예: gpt-4.1, gemini-2.5-pro, claude-sonnet-4-20250514">
+        <Field label="모델 ID" hint="예: gpt-4.1, gemini-2.5-pro, gemini-2.5-flash, claude-sonnet-4-20250514">
           <input value={model} onChange={event => setModel(event.target.value)} placeholder="사용할 모델 이름" required spellCheck={false} />
         </Field>
       </div>
 
-      <Field
-        label="API 키"
-        hint={editingId ? '비워 두면 기존에 암호화 저장된 키를 그대로 유지해요.' : '로컬 서버(Ollama 등)는 비워 둘 수 있어요.'}
-      >
-        <input type="password" value={apiKey} onChange={event => setApiKey(event.target.value)} placeholder={editingId ? '변경할 때만 새 키 입력' : 'sk-... 또는 API 키'} autoComplete="new-password" spellCheck={false} />
-      </Field>
+      {provider === 'vertex' && vertexAuthMode === 'service-account' ? (
+        <Field
+          label="GCP 서비스 계정 JSON 키"
+          hint={editingId ? '비워 두면 기존에 암호화 저장된 JSON 키를 그대로 유지해요.' : 'GCP IAM → 서비스 계정 → 키(JSON) 파일 내용을 그대로 붙여넣거나 아래 버튼으로 불러오세요.'}
+        >
+          <input
+            ref={jsonFileRef}
+            type="file"
+            accept=".json,application/json"
+            className="visually-hidden"
+            onChange={event => {
+              const file = event.target.files?.[0];
+              event.target.value = '';
+              if (!file) return;
+              void file.text().then(text => {
+                setApiKey(text);
+                inspectServiceAccountInput(text);
+              });
+            }}
+          />
+          <div className="button-row" style={{ marginBottom: 6 }}>
+            <Button type="button" onClick={() => jsonFileRef.current?.click()}>
+              <Upload size={14} />JSON 파일 불러오기 (.json)
+            </Button>
+            {parsedSaEmail && <span className="llm-test-ok">인식됨: {parsedSaEmail}</span>}
+          </div>
+          <textarea
+            rows={5}
+            value={apiKey}
+            onChange={event => {
+              setApiKey(event.target.value);
+              inspectServiceAccountInput(event.target.value);
+            }}
+            placeholder={editingId ? '변경할 때만 새 서비스 계정 JSON 입력' : '{"type":"service_account","project_id":"...","private_key":"-----BEGIN PRIVATE KEY-----...","client_email":"..."}'}
+            spellCheck={false}
+          />
+        </Field>
+      ) : (
+        <Field
+          label={provider === 'vertex' ? 'Vertex API 키' : 'API 키'}
+          hint={editingId ? '비워 두면 기존에 암호화 저장된 키를 그대로 유지해요.' : provider === 'vertex' ? 'Vertex AI Studio / Express Mode에서 발급한 API 키를 입력하세요.' : '로컬 서버(Ollama 등)는 비워 둘 수 있어요.'}
+        >
+          <input type="password" value={apiKey} onChange={event => { setApiKey(event.target.value); if (provider === 'vertex' && event.target.value.trim().startsWith('{')) { setVertexAuthMode('service-account'); inspectServiceAccountInput(event.target.value); } }} placeholder={editingId ? '변경할 때만 새 키 입력' : provider === 'vertex' ? 'AQ.... 또는 Vertex API 키' : 'sk-... 또는 API 키'} autoComplete="new-password" spellCheck={false} />
+        </Field>
+      )}
 
       <div className="field">
         <span className="field-label">처리 모드 (Flex / 기본)</span>
@@ -423,8 +556,8 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
           <Field label="Presence Penalty (-2 ~ 2)" hint="OpenAI 호환 API 표준">
             <input type="number" min={-2} max={2} step={0.1} placeholder="모델 기본" value={presencePenalty ?? ''} onChange={e => setPresencePenalty(e.target.value === '' ? null : Number(e.target.value))} />
           </Field>
-          {provider === 'gemini' && (
-            <Field label="Gemini 공식 Safety Settings 임계값" hint="Google Gemini API 공식 safetySettings 파라미터">
+          {(provider === 'gemini' || provider === 'vertex') && (
+            <Field label="Gemini / Vertex Safety Settings 임계값" hint="Google Gemini · Vertex AI 공식 safetySettings 파라미터">
               <select value={geminiSafetyThreshold} onChange={e => setGeminiSafetyThreshold(e.target.value as GeminiSafetyThreshold)}>
                 <option value="default">API 기본값 (미지정)</option>
                 <option value="BLOCK_MEDIUM_AND_ABOVE">BLOCK_MEDIUM_AND_ABOVE</option>

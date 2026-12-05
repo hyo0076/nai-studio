@@ -47,7 +47,8 @@ export interface ProjectSnapshot {
   createdAt: string;
   project: Project;
 }
-export type LlmProviderKind = 'openai-compatible' | 'gemini' | 'anthropic';
+export type LlmProviderKind = 'openai-compatible' | 'gemini' | 'vertex' | 'anthropic';
+export type VertexAuthMode = 'api-key' | 'service-account';
 export type LlmServiceTier = 'auto' | 'flex';
 export type LlmReasoningEffort = 'default' | 'none' | 'low' | 'medium' | 'high';
 export type GeminiSafetyThreshold = 'default' | 'BLOCK_MEDIUM_AND_ABOVE' | 'BLOCK_ONLY_HIGH' | 'BLOCK_NONE' | 'OFF';
@@ -58,6 +59,9 @@ export interface LlmProfile {
   baseUrl: string;
   model: string;
   keyHint: string;
+  vertexAuthMode?: VertexAuthMode;
+  vertexProjectId?: string;
+  vertexLocation?: string;
   maxTurns: number;
   serviceTier?: LlmServiceTier;
   temperature?: number | null;

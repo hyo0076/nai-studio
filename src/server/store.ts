@@ -3,7 +3,7 @@ import { randomUUID, randomBytes, createCipheriv, createDecipheriv } from 'node:
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_SETTINGS, type Settings, type Account, type Project, type ProjectFolder, type ProjectSnapshot, type LlmProfile, type LlmProviderKind, type LlmServiceTier, type LlmReasoningEffort, type GeminiSafetyThreshold, type LlmRunState, type RisuPromptPreset, type RisuPromptPresetSummary, type Asset, type Job, type StylePreset, type GuideModule, type StudioState } from '../shared/types.js';
+import { DEFAULT_SETTINGS, type Settings, type Account, type Project, type ProjectFolder, type ProjectSnapshot, type LlmProfile, type LlmProviderKind, type VertexAuthMode, type LlmServiceTier, type LlmReasoningEffort, type GeminiSafetyThreshold, type LlmRunState, type RisuPromptPreset, type RisuPromptPresetSummary, type Asset, type Job, type StylePreset, type GuideModule, type StudioState } from '../shared/types.js';
 import { DEFAULT_GUIDE_MODULES } from './design-workflow.js';
 import { BUILTIN_RISU_PRESET_ID, loadBuiltinRisuPreset } from './risup.js';
 
@@ -13,6 +13,28 @@ type StoredLlmProfile = LlmProfile & { encryptedApiKey: string };
 const tables: Table[] = ['projects', 'folders', 'assets', 'jobs', 'accounts', 'styles', 'modules'];
 export const id = () => randomUUID();
 export const now = () => new Date().toISOString();
+
+function extractServiceAccountMeta(key: string): { clientEmail?: string; projectId?: string } | null {
+  if (!key.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(key) as Record<string, unknown>;
+    if (typeof parsed.client_email === 'string' && typeof parsed.private_key === 'string') {
+      return {
+        clientEmail: parsed.client_email.trim(),
+        projectId: typeof parsed.project_id === 'string' ? parsed.project_id.trim() : undefined,
+      };
+    }
+  } catch { /* not JSON */ }
+  return null;
+}
+
+function makeLlmKeyHint(key: string): string {
+  if (!key) return '(키 없음)';
+  const sa = extractServiceAccountMeta(key);
+  if (sa?.clientEmail) return `SA: ${sa.clientEmail}`;
+  if (sa?.projectId) return `JSON (${sa.projectId})`;
+  return `••••${key.slice(-4)}`;
+}
 
 function masterKey(dir: string): Buffer {
   const windows = process.platform === 'win32';
@@ -204,18 +226,31 @@ export class Store {
     const stored = JSON.parse(row.value) as StoredLlmProfile;
     return stored.encryptedApiKey ? this.decrypt(stored.encryptedApiKey) : '';
   }
-  addLlmProfile(input: { name: string; provider: LlmProviderKind; baseUrl: string; model: string; apiKey: string; maxTurns?: number; serviceTier?: LlmServiceTier; temperature?: number | null; topP?: number | null; maxTokens?: number | null; frequencyPenalty?: number | null; presencePenalty?: number | null; reasoningEffort?: LlmReasoningEffort; geminiSafetyThreshold?: GeminiSafetyThreshold; isDefault?: boolean }): LlmProfile {
+  addLlmProfile(input: { name: string; provider: LlmProviderKind; baseUrl: string; model: string; apiKey: string; vertexAuthMode?: VertexAuthMode; vertexProjectId?: string; vertexLocation?: string; maxTurns?: number; serviceTier?: LlmServiceTier; temperature?: number | null; topP?: number | null; maxTokens?: number | null; frequencyPenalty?: number | null; presencePenalty?: number | null; reasoningEffort?: LlmReasoningEffort; geminiSafetyThreshold?: GeminiSafetyThreshold; isDefault?: boolean }): LlmProfile {
     const existing = this.listLlmProfiles();
     const isDefault = input.isDefault === true || existing.length === 0;
     const ts = now();
     const key = input.apiKey.trim();
+    const sa = extractServiceAccountMeta(key);
+    const vertexAuthMode = input.provider === 'vertex'
+      ? (input.vertexAuthMode ?? (sa ? 'service-account' : 'api-key'))
+      : undefined;
+    const vertexProjectId = input.provider === 'vertex'
+      ? ((input.vertexProjectId?.trim() || sa?.projectId || '') || undefined)
+      : undefined;
+    const vertexLocation = input.provider === 'vertex'
+      ? ((input.vertexLocation?.trim() || 'global'))
+      : undefined;
     const profile: StoredLlmProfile = {
       id: id(),
       name: input.name.trim(),
       provider: input.provider,
-      baseUrl: input.baseUrl.trim().replace(/\/+$/, ''),
+      baseUrl: (input.baseUrl.trim() || (input.provider === 'vertex' ? 'https://aiplatform.googleapis.com/v1' : '')).replace(/\/+$/, ''),
       model: input.model.trim(),
-      keyHint: key ? `••••${key.slice(-4)}` : '(키 없음)',
+      keyHint: makeLlmKeyHint(key),
+      ...(vertexAuthMode ? { vertexAuthMode } : {}),
+      ...(vertexProjectId ? { vertexProjectId } : {}),
+      ...(vertexLocation ? { vertexLocation } : {}),
       maxTurns: Math.min(20, Math.max(1, Math.round(input.maxTurns ?? 8))),
       serviceTier: input.serviceTier ?? 'auto',
       temperature: input.temperature ?? null,
@@ -242,17 +277,24 @@ export class Store {
     const { encryptedApiKey: _, ...pub } = profile;
     return pub;
   }
-  updateLlmProfile(profileId: string, patch: { name?: string; provider?: LlmProviderKind; baseUrl?: string; model?: string; apiKey?: string; maxTurns?: number; serviceTier?: LlmServiceTier; temperature?: number | null; topP?: number | null; maxTokens?: number | null; frequencyPenalty?: number | null; presencePenalty?: number | null; reasoningEffort?: LlmReasoningEffort; geminiSafetyThreshold?: GeminiSafetyThreshold; isDefault?: boolean }): LlmProfile {
+  updateLlmProfile(profileId: string, patch: { name?: string; provider?: LlmProviderKind; baseUrl?: string; model?: string; apiKey?: string; vertexAuthMode?: VertexAuthMode; vertexProjectId?: string; vertexLocation?: string; maxTurns?: number; serviceTier?: LlmServiceTier; temperature?: number | null; topP?: number | null; maxTokens?: number | null; frequencyPenalty?: number | null; presencePenalty?: number | null; reasoningEffort?: LlmReasoningEffort; geminiSafetyThreshold?: GeminiSafetyThreshold; isDefault?: boolean }): LlmProfile {
     const row = this.db.prepare('SELECT value FROM llm_profiles WHERE id=?').get(profileId) as { value: string } | undefined;
     if (!row) throw new Error('AI API 프로필을 찾을 수 없습니다.');
     const cur = JSON.parse(row.value) as StoredLlmProfile;
     const newKey = patch.apiKey !== undefined ? patch.apiKey.trim() : undefined;
+    const sa = newKey ? extractServiceAccountMeta(newKey) : null;
+    const nextProvider = patch.provider ?? cur.provider;
+    const nextVertexProjectId = patch.vertexProjectId !== undefined
+      ? (patch.vertexProjectId.trim() || sa?.projectId || undefined)
+      : (cur.vertexProjectId || sa?.projectId || undefined);
     const updated: StoredLlmProfile = {
       ...cur,
       ...(patch.name !== undefined ? { name: patch.name.trim() } : {}),
       ...(patch.provider !== undefined ? { provider: patch.provider } : {}),
-      ...(patch.baseUrl !== undefined ? { baseUrl: patch.baseUrl.trim().replace(/\/+$/, '') } : {}),
+      ...(patch.baseUrl !== undefined ? { baseUrl: (patch.baseUrl.trim() || (nextProvider === 'vertex' ? 'https://aiplatform.googleapis.com/v1' : cur.baseUrl)).replace(/\/+$/, '') } : {}),
       ...(patch.model !== undefined ? { model: patch.model.trim() } : {}),
+      ...(patch.vertexAuthMode !== undefined ? { vertexAuthMode: patch.vertexAuthMode } : {}),
+      ...(nextProvider === 'vertex' ? { vertexProjectId: nextVertexProjectId, vertexLocation: (patch.vertexLocation !== undefined ? patch.vertexLocation.trim() : cur.vertexLocation) || 'global' } : {}),
       ...(patch.maxTurns !== undefined ? { maxTurns: Math.min(20, Math.max(1, Math.round(patch.maxTurns))) } : {}),
       ...(patch.serviceTier !== undefined ? { serviceTier: patch.serviceTier } : {}),
       ...(patch.temperature !== undefined ? { temperature: patch.temperature } : {}),
@@ -263,7 +305,7 @@ export class Store {
       ...(patch.reasoningEffort !== undefined ? { reasoningEffort: patch.reasoningEffort } : {}),
       ...(patch.geminiSafetyThreshold !== undefined ? { geminiSafetyThreshold: patch.geminiSafetyThreshold } : {}),
       ...(patch.isDefault !== undefined ? { isDefault: patch.isDefault } : {}),
-      ...(newKey !== undefined ? { keyHint: newKey ? `••••${newKey.slice(-4)}` : '(키 없음)', encryptedApiKey: newKey ? this.encrypt(newKey) : '' } : {}),
+      ...(newKey !== undefined ? { keyHint: makeLlmKeyHint(newKey), encryptedApiKey: newKey ? this.encrypt(newKey) : '' } : {}),
       updatedAt: now(),
     };
     this.transaction(() => {
