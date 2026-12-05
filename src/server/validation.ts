@@ -69,7 +69,16 @@ export const agentPlanSchema = z.object({
   projectId: makeName(), sourceRevision: z.number().int().positive(), sourceFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
   targetModel: modelSchema, promptContextFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
   exportName: makeName().optional(), negativeTags: makeText().optional(), design: characterDesignInputSchema.optional(),
-  presets: z.array(z.object({ key: makeEmotionKey(), label: makeName(), prompt: makeDesignText(), framing: makeText().optional(), background: makeText().optional(), width: makeDimension().optional(), height: makeDimension().optional(), naturalLanguage: makeText().optional(), negativePrompt: makeText().optional(), enabled: z.boolean().optional(), detachCharacterDesign: z.boolean().optional(), interpretation: makeDesignText() }).strict()).min(1).max(256),
+  presets: z.array(z.object({ presetId: makeName().optional(), previousKey: makeEmotionKey().optional(), key: makeEmotionKey(), label: makeName(), prompt: makeDesignText(), framing: makeText().optional(), background: makeText().optional(), width: makeDimension().optional(), height: makeDimension().optional(), naturalLanguage: makeText().optional(), negativePrompt: makeText().optional(), enabled: z.boolean().optional(), detachCharacterDesign: z.boolean().optional(), interpretation: makeDesignText() }).strict()).min(1).max(256),
+}).strict();
+export const renamePresetsSchema = z.object({
+  projectId: makeName(),
+  renames: z.array(z.object({
+    presetId: makeName().optional(),
+    fromKey: makeEmotionKey().optional(),
+    toKey: makeEmotionKey(),
+    label: makeName().optional(),
+  }).strict()).min(1).max(256),
 }).strict();
 export const setPresetSeedSchema = z.object({
   projectId: makeName(),

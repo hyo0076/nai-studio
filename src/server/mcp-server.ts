@@ -1,7 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { ListToolsRequestSchema, type CallToolResult, type Tool } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import { agentPlanSchema, setPresetSeedSchema, updateStylePromptsSchema, readModuleSchema, mcpRunAgentSchema, projectCreateSchema, batchSchema, exportSchema, folderSchema, folderListSchema, moveProjectsSchema, importCharacterFilesSchema } from './validation.js';
+import { agentPlanSchema, renamePresetsSchema, setPresetSeedSchema, updateStylePromptsSchema, readModuleSchema, mcpRunAgentSchema, projectCreateSchema, batchSchema, exportSchema, folderSchema, folderListSchema, moveProjectsSchema, importCharacterFilesSchema } from './validation.js';
 import { DESIGN_WORKFLOW } from './design-workflow.js';
 import { tagLookupSchema } from './tag-lookup.js';
 import { CODEX_REPAIR_WORKFLOW, getAssetForEditSchema, importEditedAssetSchema } from './codex-repair.js';
@@ -33,7 +33,8 @@ export function createStudioMcpServer(call: StudioMcpHandler, transport: 'stdio'
     read_character:'캐릭터 원문 시트와 외형 태그·프리셋 읽기',
     create_character:'시트와 미설계 감정 슬롯으로 작업 공간 만들기. folderId로 소속 폴더 지정 가능. 이것만으로 디자인이 완료되지 않음',
     get_design_brief:'현재 캐릭터에 적용된 모델·화풍·태그/자연어 작성 규칙, 지문, 시트 전체·필수 감정과 읽을 수 있는 ON 모듈 목록(availableModules) 읽기',
-    apply_character_plan:'캐릭터 디자인(최초 설계 시 필수, 이미 design이 저장된 캐릭터는 생략 가능)과 요청된 프리셋(부분 수정·커스텀 프리셋 추가·비활성화 가능)을 저장. 다른 의상·특수 장면·독립 프롬프트가 필요한 프리셋은 presets[].detachCharacterDesign: true로 설정해 공통 캐릭터 디자인에서 분리 가능. 프리셋별 구도(framing)·배경(background)·해상도(width/height) 개별 지정 가능. 시드는 포함되지 않음',
+    apply_character_plan:'캐릭터 디자인(최초 설계 시 필수, 이미 design이 저장된 캐릭터는 생략 가능)과 요청된 프리셋(부분 수정·커스텀 프리셋 추가·비활성화 가능)을 저장. 기존 프리셋의 key를 이미지 유지한 채 변경할 때는 presets[].presetId 또는 presets[].previousKey를 지정. 다른 의상·특수 장면·독립 프롬프트가 필요한 프리셋은 presets[].detachCharacterDesign: true로 설정해 공통 캐릭터 디자인에서 분리 가능. 프리셋별 구도(framing)·배경(background)·해상도(width/height) 개별 지정 가능. 시드는 포함되지 않음',
+    rename_presets:'기존 프리셋의 파일명 key(및 선택적으로 label)를 생성된 이미지·기록을 100% 유지한 채 변경. 키만 바꿀 때 delete_presets 후 새로 만들면 이미지가 사라지므로 반드시 이 도구를 사용',
     delete_presets:'캐릭터의 불필요한 프리셋 삭제 (all: true로 전체 삭제 또는 presetIds 배열로 선택 삭제). 삭제 전 자동 롤백 스냅샷이 저장됨',
     set_preset_seed:'사용자가 특정 프리셋의 시드 번호를 직접 지정하거나 해제해 달라고 명시적으로 요청했을 때만 호출 (seed 생략 시 해제). AI가 임의로 시드를 정하거나 수정하는 것은 절대 금지',
     update_style_prompts:'사용자가 [설정 → 화풍·퀄리티]에서 AI 화풍 수정을 허용(allowAiStyleEdit=true)하고 화풍·그림체·퀄리티 태그 작성을 요청했을 때만 공통 화풍/퀄리티 프롬프트 수정 및 프리셋 보관함에 저장',
@@ -49,7 +50,7 @@ export function createStudioMcpServer(call: StudioMcpHandler, transport: 'stdio'
     import_character_files:'절대 경로의 PNG/CHARX/텍스트 또는 SDStudio 파일 가져오기. folderId를 지정하면 가져온 캐릭터를 해당 폴더에 저장',
   };
   const deletePresetsSchema=z.object({projectId:z.string().min(1),all:z.boolean().optional(),presetIds:z.array(z.string().min(1)).min(1).max(1000).optional()}).strict();
-  const definitions=[['list_folders',empty],['create_folder',folderSchema],['move_characters',moveProjectsSchema.extend({folderId:mcpFolderId})],['get_asset_for_edit',getAssetForEditSchema],['import_edited_asset',importEditedAssetSchema],['lookup_prompt_tags',tagLookupSchema],['list_characters',folderListSchema.extend({folderId:mcpFolderId.optional()})],['read_character',z.object({projectId:z.string()}).strict()],['get_design_brief',z.object({projectId:z.string()}).strict()],['create_character',projectCreateSchema.extend({folderId:mcpFolderId.optional()})],['apply_character_plan',agentPlanSchema],['delete_presets',deletePresetsSchema],['set_preset_seed',setPresetSeedSchema],['update_style_prompts',updateStylePromptsSchema],['list_modules',empty],['read_module',readModuleSchema],['run_studio_agent',mcpRunAgentSchema],['get_generation_settings',empty],['queue_generation',batchSchema],['get_queue_status',empty],['pause_generation',empty],['resume_generation',empty],['export_assets',exportSchema],['import_character_files',importCharacterFilesSchema.extend({folderId:mcpFolderId.optional()})]] as const;
+  const definitions=[['list_folders',empty],['create_folder',folderSchema],['move_characters',moveProjectsSchema.extend({folderId:mcpFolderId})],['get_asset_for_edit',getAssetForEditSchema],['import_edited_asset',importEditedAssetSchema],['lookup_prompt_tags',tagLookupSchema],['list_characters',folderListSchema.extend({folderId:mcpFolderId.optional()})],['read_character',z.object({projectId:z.string()}).strict()],['get_design_brief',z.object({projectId:z.string()}).strict()],['create_character',projectCreateSchema.extend({folderId:mcpFolderId.optional()})],['apply_character_plan',agentPlanSchema],['rename_presets',renamePresetsSchema],['delete_presets',deletePresetsSchema],['set_preset_seed',setPresetSeedSchema],['update_style_prompts',updateStylePromptsSchema],['list_modules',empty],['read_module',readModuleSchema],['run_studio_agent',mcpRunAgentSchema],['get_generation_settings',empty],['queue_generation',batchSchema],['get_queue_status',empty],['pause_generation',empty],['resume_generation',empty],['export_assets',exportSchema],['import_character_files',importCharacterFilesSchema.extend({folderId:mcpFolderId.optional()})]] as const;
   const toolDeclarations: Tool[] = [];
   for(const [tool,schema] of definitions) {
     const description=descriptions[tool];

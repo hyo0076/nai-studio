@@ -8,6 +8,7 @@ import { Store } from '../src/server/store.js';
 import { Studio, composePrompt } from '../src/server/studio.js';
 import { compileCharacterTags, designSourceFingerprint, designStatus, IDENTITY_PARTS, promptContextFingerprint, sourceSheetHash } from '../src/server/design.js';
 import type { Job } from '../src/shared/types.js';
+import sharp from 'sharp';
 import { mechanicalPlan } from './helpers.js';
 
 async function harness(t: TestContext) {
@@ -329,4 +330,61 @@ test('detached preset omits shared character tags, natural language, and charact
     detachCharacterDesign: true,
   });
   assert.equal(studio.enqueue({ projectIds: [emptyChar.id], presetIds: [detachedOnly.id] }).queued, 1);
+});
+
+test('renaming preset keys via renamePresets, apply_character_plan, or rollback preserves generated images and history', async t => {
+  const { studio, store } = await harness(t);
+  const project = studio.createProject({ name: '키변경 테스트', sheet: '밝은 대학생.' });
+  const planned = studio.saveAgentPlan(mechanicalPlan(project, store.settings));
+  const p0 = planned.presets[0]!; // neutral
+  const p1 = planned.presets[1]!; // happy
+
+  const pngBytes = await sharp({ create: { width: 8, height: 8, channels: 4, background: { r: 240, g: 160, b: 190, alpha: 1 } } }).png().toBuffer();
+  const asset0 = await studio.saveAsset(planned.id, p0.id, pngBytes, 'generated', 'neutral.png', true);
+  const asset1 = await studio.saveAsset(planned.id, p1.id, pngBytes, 'generated', 'happy.png', true);
+
+  // 1. renamePresets renames in-place and supports key swapping while keeping resultAssetId & id
+  const swapped = studio.renamePresets({
+    projectId: planned.id,
+    renames: [
+      { fromKey: p0.key, toKey: p1.key },
+      { fromKey: p1.key, toKey: p0.key },
+    ],
+  });
+  assert.equal(swapped.renamed, 2);
+  const afterSwap0 = swapped.project.presets.find(p => p.id === p0.id)!;
+  const afterSwap1 = swapped.project.presets.find(p => p.id === p1.id)!;
+  assert.equal(afterSwap0.key, p1.key);
+  assert.equal(afterSwap0.resultAssetId, asset0.id);
+  assert.equal(afterSwap1.key, p0.key);
+  assert.equal(afterSwap1.resultAssetId, asset1.id);
+
+  // 2. apply_character_plan renames via presetId and previousKey without losing resultAssetId
+  const current = studio.project(planned.id);
+  const plan = mechanicalPlan(current, store.settings);
+  plan.presets = [
+    { ...plan.presets.find(x => x.key === afterSwap0.key)!, presetId: p0.id, key: 'calm_portrait', label: '차분함' },
+    { ...plan.presets.find(x => x.key === afterSwap1.key)!, previousKey: afterSwap1.key, key: 'bright_smile', label: '활짝 웃음' },
+  ];
+  const saved = studio.saveAgentPlan(plan);
+  const renamed0 = saved.presets.find(p => p.id === p0.id)!;
+  const renamed1 = saved.presets.find(p => p.id === p1.id)!;
+  assert.equal(renamed0.key, 'calm_portrait');
+  assert.equal(renamed0.resultAssetId, asset0.id);
+  assert.equal(renamed1.key, 'bright_smile');
+  assert.equal(renamed1.resultAssetId, asset1.id);
+
+  // Export uses the new keys and still includes the preserved images
+  const exported = await studio.export({ projectIds: [planned.id], presetKeys: ['calm_portrait', 'bright_smile'] });
+  assert.equal(exported.files.length, 2);
+  assert.ok(exported.files.some(f => f.name.includes('calm_portrait') && f.assetId === asset0.id));
+  assert.ok(exported.files.some(f => f.name.includes('bright_smile') && f.assetId === asset1.id));
+
+  // 3. Rollback to pre-rename snapshot still keeps the generated image matched by preset id
+  const snaps = studio.listProjectSnapshots(planned.id);
+  const preSwapSnap = snaps.find(s => s.label.includes('프리셋 키'));
+  assert.ok(preSwapSnap);
+  const rolled = studio.rollbackProject(planned.id, { snapshotId: preSwapSnap!.id, restoreImageSelections: false });
+  assert.equal(rolled.project.presets.find(p => p.id === p0.id)?.resultAssetId, asset0.id);
+  assert.equal(rolled.project.presets.find(p => p.id === p1.id)?.resultAssetId, asset1.id);
 });

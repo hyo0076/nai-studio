@@ -4,7 +4,7 @@ import { Studio, StudioError } from './studio.js';
 import { id, now } from './store.js';
 import { buildDesignBrief, DESIGN_WORKFLOW } from './design-workflow.js';
 import { inlineToolSchema, mcpFolderId } from './mcp-schema.js';
-import { agentPlanSchema, batchSchema, exportSchema, folderListSchema, folderSchema, moveProjectsSchema, projectCreateSchema, readModuleSchema, setPresetSeedSchema, updateStylePromptsSchema, validateAgentTags } from './validation.js';
+import { agentPlanSchema, batchSchema, exportSchema, folderListSchema, folderSchema, moveProjectsSchema, projectCreateSchema, readModuleSchema, renamePresetsSchema, setPresetSeedSchema, updateStylePromptsSchema, validateAgentTags } from './validation.js';
 import { lookupPromptTags, tagLookupSchema } from './tag-lookup.js';
 import { inspectPromptPlan } from './prompt-policy.js';
 import { renderRisuPresetMessages, type RisuStructuredMessage } from './risup.js';
@@ -591,8 +591,13 @@ function buildAgentTools(studio: Studio, allowQueueGeneration: boolean, mode: 'c
   const tools: ToolDef[] = [
     {
       name: 'apply_character_plan',
-      description: '캐릭터 디자인(최초 설계 시 필수, 이미 design이 있으면 생략 가능)과 요청된 프리셋(부분 수정·커스텀 프리셋 추가·불필요한 프리셋 비활성화 가능)을 저장. 다른 의상·특수 장면 등 공통 외형과 충돌하는 프리셋은 presets[].detachCharacterDesign: true로 설정해 공통 캐릭터 디자인에서 분리 가능',
+      description: '캐릭터 디자인(최초 설계 시 필수, 이미 design이 있으면 생략 가능)과 요청된 프리셋(부분 수정·커스텀 프리셋 추가·불필요한 프리셋 비활성화 가능)을 저장. 기존 프리셋의 key를 이미지 유지한 채 바꾸려면 presets[].presetId 또는 presets[].previousKey를 함께 전달. 다른 의상·특수 장면 등 공통 외형과 충돌하는 프리셋은 presets[].detachCharacterDesign: true로 설정해 공통 캐릭터 디자인에서 분리 가능',
       parameters: inlineToolSchema(agentPlanSchema),
+    },
+    {
+      name: 'rename_presets',
+      description: '기존 프리셋의 파일명 key(및 선택적으로 label)를 생성된 이미지·기록을 100% 유지한 채 변경. 키 변경 시 절대 delete_presets 후 새로 만들지 말고 이 도구를 사용하세요.',
+      parameters: inlineToolSchema(renamePresetsSchema),
     },
     {
       name: 'lookup_prompt_tags',
@@ -706,6 +711,7 @@ async function executeAgentTool(studio: Studio, tool: string, args: Record<strin
             existingNegativeTags: brief.existingNegativeTags,
             existingDesign: brief.existingDesign,
             requiredPresets: brief.requiredPresets.map(p => ({
+              id: p.id,
               key: p.key,
               label: p.label,
               existingPrompt: p.existingPrompt,
@@ -721,6 +727,8 @@ async function executeAgentTool(studio: Studio, tool: string, args: Record<strin
         const parsed = z.object({ projectId: z.string().min(1), all: z.boolean().optional(), presetIds: z.array(z.string().min(1)).min(1).max(1000).optional() }).strict().parse(args);
         return { ok: true, body: studio.deletePresets(parsed.projectId, { all: parsed.all, presetIds: parsed.presetIds }) };
       }
+      case 'rename_presets':
+        return { ok: true, body: studio.renamePresets(args) };
       case 'set_preset_seed':
         return { ok: true, body: studio.setPresetSeed(args) };
       case 'list_modules':

@@ -5,7 +5,7 @@ import AdmZip from 'adm-zip';
 import sharp from 'sharp';
 import { Store, id, now } from './store.js';
 import { EMOTIONS, type Project, type ProjectFolder, type ProjectSnapshot, type SnapshotSource, type Preset, type Settings, type Asset, type Job, type Reference, type ExportOptions, type Account, type StylePreset, type GuideModule } from '../shared/types.js';
-import { settingsSchema, projectCreateSchema, projectPatchSchema, presetSchema, batchSchema, uiBatchSchema, addReferencesFromAssetsSchema, exportSchema, agentPlanSchema, setPresetSeedSchema, updateStylePromptsSchema, folderStyleSchema, readModuleSchema, checkpointSchema, rollbackProjectSchema, rollbackFolderSchema, validateAgentTags, folderSchema, folderIdSchema, moveProjectsSchema } from './validation.js';
+import { settingsSchema, projectCreateSchema, projectPatchSchema, presetSchema, batchSchema, uiBatchSchema, addReferencesFromAssetsSchema, exportSchema, agentPlanSchema, renamePresetsSchema, setPresetSeedSchema, updateStylePromptsSchema, folderStyleSchema, readModuleSchema, checkpointSchema, rollbackProjectSchema, rollbackFolderSchema, validateAgentTags, folderSchema, folderIdSchema, moveProjectsSchema } from './validation.js';
 import { BUILTIN_DANBOORU_OFFLINE_MODULE_ID, BUILTIN_E621_FURRY_MODULE_ID, BUILTIN_WORKFLOW_MODULE_ID } from './design-workflow.js';
 import { fetchSubscription, generateImage, NovelAIError, isFreeEligible } from './novelai.js';
 import { parseImport } from './imports.js';
@@ -214,9 +214,10 @@ export class Studio {
   }
   private restoreProjectFromSnapshot(current: Project, snap: ProjectSnapshot, restoreImageSelections: boolean): Project {
     const validAssets = new Set(this.store.list<Asset>('assets').filter(a => a.projectId === current.id).map(a => a.id));
+    const currentById = new Map(current.presets.map(p => [p.id, p]));
     const currentByKey = new Map(current.presets.map(p => [p.key, p]));
     const restoredPresets: Preset[] = snap.project.presets.map(sp => {
-      const cur = currentByKey.get(sp.key);
+      const cur = currentById.get(sp.id) ?? currentByKey.get(sp.key);
       const keepResult = restoreImageSelections
         ? (sp.resultAssetId && validAssets.has(sp.resultAssetId) ? sp.resultAssetId : cur?.resultAssetId ?? null)
         : (cur?.resultAssetId ?? (sp.resultAssetId && validAssets.has(sp.resultAssetId) ? sp.resultAssetId : null));
@@ -259,7 +260,7 @@ export class Studio {
         const snapPreset = snap.project.presets.find(p => p.key === data.presetKey);
         if (!snapPreset) throw new StudioError('해당 스냅샷에 선택한 프리셋이 존재하지 않습니다.', 404);
         const validAssets = new Set(this.store.list<Asset>('assets').filter(a => a.projectId === current.id).map(a => a.id));
-        const existingIdx = current.presets.findIndex(p => p.key === data.presetKey);
+        const existingIdx = current.presets.findIndex(p => p.id === snapPreset.id || p.key === data.presetKey);
         const cur = existingIdx >= 0 ? current.presets[existingIdx]! : undefined;
         const keepResult = restoreImageSelections
           ? (snapPreset.resultAssetId && validAssets.has(snapPreset.resultAssetId) ? snapPreset.resultAssetId : cur?.resultAssetId ?? null)
@@ -449,13 +450,69 @@ export class Studio {
       }
       if (plan.negativeTags !== undefined) project.negativeTags = plan.negativeTags;
       if (plan.exportName !== undefined) project.exportName = plan.exportName;
-      for (const spec of plan.presets) {
-        const existing = project.presets.find(preset => preset.key === spec.key);
-        if (existing) Object.assign(existing, spec, { seed: existing.seed ?? null, naturalLanguage: spec.naturalLanguage ?? '', revision: existing.revision + 1 });
-        else project.presets.push({ ...makePreset(spec.key,spec.label,spec.prompt), ...spec, naturalLanguage: spec.naturalLanguage ?? '' });
+      const matchedExistingIds = new Set<string>();
+      const plannedTargets = plan.presets.map(spec => {
+        let existing: Preset | undefined;
+        if (spec.presetId) {
+          existing = project.presets.find(preset => preset.id === spec.presetId);
+          if (!existing) throw new StudioError(`프리셋 ID(${spec.presetId})를 찾을 수 없습니다.`, 404);
+        } else if (spec.previousKey) {
+          existing = project.presets.find(preset => preset.key === spec.previousKey);
+          if (!existing) throw new StudioError(`기존 프리셋 키(${spec.previousKey})를 찾을 수 없습니다.`, 404);
+        } else {
+          existing = project.presets.find(preset => preset.key === spec.key);
+        }
+        if (existing) {
+          if (matchedExistingIds.has(existing.id)) throw new StudioError(`같은 프리셋(${existing.key})을 중복 수정할 수 없습니다.`);
+          matchedExistingIds.add(existing.id);
+        }
+        return { spec, existing };
+      });
+      for (const { spec, existing } of plannedTargets) {
+        const { presetId: _presetId, previousKey: _previousKey, ...patch } = spec;
+        if (existing) Object.assign(existing, patch, { seed: existing.seed ?? null, naturalLanguage: patch.naturalLanguage ?? '', revision: existing.revision + 1 });
+        else project.presets.push({ ...makePreset(patch.key, patch.label, patch.prompt), ...patch, naturalLanguage: patch.naturalLanguage ?? '' });
+      }
+      const finalKeys = new Set<string>();
+      for (const preset of project.presets) {
+        if (finalKeys.has(preset.key)) throw new StudioError(`이미 존재하는 감정 키입니다: ${preset.key}`);
+        finalKeys.add(preset.key);
       }
       project.revision++; project.updatedAt = timestamp;
       return this.store.put('projects', project);
+    });
+  }
+  renamePresets(input: unknown) {
+    const data = renamePresetsSchema.parse(input);
+    return this.store.transaction(() => {
+      const project = this.project(data.projectId);
+      const targets: Array<{ preset: Preset; toKey: string; label?: string }> = [];
+      const seenIds = new Set<string>();
+      for (const item of data.renames) {
+        if (!item.presetId && !item.fromKey) throw new StudioError('키를 변경할 프리셋의 presetId 또는 fromKey를 지정하세요.');
+        const preset = item.presetId
+          ? project.presets.find(p => p.id === item.presetId)
+          : project.presets.find(p => p.key === item.fromKey);
+        if (!preset) throw new StudioError(`프리셋(${item.presetId ?? item.fromKey})을 찾을 수 없습니다.`, 404);
+        if (seenIds.has(preset.id)) throw new StudioError(`같은 프리셋(${preset.key})을 중복 변경할 수 없습니다.`);
+        seenIds.add(preset.id);
+        targets.push({ preset, toKey: item.toKey, label: item.label });
+      }
+      this.recordSnapshot(project, 'manual', `프리셋 키 ${targets.length}개 변경 전`);
+      for (const { preset, toKey, label } of targets) {
+        preset.key = toKey;
+        if (label !== undefined) preset.label = label;
+        preset.revision++;
+      }
+      const finalKeys = new Set<string>();
+      for (const preset of project.presets) {
+        if (finalKeys.has(preset.key)) throw new StudioError(`이미 존재하는 감정 키입니다: ${preset.key}`);
+        finalKeys.add(preset.key);
+      }
+      project.revision++;
+      project.updatedAt = now();
+      const saved = this.store.put('projects', project);
+      return { project: saved, renamed: targets.length };
     });
   }
   setPresetSeed(input: unknown) {
