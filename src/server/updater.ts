@@ -5,7 +5,7 @@ import type { UpdateCheckResult } from '../shared/types.js';
 
 let cached: { repo: string; at: number; result: UpdateCheckResult & { zipAssetUrl?: string | null } } | null = null;
 const CACHE_TTL_MS = 15 * 60 * 1000;
-const ALLOWED_PREFIXES = ['dist/', 'src/', 'scripts/'];
+const ALLOWED_PREFIXES = ['dist/', 'src/', 'scripts/', 'dictionaries/', 'presets/'];
 const ALLOWED_FILES = new Set(['package.json', 'package-lock.json', 'README.md', 'index.html', 'NAI-Studio.cmd', 'Stop-NAI-Studio.cmd', 'Nyoru-Studio.cmd', 'Stop-Nyoru-Studio.cmd', 'tsconfig.json', 'tsconfig.server.json', 'vite.config.ts']);
 
 export function normalizeGithubRepo(raw?: string): string {
@@ -72,7 +72,7 @@ export async function checkGithubUpdate(rootDir: string, configuredRepo?: string
       const result = {
         configured: true, repo, currentVersion, latestVersion, updateAvailable,
         releaseUrl: data.html_url ?? `https://github.com/${repo}/releases`,
-        releaseNotes: typeof data.body === 'string' ? data.body.slice(0, 4000) : null,
+        releaseNotes: typeof data.body === 'string' ? data.body.slice(0, 24000) : null,
         publishedAt: data.published_at ?? null,
         zipAssetUrl: zipAsset?.browser_download_url ?? null,
       };
@@ -90,7 +90,7 @@ export async function checkGithubUpdate(rootDir: string, configuredRepo?: string
   }
 }
 
-export async function applyGithubUpdate(rootDir: string, configuredRepo?: string): Promise<{ updatedTo: string; filesWritten: number }> {
+export async function applyGithubUpdate(rootDir: string, configuredRepo?: string): Promise<{ updatedTo: string; filesWritten: number; releaseNotes: string | null; releaseUrl: string | null }> {
   const info = await checkGithubUpdate(rootDir, configuredRepo, true);
   if (!info.updateAvailable || !info.latestVersion) throw new Error('적용할 새 업데이트가 없습니다.');
   if (!info.zipAssetUrl) throw new Error('Release에 배포용 .zip 파일이 첨부되어 있지 않습니다. GitHub 페이지에서 직접 내려받아 주세요.');
@@ -138,5 +138,5 @@ export async function applyGithubUpdate(rootDir: string, configuredRepo?: string
   }
   if (filesWritten === 0) throw new Error('적용 가능한 업데이트 파일을 찾지 못했습니다.');
   cached = null;
-  return { updatedTo: info.latestVersion, filesWritten };
+  return { updatedTo: info.latestVersion, filesWritten, releaseNotes: info.releaseNotes ?? null, releaseUrl: info.releaseUrl ?? null };
 }

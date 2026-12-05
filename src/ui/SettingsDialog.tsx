@@ -11,7 +11,7 @@ import { ThemePickerPanel, type ThemeId } from './ThemePicker';
 type Tab = 'prompts' | 'generation' | 'theme' | 'modules' | 'llm' | 'accounts' | 'integration';
 const models = [['v4.5-full', 'V4.5 Full'], ['v4.5-curated', 'V4.5 Curated'], ['v5-full', 'V5 Full'], ['v5-curated', 'V5 Curated']];
 
-export function SettingsDialog({ state, theme, onSelectTheme, onClose, refresh, initialTab = 'prompts' }: { state: StudioState; theme: ThemeId; onSelectTheme: (theme: ThemeId) => void; onClose: () => void; refresh: () => Promise<void>; initialTab?: Tab }) {
+export function SettingsDialog({ state, theme, onSelectTheme, onOpenChangelog, onClose, refresh, initialTab = 'prompts' }: { state: StudioState; theme: ThemeId; onSelectTheme: (theme: ThemeId) => void; onOpenChangelog?: () => void; onClose: () => void; refresh: () => Promise<void>; initialTab?: Tab }) {
   const [tab, setTab] = useState<Tab>(initialTab);
   const [draft, setDraft] = useState<Settings>(() => ({ ...state.settings }));
   const [saved, setSaved] = useState(false);
@@ -69,6 +69,7 @@ export function SettingsDialog({ state, theme, onSelectTheme, onClose, refresh, 
             <input value={draft.githubRepo ?? ''} onChange={event => change('githubRepo', event.target.value)} placeholder="예: owner/nai-studio" spellCheck={false} />
           </Field>
           <Button busy={checkingUpdate} onClick={() => void (async () => { setCheckingUpdate(true); try { await api('/api/settings', 'POST', draft); setSaved(true); setUpdateInfo(await api<UpdateCheckResult>('/api/update-check?force=1')); } finally { setCheckingUpdate(false); } })()}><RefreshCw size={15} />확인</Button>
+          {onOpenChangelog && <Button variant="ghost" onClick={onOpenChangelog}><Sparkles size={15} />업데이트 내역</Button>}
         </div>
         {updateInfo && <p className="field-hint">{!updateInfo.configured ? 'GitHub 저장소 주소를 입력하고 확인을 눌러 주세요.' : updateInfo.error ? `확인 실패: ${updateInfo.error}` : updateInfo.updateAvailable ? `새 버전 v${updateInfo.latestVersion}이 출시되었어요! (현재 v${updateInfo.currentVersion})` : `최신 버전을 사용 중이에요 (v${updateInfo.currentVersion}${updateInfo.latestVersion ? ` · 최신 v${updateInfo.latestVersion}` : ''}).`}</p>}
       </section>

@@ -17,6 +17,7 @@ import { isSkipReferenceAnlasConfirm, ReferenceAnlasConfirmDialog, ReferenceDial
 import { RollbackDialog, type RollbackTab } from './RollbackDialog';
 import { AgentDialog } from './AgentDialog';
 import { ExternalImageDialog } from './ExternalImageDialog';
+import { ChangelogDialog } from './ChangelogDialog';
 import { applyThemeToDocument, getInitialTheme, type ThemeId } from './ThemePicker';
 
 type Modal = 'new-project' | 'import' | 'export' | 'settings' | 'modules' | 'llm' | 'accounts' | 'integration' | 'queue' | 'new-preset' | 'worldcup' | 'references' | 'rollback' | 'agent' | null;
@@ -39,7 +40,11 @@ export function App() {
   useEffect(() => { applyThemeToDocument(theme); }, [theme]);
   const [updateAlert, setUpdateAlert] = useState<(UpdateCheckResult & { zipAssetUrl?: string | null }) | null>(null);
   const [updateDismissed, setUpdateDismissed] = useState(false);
-  const [updateDone, setUpdateDone] = useState<string | null>(null);
+  const [updateDone, setUpdateDone] = useState<{ version: string; notes: string | null; releaseUrl?: string | null } | null>(null);
+  const [appVersion, setAppVersion] = useState<string>('');
+  const [changelogOpen, setChangelogOpen] = useState(false);
+  const [changelogJustUpdated, setChangelogJustUpdated] = useState(false);
+  const [pendingChangelog, setPendingChangelog] = useState<{ version: string; notes: string | null; releaseUrl?: string | null; applied?: boolean } | null>(null);
   const [modal, setModal] = useState<Modal>(null); const [editingAsset, setEditingAsset] = useState<Asset | null>(null);
   const [pendingGenerate, setPendingGenerate] = useState<{ payload: GeneratePayload; activeRefCount: number; onQueued?: (result: { queued: number; batchId: string | null }) => void } | null>(null);
   const [projectMenu, setProjectMenu] = useState<ProjectMenuPosition | null>(null);
@@ -88,7 +93,20 @@ export function App() {
   }, [state, selectedProjectId, selectedFolderId]);
   useEffect(() => { if (selectedFolderId !== undefined) localStorage.setItem('nai-studio-folder', selectedFolderId ?? 'unfiled'); }, [selectedFolderId]);
   useEffect(() => {
-    void api<UpdateCheckResult>('/api/update-check').then(info => { if (info.updateAvailable) setUpdateAlert(info); }).catch(() => {});
+    void api<{ version?: string }>('/api/health').then(info => {
+      const ver = info.version?.trim() || '';
+      if (!ver) return;
+      setAppVersion(ver);
+      try {
+        const lastSeen = localStorage.getItem('nai-studio-last-seen-version');
+        if (lastSeen !== ver) {
+          setChangelogJustUpdated(true);
+          setPendingChangelog(null);
+          setChangelogOpen(true);
+        }
+      } catch { /* ignore storage errors */ }
+    }).catch(() => {});
+    void api<UpdateCheckResult & { zipAssetUrl?: string | null }>('/api/update-check').then(info => { if (info.updateAvailable) setUpdateAlert(info); }).catch(() => {});
   }, []);
   useEffect(() => { localStorage.setItem('nai-studio-tile-size', tileSize); }, [tileSize]);
   useEffect(() => { if (selectedProjectId) localStorage.setItem('nai-studio-project', selectedProjectId); setSelectedPresetId(''); setSelectedAssets(new Set()); setSelectedPresetIds([]); setSyncedPresetIds(null); }, [selectedProjectId]);
@@ -232,11 +250,13 @@ export function App() {
       <div className="workspace-scroll"><ErrorNotice message={connectionError} /><ErrorNotice message={task.error} onDismiss={() => task.setError(null)} />
         {updateDone ? <div className="update-banner" role="status">
           <Sparkles size={16} />
-          <span><strong>v{updateDone}</strong> 파일 업데이트가 완료되었어요! 내 캐릭터·이미지 데이터는 그대로 보존됩니다. 서버를 재시작(`Stop-Nyoru-Studio.cmd` → `Nyoru-Studio.cmd`)하면 완전 적용돼요.</span>
+          <span><strong>v{updateDone.version}</strong> 파일 업데이트가 완료되었어요! 내 캐릭터·이미지 데이터는 그대로 보존됩니다. 서버를 재시작(`Stop-Nyoru-Studio.cmd` → `Nyoru-Studio.cmd`)하면 완전 적용돼요.</span>
+          <Button onClick={() => { setPendingChangelog({ version: updateDone.version, notes: updateDone.notes, releaseUrl: updateDone.releaseUrl, applied: true }); setChangelogJustUpdated(false); setChangelogOpen(true); }}>업데이트 내역 보기</Button>
         </div> : updateAlert?.updateAvailable && !updateDismissed && <div className="update-banner" role="status">
           <Sparkles size={16} />
           <span>새 업데이트 <strong>v{updateAlert.latestVersion}</strong>이 출시되었어요! (현재 v{updateAlert.currentVersion})</span>
-          {updateAlert.zipAssetUrl && <Button variant="primary" busy={task.busy} onClick={() => void task.run(async () => { const res = await api<{ updatedTo: string }>('/api/update-apply', 'POST', {}); setUpdateDone(res.updatedTo); })}>지금 자동 업데이트</Button>}
+          <Button onClick={() => { setPendingChangelog({ version: updateAlert.latestVersion || '', notes: updateAlert.releaseNotes, releaseUrl: updateAlert.releaseUrl, applied: false }); setChangelogJustUpdated(false); setChangelogOpen(true); }}>업데이트 내역</Button>
+          {updateAlert.zipAssetUrl && <Button variant="primary" busy={task.busy} onClick={() => void task.run(async () => { const res = await api<{ updatedTo: string; releaseNotes?: string | null; releaseUrl?: string | null }>('/api/update-apply', 'POST', {}); const doneInfo = { version: res.updatedTo, notes: res.releaseNotes ?? updateAlert.releaseNotes ?? null, releaseUrl: res.releaseUrl ?? updateAlert.releaseUrl ?? null }; setUpdateDone(doneInfo); setPendingChangelog({ ...doneInfo, applied: true }); setChangelogJustUpdated(false); setChangelogOpen(true); })}>지금 자동 업데이트</Button>}
           {updateAlert.releaseUrl && <a className="button" href={updateAlert.releaseUrl} target="_blank" rel="noreferrer"><ExternalLink size={14} />릴리즈 보기</a>}
           <IconButton label="알림 닫기" onClick={() => setUpdateDismissed(true)}><X size={15} /></IconButton>
         </div>}
@@ -286,7 +306,7 @@ export function App() {
     {modal === 'new-project' && <NewProjectDialog folders={state.folders ?? []} defaultFolderId={selectedFolderId ?? null} onClose={() => setModal(null)} refresh={refresh} onCreated={created => { chooseProject(created.id, created.folderId ?? null); setModal(null); }} />}
     {modal === 'import' && <ImportDialog folders={state.folders ?? []} defaultFolderId={selectedFolderId ?? null} onClose={() => setModal(null)} refresh={refresh} onImported={(id, folderId) => { if (id) chooseProject(id, folderId); }} />}
     {modal === 'export' && <ExportDialog state={state} project={project} folderId={selectedFolderId ?? null} folderProjectIds={folderProjects.map(item => item.id)} folderName={folderName} initialFolder={exportFolder} selectedAssetIds={[...selectedAssets]} onClose={() => setModal(null)} />}
-    {(modal === 'settings' || modal === 'modules' || modal === 'llm' || modal === 'accounts' || modal === 'integration') && <SettingsDialog state={state} theme={theme} onSelectTheme={setTheme} refresh={refresh} onClose={() => setModal(null)} initialTab={modal === 'modules' ? 'modules' : modal === 'llm' ? 'llm' : modal === 'accounts' ? 'accounts' : modal === 'integration' ? 'integration' : 'prompts'} />}
+    {(modal === 'settings' || modal === 'modules' || modal === 'llm' || modal === 'accounts' || modal === 'integration') && <SettingsDialog state={state} theme={theme} onSelectTheme={setTheme} refresh={refresh} onOpenChangelog={() => { setPendingChangelog(null); setChangelogJustUpdated(false); setChangelogOpen(true); }} onClose={() => setModal(null)} initialTab={modal === 'modules' ? 'modules' : modal === 'llm' ? 'llm' : modal === 'accounts' ? 'accounts' : modal === 'integration' ? 'integration' : 'prompts'} />}
     {modal === 'agent' && <AgentDialog state={state} project={project} folderId={selectedFolderId ?? null} folderProjects={folderProjects} folderName={folderName} onOpenLlmSettings={() => setModal('llm')} onOpenRollback={tab => openRollback(tab)} refresh={refresh} onClose={() => setModal(null)} />}
     {modal === 'queue' && <QueueDialog state={state} currentProjectId={project?.id} currentFolderId={selectedFolderId ?? null} refresh={refresh} onClose={() => setModal(null)} />}
     {modal === 'new-preset' && project && <NewPresetDialog project={project} refresh={refresh} onClose={() => setModal(null)} onCreated={item => { setSelectedPresetId(item.id); setInspectorOpen(true); setDesignFocus(0); setModal(null); }} />}
@@ -300,6 +320,21 @@ export function App() {
         onOpenLlmSettings={() => { setExternalGenPresetIds(null); setModal('llm'); }}
         refresh={refresh}
         onClose={() => setExternalGenPresetIds(null)}
+      />
+    )}
+    {changelogOpen && (
+      <ChangelogDialog
+        currentVersion={appVersion}
+        justUpdatedBanner={changelogJustUpdated}
+        pendingRelease={pendingChangelog}
+        onClose={() => {
+          setChangelogOpen(false);
+          setChangelogJustUpdated(false);
+          setPendingChangelog(null);
+          if (appVersion) {
+            try { localStorage.setItem('nai-studio-last-seen-version', appVersion); } catch { /* ignore */ }
+          }
+        }}
       />
     )}
     {pendingGenerate && <ReferenceAnlasConfirmDialog

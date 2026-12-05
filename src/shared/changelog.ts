@@ -1,0 +1,124 @@
+export interface ReleaseChangeItem {
+  title: string;
+  summary: string;
+  howToUse: string;
+  whereToFind: string;
+  aiSupport: string;
+  manualControl: string;
+  cautions?: string;
+}
+
+export interface ReleaseEntry {
+  version: string;
+  date: string;
+  headline: string;
+  items: ReleaseChangeItem[];
+}
+
+export const RELEASE_CHANGELOG: ReleaseEntry[] = [
+  {
+    version: '0.3.12',
+    date: '2026-12-06',
+    headline: 'GPT·Gemini 이미지 생성 & MCP 빈 슬롯 연결, NAI 인물 위치 위임, Vertex AI 공식 지원, 상세 설정 자동 저장, AI 채팅 Undo',
+    items: [
+      {
+        title: 'GPT / Gemini(·Vertex) 직접 이미지 생성 & MCP 빈 슬롯 이미지 연결',
+        summary: 'NovelAI 외에도 OpenAI GPT 이미지(gpt-image-1 / 1.5)와 Google Gemini · Vertex 이미지(gemini-2.5-flash-image / gemini-3-pro-image-preview)로 스튜디오 안에서 바로 생성할 수 있어요. 또한 외부 MCP(Codex·Antigravity)가 만든 이미지를 빈 프리셋에 바로 꽂아 넣는 import_preset_image 도구가 추가됐어요.',
+        howToUse: 'NAI로 표현하기 까다로운 소품·텍스트·특수 구도만 골라서 GPT나 Gemini로 생성하고, "원본 보관 + 목표 해상도 자동 적용"을 켜 두면 832×1216 같은 기존 NAI 규격에 맞춰 깔끔하게 섞어 쓸 수 있어요.',
+        whereToFind: '오른쪽 상세 편집의 [GPT / Gemini 생성] 버튼, 에셋 보드 다중 선택 상단 바 또는 우클릭 메뉴의 [GPT / Gemini로 생성]',
+        aiSupport: '외부 AI(Codex·Antigravity MCP)는 import_preset_image 도구(fitTargetSize: true 지원)로 빈 슬롯과 기존 슬롯 모두에 이미지를 연결할 수 있어요. 스튜디오 내장 생성은 [설정 → 내장 AI API]에 등록한 OpenAI/Gemini/Vertex 키를 그대로 재사용해요.',
+        manualControl: '프리셋 1개 또는 여러 개를 선택한 뒤 [GPT / Gemini 생성]을 눌러 엔진·프로필·모델·품질/해상도·참고 이미지 전달 여부를 골라 생성하세요.',
+        cautions: 'GPT·Gemini 직접 생성은 등록한 OpenAI/Google 계정의 API 크레딧을 사용해요. 외부 MCP(Antigravity·Codex)에서 import_preset_image를 쓰려면 MCP 서버를 한 번 새로고침해 주세요.',
+      },
+      {
+        title: 'NAI 인물 위치 조절 (AI 위임 토글 + 5×5 그리드)',
+        summary: 'NovelAI V4.5/V5의 공식 캐릭터 좌표 기능(v4_prompt.caption.char_captions + centers + use_coords)을 지원해요. 설정 토글로 AI에게 위치 조절을 위임할지 켜고 끌 수 있어요.',
+        howToUse: '대화 씬이나 풍경·연출 구도에서 캐릭터를 좌측·우측·하단 등으로 자연스럽게 배치하고 싶을 때 토글을 켜 두면 AI가 프리셋별 좌표를 함께 설계해 줘요.',
+        whereToFind: 'AI 위임 토글: [설정 → 생성 설정 → AI에게 인물 위치 조절 위임] / 수동 위치 조절: 오른쪽 상세 편집의 [인물 위치 (NAI 좌표)] 5×5 그리드',
+        aiSupport: '설정 토글을 ON으로 켜면 내장 AI 에이전트와 외부 MCP 모두 apply_character_plan의 presets[].characterPosition({ x, y }: 0~1)으로 인물 좌표를 지정할 수 있어요. OFF면 AI 지정이 자동 차단돼요.',
+        manualControl: '상세 편집의 A1~E5 5×5 그리드 칸을 클릭하거나 X/Y(0.00~1.00) 숫자를 입력하면 즉시 자동 저장돼요. [미지정으로 해제]를 누르면 기본 구도로 돌아가요.',
+        cautions: 'V4.5는 내부적으로 5×5 그리드 중심으로 맞춰지며 V5는 연속 좌표를 더 세밀하게 반영해요. 설정 토글을 바꾼 뒤에는 [설정 저장]을 꼭 눌러 주세요.',
+      },
+      {
+        title: 'Google Vertex AI 공식 지원 (API 키 · 서비스 계정 JSON) 및 400 오류 해결',
+        summary: '내장 AI API에 Google Vertex AI가 정식 추가되어 API 키(Vertex Express)와 GCP 서비스 계정 JSON(.json 파일 불러오기 포함) 둘 다 쓸 수 있어요. 또한 25개 MCP 툴 스키마와 내장 Gemini/Vertex 호출에서 400 INVALID_ARGUMENT를 유발하던 원인들을 전부 제거했어요.',
+        howToUse: 'GCP 크레딧이나 Vertex Express 키가 있다면 [Vertex AI (API 키)] 또는 [Vertex AI (JSON)] 빠른 프리셋 칩을 눌러 바로 연결하세요. Gemini 2.5/3 모델은 리전을 global로 두는 걸 추천해요.',
+        whereToFind: '[설정 → 내장 AI API → 새 AI API 프로필 추가]의 빠른 프리셋 칩 및 API 형식 드롭다운',
+        aiSupport: '내장 AI 에이전트(자유 대화·폴더 일괄)와 내장 Gemini 이미지 생성에서 바로 사용할 수 있고, RisuAI 등 외부 MCP 브릿지가 Vertex AI를 호출할 때 발생하던 스키마 400 오류도 함께 해결됐어요.',
+        manualControl: '인증 방식에서 [API 키 방식] 또는 [서비스 계정 JSON 방식]을 고른 뒤 키를 붙여넣거나 [.json 파일 불러오기]를 누르면 project_id와 이메일이 자동 인식돼요. 저장 후 [연결 테스트]로 확인하세요.',
+        cautions: '서비스 계정 JSON 키는 로컬 PC에 DPAPI + AES-256-GCM으로 암호화 저장되지만, 원본 .json 파일 자체를 외부에 공유하지 않도록 주의해 주세요.',
+      },
+      {
+        title: '상세 설정(감정 프리셋 · 캐릭터 시트) 자동 저장',
+        summary: '오른쪽 상세 편집 패널에서 수동으로 수정할 때 더 이상 [프리셋 저장]이나 [캐릭터 저장] 버튼을 누르지 않아도 바로 자동 적용돼요.',
+        howToUse: '구도·해상도 칩이나 토글을 누르면서 빠르게 여러 프리셋을 손볼 때 클릭 한 번마다 즉시 반영되어 작업 속도가 훨씬 빨라져요.',
+        whereToFind: '오른쪽 상세 편집 패널의 [감정 프리셋] 탭과 [캐릭터 시트] 탭 전체',
+        aiSupport: '수동 편집 전용 편의 기능이에요. 자동 저장된 최신 내용은 AI가 다음 조회 시 바로 읽어 가요.',
+        manualControl: '토글·퀵칩·그리드는 클릭 즉시, 텍스트·숫자 입력은 입력을 멈춘 뒤 약 0.45초 또는 다른 칸/프리셋으로 이동할 때 자동 저장돼요. 상단에 "✓ 자동 적용" 표시가 떠요.',
+        cautions: '파일명 키가 비어 있거나 다른 프리셋과 중복되면 오류 안내가 뜨고 저장이 보류돼요. 올바른 키로 고치면 즉시 다시 자동 저장돼요.',
+      },
+      {
+        title: '프리셋 키(key) 변경 시 이미지 보존 & AI 전용 rename_presets 도구',
+        summary: '이미지가 이미 생성된 프리셋의 파일명 키(key)를 도중에 바꿔도 기존 이미지와 히스토리가 사라지지 않아요. 롤백 시에도 프리셋 ID 기준으로 이미지를 안전하게 유지해요.',
+        howToUse: '내보내기 파일명 규칙을 나중에 통일하고 싶을 때 이미지 재생성 없이 키 이름만 깔끔하게 일괄 정리할 수 있어요.',
+        whereToFind: '수동: 상세 편집의 [파일명 키] 입력란 / AI: 내장 AI 에이전트 또는 외부 MCP의 rename_presets 도구',
+        aiSupport: '내장 AI와 외부 MCP 모두 rename_presets 도구(키 맞바꾸기 포함) 또는 apply_character_plan의 presetId/previousKey로 이미지를 100% 보존한 채 키를 바꿀 수 있어요.',
+        manualControl: '상세 편집에서 [파일명 키]를 원하는 영문 소문자 키로 바꾸면 자동 저장되며 기존 이미지는 그대로 유지돼요.',
+        cautions: '외부 MCP에서 rename_presets를 쓰려면 MCP 연결을 한 번 새로고침해 주세요.',
+      },
+      {
+        title: '내장 AI 에이전트 이전 응답 되돌리기(Undo) & 특정 프리셋만 ZIP 내보내기',
+        summary: 'AI 에이전트 자유 대화에서 직전 응답으로 되돌리는 Undo 버튼과 이전 AI 말풍선으로 바로 점프하는 기능이 추가됐어요. 또 AI가 export_assets로 특정 프리셋 키(예: eating, drinking)만 골라 ZIP으로 묶어 내보낼 수 있어요.',
+        howToUse: 'AI가 의도와 다르게 답했을 때 새 채팅방을 파지 않고 [이전 응답으로 (Undo)]를 눌러 질문을 살짝 고쳐 바로 다시 보낼 수 있어요.',
+        whereToFind: 'Undo: [AI 에이전트] 창 하단 [이전 응답으로 (Undo)] 버튼 및 이전 AI 말풍선 우측 상단 [이 응답으로 돌아가기]',
+        aiSupport: 'AI에게 "미노리 폴더에서 eating이랑 drinking 프리셋만 ZIP으로 내보내 줘"처럼 말하면 export_assets(presetKeys)로 한 번에 추출해 줘요.',
+        manualControl: '하단 [이전 응답으로 (Undo)]를 누르면 마지막 질문·응답이 취소되고 내 질문이 입력창에 다시 채워져요. 여러 턴 전으로 가려면 해당 AI 말풍선의 [이 응답으로 돌아가기]를 누르세요.',
+        cautions: '대화 Undo는 채팅 기록과 AI 컨텍스트만 되돌려요. AI가 이미 수정한 캐릭터·프리셋 데이터 자체를 되돌리려면 바로 옆의 [결과 롤백] 버튼을 함께 사용해 주세요.',
+      },
+    ],
+  },
+  {
+    version: '0.3.11',
+    date: '2026-12-05',
+    headline: '와이드 다중 채팅 AI 에이전트, 내장 Nyoru Studio 프리셋, 공통 디자인 분리 토글, 새 이미지 알림 탭 & 검수 월드컵 뒤로가기',
+    items: [
+      {
+        title: '프리셋별 공통 캐릭터 디자인 분리 토글 (detachCharacterDesign)',
+        summary: '특정 프리셋에서 공통 외형 태그·자연어·캐릭터 네거티브를 빼고 단독 프롬프트로만 생성할 수 있어요.',
+        howToUse: '평소 의상과 완전히 다른 복장, 특수 장면, 2인 이상 구도처럼 공통 외형 태그와 충돌하는 프리셋에 켜 두면 깔끔하게 생성돼요.',
+        whereToFind: '오른쪽 상세 편집 → [공통 캐릭터 디자인에서 분리 (독립 프롬프트)] 토글',
+        aiSupport: '내장 AI와 외부 MCP 모두 apply_character_plan의 presets[].detachCharacterDesign: true로 자동 설정할 수 있어요.',
+        manualControl: '상세 편집에서 토글을 켜고 해당 프리셋의 태그 칸에 인물과 장면 태그를 직접 적어 주세요.',
+        cautions: '스튜디오 공통 화풍·퀄리티·배경 설정은 분리 상태에서도 그대로 유지돼요.',
+      },
+      {
+        title: '새 이미지 알림 점 · 알림 탭 · 검수 월드컵 뒤로가기',
+        summary: '새로 생성된 이미지에 알림 점이 표시되고, [알림] 탭에서 아직 확인하지 않은 새 이미지만 모아 볼 수 있어요. 검수 월드컵에서도 실수 시 뒤로가기(Z)가 가능해졌어요.',
+        howToUse: '대량 생성 후 [알림] 탭에서 새 결과물을 하나씩 확인하거나 [검수 월드컵]을 돌리면 알림 점이 자동으로 정리돼요.',
+        whereToFind: '에셋 보드 상단의 [알림] 탭, [알림 모두 끄기] 버튼, [검수 월드컵] 창 하단 뒤로가기 버튼',
+        aiSupport: 'UI 확인·검수 전용 기능이에요.',
+        manualControl: '[알림] 탭에서 이미지를 눌러 확인해도 탭이나 캐릭터를 바꿀 때까지 목록이 바로 사라지지 않으며, 한 번에 지우려면 [알림 모두 끄기]를 누르세요.',
+      },
+    ],
+  },
+];
+
+export function formatReleaseNotesMarkdown(entry: ReleaseEntry): string {
+  const lines: string[] = [
+    `## Nyoru Studio v${entry.version} (${entry.date})`,
+    '',
+    `> ${entry.headline}`,
+    '',
+  ];
+  for (const item of entry.items) {
+    lines.push(`### ✨ ${item.title}`);
+    lines.push(`- **업데이트 내용**: ${item.summary}`);
+    lines.push(`- **어떻게 쓰면 좋아요**: ${item.howToUse}`);
+    lines.push(`- **어디에 있어요**: ${item.whereToFind}`);
+    lines.push(`- **AI 사용 가능 여부**: ${item.aiSupport}`);
+    lines.push(`- **수동 설정 방법**: ${item.manualControl}`);
+    if (item.cautions) lines.push(`- **⚠️ 주의할 점**: ${item.cautions}`);
+    lines.push('');
+  }
+  return lines.join('\n').trim();
+}
