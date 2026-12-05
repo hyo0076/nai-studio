@@ -763,7 +763,10 @@ details[open] > summary { color: var(--color-ink); }
 .agent-bubble { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border-radius: var(--radius-md); border: 1px solid var(--color-rule); background: var(--color-surface); }
 .agent-bubble.role-user { align-self: flex-end; max-width: 88%; border-color: color-mix(in oklch, var(--color-accent) 45%, var(--color-rule)); background: color-mix(in oklch, var(--color-accent) 10%, var(--color-surface)); }
 .agent-bubble.role-assistant { align-self: flex-start; max-width: 94%; }
-.agent-bubble-head { font-size: 11px; color: var(--color-muted); }
+.agent-bubble-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--color-muted); }
+.agent-bubble-undo { display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--color-rule); border-radius: 999px; background: var(--color-sidebar); color: var(--color-muted); padding: 2px 8px; font-size: 11px; cursor: pointer; transition: border-color var(--dur-micro) var(--ease-out), color var(--dur-micro) var(--ease-out); }
+.agent-bubble-undo:hover:not(:disabled) { border-color: var(--color-accent); color: var(--color-accent); background: var(--color-accent-muted); }
+.agent-bubble-undo:disabled { opacity: 0.45; cursor: not-allowed; }
 .agent-bubble pre { margin: 0; white-space: pre-wrap; font-family: inherit; font-size: var(--text-sm); line-height: 1.5; }
 
 /* RisuAI .risup prompt preset & variable controller */

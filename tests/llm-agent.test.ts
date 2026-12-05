@@ -594,3 +594,119 @@ test('A-to-Z chat mode prepends custom top system prompt, runs full Studio tools
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });
+
+test('Chat agent undo rewinds to previous response, restores prompt, and excludes undone turns from next LLM call', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-llm-undo-'));
+  const key = randomBytes(32);
+  const store = new Store(dir, key);
+  const studio = new Studio(store, { startWorker: false });
+  const app = createApp(studio);
+  const { server, baseUrl } = await listenServer(app);
+  const origFetch = globalThis.fetch;
+
+  try {
+    const { csrfToken } = await (await origFetch(`${baseUrl}/api/session`)).json() as { csrfToken: string };
+    const profile = store.addLlmProfile({
+      name: 'UndoBot', provider: 'openai-compatible', baseUrl: 'https://mock.undo.local/v1', model: 'gpt-undo', apiKey: 'sk-undo-1234',
+    });
+
+    const sentHistories: Array<Array<{ role: string; content: string }>> = [];
+    let turn = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith(baseUrl)) return origFetch(input, init);
+      const body = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ role: string; content: string }> };
+      sentHistories.push((body.messages ?? []).filter(m => m.role !== 'system'));
+      turn++;
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: 'assistant', content: `응답 #${turn}` } }],
+        usage: { prompt_tokens: 50, completion_tokens: 10, total_tokens: 60 },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    // 3 chat turns -> 6 messages
+    const started = await (await origFetch(`${baseUrl}/api/llm/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ profileId: profile.id, mode: 'chat', instruction: '첫 번째 질문' }),
+    })).json() as LlmRunState;
+    await waitForRunDone(baseUrl, started.id);
+
+    await origFetch(`${baseUrl}/api/llm/runs/${started.id}/message`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ message: '두 번째 질문' }),
+    });
+    await waitForRunDone(baseUrl, started.id);
+
+    await origFetch(`${baseUrl}/api/llm/runs/${started.id}/message`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ message: '세 번째 질문' }),
+    });
+    const turn3Done = await waitForRunDone(baseUrl, started.id);
+    assert.equal(turn3Done.messages?.length, 6);
+
+    // 1. Default 1-click Undo -> rewinds turn 3 (back to 응답 #2) and restores '세 번째 질문'
+    const undo1Res = await origFetch(`${baseUrl}/api/llm/runs/${started.id}/undo`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({}),
+    });
+    assert.equal(undo1Res.status, 200);
+    const undo1 = await undo1Res.json() as { run: LlmRunState; restoredInput: string };
+    assert.equal(undo1.restoredInput, '세 번째 질문');
+    assert.equal(undo1.run.messages?.length, 4);
+    assert.equal(undo1.run.reply, '응답 #2');
+
+    // Sending a replacement turn 3 must NOT contain the undone turn 3 in LLM history
+    await origFetch(`${baseUrl}/api/llm/runs/${started.id}/message`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ message: '수정된 세 번째 질문' }),
+    });
+    const turn3Alt = await waitForRunDone(baseUrl, started.id);
+    assert.equal(turn3Alt.messages?.length, 6);
+    const lastSent = sentHistories[sentHistories.length - 1]!;
+    assert.deepEqual(
+      lastSent.map(m => m.content),
+      ['첫 번째 질문', '응답 #1', '두 번째 질문', '응답 #2', '수정된 세 번째 질문'],
+    );
+
+    // 2. Targeted rewind to messageIndex 1 ('응답 #1') -> drops turns 2 and 3, restores '두 번째 질문'
+    const undoToFirst = await (await origFetch(`${baseUrl}/api/llm/runs/${started.id}/undo`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ messageIndex: 1 }),
+    })).json() as { run: LlmRunState; restoredInput: string };
+    assert.equal(undoToFirst.run.messages?.length, 2);
+    assert.equal(undoToFirst.run.reply, '응답 #1');
+    assert.equal(undoToFirst.restoredInput, '두 번째 질문');
+
+    // 3. Undo final remaining turn -> empties messages cleanly and allows sending fresh message without phantom empty user turn
+    const undoAll = await (await origFetch(`${baseUrl}/api/llm/runs/${started.id}/undo`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({}),
+    })).json() as { run: LlmRunState; restoredInput: string };
+    assert.equal(undoAll.run.messages?.length, 0);
+    assert.equal(undoAll.restoredInput, '첫 번째 질문');
+
+    await origFetch(`${baseUrl}/api/llm/runs/${started.id}/message`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ message: '새로 시작하는 첫 질문' }),
+    });
+    const freshDone = await waitForRunDone(baseUrl, started.id);
+    assert.equal(freshDone.messages?.length, 2);
+    assert.deepEqual(
+      sentHistories[sentHistories.length - 1]!.map(m => m.content),
+      ['새로 시작하는 첫 질문'],
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    store.close();
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});

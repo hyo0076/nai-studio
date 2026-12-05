@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Bot, Check, CheckCircle2, ChevronDown, ChevronUp, FolderKanban, LoaderCircle, MessageSquare, OctagonX, Play, Plus, RotateCcw, Send, Settings2, ShieldCheck, Sparkles, Trash2, Wrench, X, XCircle } from 'lucide-react';
+import { Bot, Check, CheckCircle2, ChevronDown, ChevronUp, FolderKanban, LoaderCircle, MessageSquare, OctagonX, Play, Plus, RotateCcw, Send, Settings2, ShieldCheck, Sparkles, Trash2, Undo2, Wrench, X, XCircle } from 'lucide-react';
 import type { LlmProfile, LlmReasoningEffort, LlmRunState, LlmServiceTier, Project, StudioState } from '../shared/types';
 import { api, errorMessage } from './api';
 import { Button, Dialog, EmptyState, ErrorNotice, Field, IconButton, Toggle, useTask } from './components';
@@ -263,6 +263,21 @@ export function AgentDialog({
     setChatInput('');
   };
 
+  const undoChat = async (messageIndex?: number) => {
+    if (!activeRun || activeRun.mode !== 'chat' || isRunning) return;
+    await task.run(async () => {
+      const result = await api<{ run: LlmRunState; restoredInput: string }>(
+        `/api/llm/runs/${activeRun.id}/undo`,
+        'POST',
+        messageIndex === undefined ? {} : { messageIndex },
+      );
+      prevStatusRef.current = result.run.status;
+      setActiveRun(result.run);
+      setRecentRuns(prev => [result.run, ...prev.filter(r => r.id !== result.run.id)].slice(0, 15));
+      if (result.restoredInput) setChatInput(result.restoredInput);
+    });
+  };
+
   const saveTopPrompt = async () => {
     await task.run(async () => {
       await api('/api/settings', 'POST', { ...state.settings, agentSystemPrompt: topPromptDraft });
@@ -276,7 +291,9 @@ export function AgentDialog({
   };
 
   const chatMessages = activeRun?.mode === 'chat'
-    ? (activeRun.messages ?? (activeRun.instruction ? [{ role: 'user' as const, content: activeRun.instruction, at: activeRun.startedAt }] : []))
+    ? (Array.isArray(activeRun.messages)
+        ? activeRun.messages
+        : (activeRun.instruction ? [{ role: 'user' as const, content: activeRun.instruction, at: activeRun.startedAt }] : []))
     : [];
 
   const tierLabel = SERVICE_TIER_OPTIONS.find(([v]) => v === serviceTier)?.[1] ?? '기본';
@@ -290,6 +307,11 @@ export function AgentDialog({
     footer={<>
       {activeRun && !isRunning && (
         <>
+          {mode === 'chat' && activeRun.mode === 'chat' && chatMessages.length > 0 && (
+            <Button variant="ghost" busy={task.busy} onClick={() => void undoChat()} title="마지막 질문·응답을 취소하고 직전 응답으로 되돌립니다">
+              <Undo2 size={15} />이전 응답으로 (Undo)
+            </Button>
+          )}
           <Button variant="ghost" onClick={() => onOpenRollback(activeRun.mode === 'folder' ? 'folder' : 'character')}>
             <RotateCcw size={15} />결과 롤백
           </Button>
@@ -512,6 +534,17 @@ export function AgentDialog({
                   <div key={`${msg.at}-${idx}`} className={`agent-bubble role-${msg.role}`}>
                     <div className="agent-bubble-head">
                       <strong>{msg.role === 'user' ? '나' : `${activeRun?.profileName || 'AI'} (${activeRun?.model || ''})`}</strong>
+                      {msg.role === 'assistant' && idx < chatMessages.length - 1 && (
+                        <button
+                          type="button"
+                          className="agent-bubble-undo"
+                          disabled={isRunning || task.busy}
+                          onClick={() => void undoChat(idx)}
+                          title="이 응답 시점으로 대화를 되돌립니다"
+                        >
+                          <Undo2 size={12} />이 응답으로 돌아가기
+                        </button>
+                      )}
                     </div>
                     <pre>{msg.content}</pre>
                   </div>

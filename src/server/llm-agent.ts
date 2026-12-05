@@ -90,6 +90,10 @@ export const llmRunMessageSchema = z.object({
   geminiSafetyThreshold: geminiSafetyThresholdSchema.optional(),
 }).strict();
 
+export const llmRunUndoSchema = z.object({
+  messageIndex: z.number().int().min(0).optional(),
+}).strict();
+
 interface TurnTuningOptions {
   serviceTier?: LlmServiceTier;
   temperature?: number | null;
@@ -986,18 +990,20 @@ export class LlmAgentManager {
     const apiKey = studio.store.llmApiKey(profile.id);
 
     const ts = now();
-    const prevMessages = existing.messages?.length
+    const prevMessages = Array.isArray(existing.messages)
       ? [...existing.messages]
       : [
-          { role: 'user' as const, content: existing.instruction, at: existing.startedAt },
+          ...(existing.instruction ? [{ role: 'user' as const, content: existing.instruction, at: existing.startedAt }] : []),
           ...(existing.reply ? [{ role: 'assistant' as const, content: existing.reply, at: existing.completedAt ?? ts }] : []),
         ];
+    const isFreshStart = prevMessages.length === 0;
     prevMessages.push({ role: 'user', content: input.message, at: ts });
 
     const abort = new AbortController();
     const state: LlmRunState = {
       ...existing,
       mode: 'chat',
+      ...(isFreshStart ? { title: input.message.replace(/\s+/g, ' ').slice(0, 36) } : {}),
       profileId: profile.id,
       profileName: profile.name,
       model: profile.model,
@@ -1015,6 +1021,77 @@ export class LlmAgentManager {
 
     void this.executeChatTurn(studio, profile, apiKey, state, abort.signal);
     return state;
+  }
+
+  undoChatTurn(studio: Studio, runId: string, rawInput: unknown = {}): { run: LlmRunState; restoredInput: string } {
+    const input = llmRunUndoSchema.parse(rawInput ?? {});
+    const existing = this.getRun(studio, runId);
+    if (existing.mode !== 'chat') throw new StudioError('자유 대화 모드에서만 이전 응답으로 되돌릴 수 있습니다.', 400);
+    if (existing.status === 'running') throw new StudioError('응답 생성 중에는 되돌릴 수 없습니다. 먼저 중단한 뒤 시도해 주세요.', 409);
+
+    const prevMessages = Array.isArray(existing.messages)
+      ? [...existing.messages]
+      : [
+          ...(existing.instruction ? [{ role: 'user' as const, content: existing.instruction, at: existing.startedAt }] : []),
+          ...(existing.reply ? [{ role: 'assistant' as const, content: existing.reply, at: existing.completedAt ?? existing.startedAt }] : []),
+        ];
+    if (prevMessages.length === 0) throw new StudioError('되돌릴 대화 기록이 없습니다.', 400);
+
+    let keepCount: number;
+    let restoredInput = '';
+    if (input.messageIndex !== undefined) {
+      if (input.messageIndex >= prevMessages.length) throw new StudioError('되돌릴 메시지 위치를 찾을 수 없습니다.', 400);
+      const target = prevMessages[input.messageIndex]!;
+      if (target.role === 'assistant') {
+        keepCount = input.messageIndex + 1;
+        restoredInput = prevMessages.slice(keepCount).find(m => m.role === 'user')?.content ?? '';
+      } else {
+        keepCount = input.messageIndex;
+        restoredInput = target.content;
+      }
+    } else {
+      let lastUserIdx = -1;
+      for (let i = prevMessages.length - 1; i >= 0; i--) {
+        if (prevMessages[i]!.role === 'user') {
+          lastUserIdx = i;
+          break;
+        }
+      }
+      if (lastUserIdx >= 0) {
+        keepCount = lastUserIdx;
+        restoredInput = prevMessages[lastUserIdx]!.content;
+      } else {
+        keepCount = Math.max(0, prevMessages.length - 1);
+      }
+    }
+
+    const nextMessages = prevMessages.slice(0, keepCount);
+    const lastAssistant = [...nextMessages].reverse().find(m => m.role === 'assistant');
+    const lastUser = [...nextMessages].reverse().find(m => m.role === 'user');
+    const cutoffAt = nextMessages[nextMessages.length - 1]?.at;
+    const keptSteps = cutoffAt ? existing.steps.filter(step => step.at <= cutoffAt) : [];
+
+    const state: LlmRunState = {
+      ...existing,
+      status: 'completed',
+      completedAt: now(),
+      error: undefined,
+      resumable: false,
+      instruction: lastUser?.content ?? '',
+      reply: lastAssistant?.content ?? '',
+      messages: nextMessages,
+      steps: keptSteps,
+    };
+    this.pushStep(state, {
+      kind: 'info',
+      summary: nextMessages.length > 0
+        ? '이전 응답 시점으로 대화를 되돌렸어요. (캐릭터·프리셋 변경 복원은 아래 [결과 롤백]에서 가능해요.)'
+        : '마지막 질문을 취소하고 입력창으로 되돌렸어요.',
+    });
+    const mem = this.runs.get(runId);
+    if (mem) this.runs.set(runId, { state, abort: mem.abort });
+    this.persist(studio, state);
+    return { run: state, restoredInput };
   }
 
   private async executeChatTurn(

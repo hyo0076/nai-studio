@@ -128,6 +128,7 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.get('/api/llm/runs/:id',(req,res)=>res.json(llmAgent.getRun(studio,String(req.params.id))));
   app.delete('/api/llm/runs/:id',(req,res)=>{llmAgent.deleteRun(studio,String(req.params.id));res.json({ok:true});});
   app.post('/api/llm/runs/:id/message',(req,res)=>res.json(llmAgent.sendMessage(studio,String(req.params.id),req.body)));
+  app.post('/api/llm/runs/:id/undo',(req,res)=>res.json(llmAgent.undoChatTurn(studio,String(req.params.id),req.body)));
   app.post('/api/llm/runs/:id/cancel',(req,res)=>res.json(llmAgent.cancelRun(studio,String(req.params.id))));
   app.post('/api/llm/runs/:id/resume',(req,res)=>res.json(llmAgent.resumeRun(studio,String(req.params.id))));
   const uploadTotals=new WeakMap<Request,number>();
