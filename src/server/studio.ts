@@ -429,7 +429,10 @@ export class Studio {
     const plan = agentPlanSchema.parse(input);
     const initialProject = this.project(plan.projectId);
     const settings = this.resolveProjectSettings(initialProject);
-    if (plan.targetModel !== settings.model || plan.promptContextFingerprint !== promptContextFingerprint(settings)) throw new StudioError('설계 중 모델 또는 생성 설정이 수정되었습니다. 최신 모델별 설계 자료를 다시 읽고 반영하세요.',409);
+    const currentCtxFp = promptContextFingerprint(settings);
+    if (plan.targetModel !== settings.model || plan.promptContextFingerprint !== currentCtxFp) {
+      throw new StudioError(`설계 중 모델 또는 생성 설정이 수정되었습니다. 최신 모델별 설계 자료를 다시 읽고 반영하세요. (현재 targetModel=${settings.model}, promptContextFingerprint=${currentCtxFp})`, 409);
+    }
     if (!plan.design && !initialProject.design) throw new StudioError('최초 설계에는 design(외형·성격 설계)을 함께 전달하세요.');
     validatePromptPlan(plan, settings);
     if (plan.negativeTags !== undefined) validateAgentTags(plan.negativeTags);
@@ -461,7 +464,10 @@ export class Studio {
     }
     return this.store.transaction(() => {
       const project = this.project(plan.projectId);
-      if (project.revision !== plan.sourceRevision || designSourceFingerprint(project) !== plan.sourceFingerprint) throw new StudioError('설계 중 시트나 프리셋이 수정되었습니다. 최신 캐릭터 설계 자료를 다시 읽고 반영하세요.',409);
+      const currentSourceFp = designSourceFingerprint(project);
+      if (project.revision !== plan.sourceRevision || currentSourceFp !== plan.sourceFingerprint) {
+        throw new StudioError(`설계 중 시트나 프리셋이 수정되었습니다. 최신 캐릭터 설계 자료를 다시 읽고 반영하세요. (현재 sourceRevision=${project.revision}, sourceFingerprint=${currentSourceFp})`, 409);
+      }
       this.recordSnapshot(project, 'ai-plan', `AI 디자인 적용 전 (rev ${project.revision})`);
       const timestamp = now();
       if (plan.design && characterTags !== null) {

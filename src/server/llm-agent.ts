@@ -4,6 +4,7 @@ import type { GeminiSafetyThreshold, GuideModule, Job, LlmProfile, LlmProviderKi
 import { Studio, StudioError } from './studio.js';
 import { id, now } from './store.js';
 import { buildDesignBrief, DESIGN_WORKFLOW } from './design-workflow.js';
+import { designSourceFingerprint, promptContextFingerprint } from './design.js';
 import { inlineToolSchema, mcpFolderId } from './mcp-schema.js';
 import { agentPlanSchema, batchSchema, exportSchema, folderListSchema, folderSchema, moveProjectsSchema, projectCreateSchema, readModuleSchema, renamePresetsSchema, setPresetSeedSchema, updateStylePromptsSchema, validateAgentTags } from './validation.js';
 import { lookupPromptTags, tagLookupSchema } from './tag-lookup.js';
@@ -955,7 +956,26 @@ function buildAgentTools(studio: Studio, allowQueueGeneration: boolean, mode: 'c
   return tools;
 }
 
-async function executeAgentTool(studio: Studio, tool: string, args: Record<string, unknown>, allowQueueGeneration: boolean): Promise<{ ok: boolean; body: unknown }> {
+interface AgentTurnContext {
+  initialFingerprints: Map<string, string>;
+  agentMutatedFingerprints: Map<string, string>;
+}
+
+function createAgentTurnContext(studio: Studio): AgentTurnContext {
+  const initialFingerprints = new Map<string, string>();
+  for (const proj of studio.store.list<Project>('projects')) {
+    initialFingerprints.set(proj.id, designSourceFingerprint(proj));
+  }
+  return { initialFingerprints, agentMutatedFingerprints: new Map() };
+}
+
+async function executeAgentTool(
+  studio: Studio,
+  tool: string,
+  args: Record<string, unknown>,
+  allowQueueGeneration: boolean,
+  turnCtx?: AgentTurnContext,
+): Promise<{ ok: boolean; body: unknown }> {
   try {
     switch (tool) {
       case 'list_folders':
@@ -971,7 +991,11 @@ async function executeAgentTool(studio: Studio, tool: string, args: Record<strin
         validateAgentTags(spec.characterTags ?? '');
         validateAgentTags(spec.negativeTags ?? '');
         validateAgentTags(spec.characterNaturalLanguage ?? '');
-        return { ok: true, body: studio.createProject(spec) };
+        const created = studio.createProject(spec);
+        const settings = studio.resolveProjectSettings(created);
+        const fp = designSourceFingerprint(created);
+        turnCtx?.agentMutatedFingerprints.set(created.id, fp);
+        return { ok: true, body: { ...created, sourceRevision: created.revision, sourceFingerprint: fp, targetModel: settings.model, promptContextFingerprint: promptContextFingerprint(settings) } };
       }
       case 'get_design_brief': {
         const { projectId } = z.object({ projectId: z.string().min(1) }).strict().parse(args);
@@ -979,6 +1003,7 @@ async function executeAgentTool(studio: Studio, tool: string, args: Record<strin
         const settings = studio.resolveProjectSettings(proj);
         const st = studio.resolveProjectStyle(proj);
         const brief = buildDesignBrief(proj, settings, studio.store.list<GuideModule>('modules'), st ? { id: st.id, name: st.name } : null);
+        turnCtx?.agentMutatedFingerprints.set(proj.id, brief.sourceFingerprint);
         return {
           ok: true,
           body: {
@@ -1016,12 +1041,26 @@ async function executeAgentTool(studio: Studio, tool: string, args: Record<strin
       }
       case 'delete_presets': {
         const parsed = z.object({ projectId: z.string().min(1), all: z.boolean().optional(), presetIds: z.array(z.string().min(1)).min(1).max(1000).optional() }).strict().parse(args);
-        return { ok: true, body: studio.deletePresets(parsed.projectId, { all: parsed.all, presetIds: parsed.presetIds }) };
+        const res = studio.deletePresets(parsed.projectId, { all: parsed.all, presetIds: parsed.presetIds });
+        const latest = studio.project(parsed.projectId);
+        const fp = designSourceFingerprint(latest);
+        turnCtx?.agentMutatedFingerprints.set(latest.id, fp);
+        return { ok: true, body: { ...res, sourceRevision: latest.revision, sourceFingerprint: fp } };
       }
-      case 'rename_presets':
-        return { ok: true, body: studio.renamePresets(args) };
-      case 'set_preset_seed':
-        return { ok: true, body: studio.setPresetSeed(args) };
+      case 'rename_presets': {
+        const res = studio.renamePresets(args);
+        const fp = designSourceFingerprint(res.project);
+        turnCtx?.agentMutatedFingerprints.set(res.project.id, fp);
+        return { ok: true, body: { ...res, sourceRevision: res.project.revision, sourceFingerprint: fp } };
+      }
+      case 'set_preset_seed': {
+        const parsed = setPresetSeedSchema.parse(args);
+        const preset = studio.setPresetSeed(parsed);
+        const latest = studio.project(parsed.projectId);
+        const fp = designSourceFingerprint(latest);
+        turnCtx?.agentMutatedFingerprints.set(latest.id, fp);
+        return { ok: true, body: { preset, sourceRevision: latest.revision, sourceFingerprint: fp } };
+      }
       case 'list_modules':
         return { ok: true, body: { modules: studio.listEnabledModules() } };
       case 'read_module':
@@ -1029,14 +1068,40 @@ async function executeAgentTool(studio: Studio, tool: string, args: Record<strin
       case 'lookup_prompt_tags':
         return { ok: true, body: await lookupPromptTags(tagLookupSchema.parse(args), fetch, studio.tagLookupOptions()) };
       case 'apply_character_plan': {
-        const plan = agentPlanSchema.parse(args);
+        let candidateArgs: Record<string, unknown> = args;
+        if (turnCtx && typeof args.projectId === 'string' && args.projectId.trim()) {
+          try {
+            const live = studio.project(args.projectId.trim());
+            const liveFp = designSourceFingerprint(live);
+            const expectedFp = turnCtx.agentMutatedFingerprints.get(live.id) ?? turnCtx.initialFingerprints.get(live.id);
+            const externallyModified = expectedFp !== undefined && expectedFp !== liveFp;
+            if (!externallyModified) {
+              // No concurrent external user edit happened during this turn; auto-sync guards so LLM hash typos or
+              // multi-step AI edits (delete_presets/rename_presets/follow-up turns) never fail with bogus 409s.
+              const liveSettings = studio.resolveProjectSettings(live);
+              candidateArgs = {
+                ...args,
+                sourceRevision: live.revision,
+                sourceFingerprint: liveFp,
+                targetModel: liveSettings.model,
+                promptContextFingerprint: promptContextFingerprint(liveSettings),
+              };
+            }
+          } catch { /* let agentPlanSchema / studio.project report 404 normally */ }
+        }
+        const plan = agentPlanSchema.parse(candidateArgs);
         const saved = studio.saveAgentPlan(plan);
-        return { ok: true, body: { ok: true, projectId: saved.id, revision: saved.revision, presetCount: saved.presets.length, promptReview: inspectPromptPlan(plan, studio.resolveProjectSettings(saved)) } };
+        const savedFp = designSourceFingerprint(saved);
+        turnCtx?.agentMutatedFingerprints.set(saved.id, savedFp);
+        return { ok: true, body: { ok: true, projectId: saved.id, revision: saved.revision, sourceRevision: saved.revision, sourceFingerprint: savedFp, presetCount: saved.presets.length, promptReview: inspectPromptPlan(plan, studio.resolveProjectSettings(saved)) } };
       }
       case 'read_character': {
         const { projectId } = z.object({ projectId: z.string().min(1) }).strict().parse(args);
         const p = studio.project(projectId);
-        return { ok: true, body: { id: p.id, name: p.name, folderId: p.folderId ?? null, sheet: p.sheet, characterTags: p.characterTags, characterNaturalLanguage: p.characterNaturalLanguage, negativeTags: p.negativeTags, design: p.design, presets: p.presets.map(s => ({ id: s.id, key: s.key, label: s.label, enabled: s.enabled, detachCharacterDesign: Boolean(s.detachCharacterDesign), characterPosition: s.characterPosition ?? null, hasImage: !!s.resultAssetId, resultAssetId: s.resultAssetId ?? null, framing: s.framing ?? '', background: s.background ?? '', prompt: s.prompt })) } };
+        const settings = studio.resolveProjectSettings(p);
+        const fp = designSourceFingerprint(p);
+        turnCtx?.agentMutatedFingerprints.set(p.id, fp);
+        return { ok: true, body: { id: p.id, name: p.name, folderId: p.folderId ?? null, sourceRevision: p.revision, sourceFingerprint: fp, targetModel: settings.model, promptContextFingerprint: promptContextFingerprint(settings), sheet: p.sheet, characterTags: p.characterTags, characterNaturalLanguage: p.characterNaturalLanguage, negativeTags: p.negativeTags, design: p.design, presets: p.presets.map(s => ({ id: s.id, key: s.key, label: s.label, enabled: s.enabled, detachCharacterDesign: Boolean(s.detachCharacterDesign), characterPosition: s.characterPosition ?? null, hasImage: !!s.resultAssetId, resultAssetId: s.resultAssetId ?? null, framing: s.framing ?? '', background: s.background ?? '', prompt: s.prompt })) } };
       }
       case 'list_characters': {
         const input = folderListSchema.extend({ folderId: mcpFolderId.optional() }).parse(args ?? {});
@@ -1411,6 +1476,7 @@ export class LlmAgentManager {
         history.map(m => ({ role: m.role, content: m.content })),
       );
 
+      const turnCtx = createAgentTurnContext(studio);
       let finalReply = '';
       let lastFinishReason: string | undefined;
       let nudgedAfterEmpty = false;
@@ -1451,7 +1517,7 @@ export class LlmAgentManager {
           if (signal.aborted) throw new Error('작업이 중단되었습니다.');
           this.pushStep(state, { kind: 'tool_call', tool: tc.name, summary: `${tc.name} 호출` });
           this.persist(studio, state);
-          const result = await executeAgentTool(studio, tc.name, tc.args, state.allowQueueGeneration);
+          const result = await executeAgentTool(studio, tc.name, tc.args, state.allowQueueGeneration, turnCtx);
           const resultJson = JSON.stringify(result.body);
           this.pushStep(state, {
             kind: result.ok ? 'tool_result' : 'error',
@@ -1638,6 +1704,7 @@ export class LlmAgentManager {
       [{ role: 'user', content: userText }],
     );
 
+    const turnCtx = createAgentTurnContext(studio);
     let finalReply = '';
     for (;;) {
       if (signal.aborted) throw new Error('작업이 중단되었습니다.');
@@ -1663,7 +1730,7 @@ export class LlmAgentManager {
       for (const tc of res.toolCalls) {
         if (signal.aborted) throw new Error('작업이 중단되었습니다.');
         this.pushStep(state, { kind: 'tool_call', projectId: project.id, projectName: project.name, tool: tc.name, summary: `${tc.name} 호출` });
-        const result = await executeAgentTool(studio, tc.name, tc.args, allowQueueGeneration);
+        const result = await executeAgentTool(studio, tc.name, tc.args, allowQueueGeneration, turnCtx);
         const resultJson = JSON.stringify(result.body);
         this.pushStep(state, {
           kind: result.ok ? 'tool_result' : 'error',

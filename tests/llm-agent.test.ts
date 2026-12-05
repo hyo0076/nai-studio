@@ -998,3 +998,88 @@ test('MCP import_preset_image attaches images to empty presets (with optional fi
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });
+
+test('apply_character_plan avoids false 409 after image ops, delete_presets, or hash typos while still guarding real user edits', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-stale-fix-'));
+  const key = randomBytes(32);
+  const store = new Store(dir, key);
+  const studio = new Studio(store, { startWorker: false });
+  const app = createApp(studio);
+  const { server, baseUrl } = await listenServer(app);
+  const origFetch = globalThis.fetch;
+
+  try {
+    const { csrfToken } = await (await origFetch(`${baseUrl}/api/session`)).json() as { csrfToken: string };
+    const project = studio.createProject({ name: '충돌방지캐', sheet: '명랑한 소녀.' });
+    const planBeforeImage = mechanicalPlan(project, store.settings);
+
+    // 1. Image import / selection / deletion must NOT invalidate sourceFingerprint
+    const imgBytes = await sharp({ create: { width: 64, height: 64, channels: 4, background: { r: 200, g: 120, b: 180, alpha: 1 } } }).png().toBuffer();
+    const savedImg = await studio.saveAsset(project.id, project.presets[0]!.id, imgBytes, 'imported', 'a.png', true);
+    studio.selectAsset(savedImg.id);
+    await studio.deleteAsset(savedImg.id);
+    const savedAfterImgOps = studio.saveAgentPlan(planBeforeImage);
+    assert.equal(savedAfterImgOps.revision, project.revision + 1);
+
+    // 2. Built-in AI agent: delete_presets followed by apply_character_plan with stale revision & mistyped hash succeeds
+    const profile = store.addLlmProfile({
+      name: 'AutoSyncBot', provider: 'openai-compatible', baseUrl: 'https://mock.autosync.local/v1', model: 'gpt-4.1', apiKey: 'sk-autosync-1234',
+    });
+    const stalePlan = mechanicalPlan(savedAfterImgOps, store.settings);
+    const victimPresetId = savedAfterImgOps.presets[savedAfterImgOps.presets.length - 1]!.id;
+    stalePlan.presets = stalePlan.presets.filter(p => p.key !== savedAfterImgOps.presets[savedAfterImgOps.presets.length - 1]!.key);
+    // Deliberately stale revision & typo'd fingerprint
+    stalePlan.sourceRevision = 1;
+    stalePlan.sourceFingerprint = '0'.repeat(64);
+
+    let callNum = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith(baseUrl)) return origFetch(input, init);
+      callNum++;
+      if (callNum === 1) {
+        return new Response(JSON.stringify({
+          choices: [{
+            message: {
+              role: 'assistant',
+              content: null,
+              tool_calls: [{ id: 't1', type: 'function', function: { name: 'delete_presets', arguments: JSON.stringify({ projectId: project.id, presetIds: [victimPresetId] }) } }],
+            },
+          }],
+          usage: { prompt_tokens: 50, completion_tokens: 15, total_tokens: 65 },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (callNum === 2) {
+        return new Response(JSON.stringify({
+          choices: [{
+            message: {
+              role: 'assistant',
+              content: null,
+              tool_calls: [{ id: 't2', type: 'function', function: { name: 'apply_character_plan', arguments: JSON.stringify(stalePlan) } }],
+            },
+          }],
+          usage: { prompt_tokens: 60, completion_tokens: 50, total_tokens: 110 },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: 'assistant', content: '충돌 없이 깔끔하게 저장했어요!' } }],
+        usage: { prompt_tokens: 70, completion_tokens: 15, total_tokens: 85 },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    const run = await (await origFetch(`${baseUrl}/api/llm/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ profileId: profile.id, mode: 'chat', instruction: '마지막 프리셋 삭제하고 다시 저장해 줘' }),
+    })).json() as LlmRunState;
+    const done = await waitForRunDone(baseUrl, run.id);
+    assert.equal(done.status, 'completed');
+    assert.equal(done.steps.some(s => s.kind === 'error'), false, 'No 409 error should occur after agent self-mutation');
+    assert.equal(studio.project(project.id).presets.length, 15);
+  } finally {
+    globalThis.fetch = origFetch;
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    store.close();
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});

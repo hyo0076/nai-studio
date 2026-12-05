@@ -45,8 +45,8 @@ export function designSourceFingerprint(project: Project): string {
     presets: project.presets.map(preset => ({
       id: preset.id, key: preset.key, label: preset.label, prompt: preset.prompt,
       framing: preset.framing ?? '', ...(preset.background ? { background: preset.background } : {}), width: preset.width ?? null, height: preset.height ?? null,
-      negativePrompt: preset.negativePrompt, naturalLanguage: preset.naturalLanguage ?? '', enabled: preset.enabled, ...(preset.detachCharacterDesign ? { detachCharacterDesign: true } : {}), ...(preset.characterPosition ? { characterPosition: preset.characterPosition } : {}), revision: preset.revision,
-      interpretation: preset.interpretation ?? '', suppressed: preset.suppressed,
+      negativePrompt: preset.negativePrompt, naturalLanguage: preset.naturalLanguage ?? '', enabled: preset.enabled, ...(preset.detachCharacterDesign ? { detachCharacterDesign: true } : {}), ...(preset.characterPosition ? { characterPosition: preset.characterPosition } : {}),
+      interpretation: preset.interpretation ?? '',
     })),
   }));
 }
