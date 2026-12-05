@@ -157,7 +157,23 @@ export function App() {
     }
     return set;
   }, [state, unseenAssetIds]);
+  const [pinnedNewPresetIds, setPinnedNewPresetIds] = useState<Set<string>>(() => new Set());
+  useEffect(() => {
+    setPinnedNewPresetIds(new Set());
+  }, [selectedProjectId, filter]);
+  useEffect(() => {
+    if (filter !== 'new' || !project) return;
+    const incoming = project.presets.filter(item => item.resultAssetId && unseenAssetIds.has(item.resultAssetId)).map(item => item.id);
+    if (!incoming.length) return;
+    setPinnedNewPresetIds(prev => {
+      if (incoming.every(id => prev.has(id))) return prev;
+      const next = new Set(prev);
+      for (const id of incoming) next.add(id);
+      return next;
+    });
+  }, [filter, project, unseenAssetIds]);
   const markAllAssetsSeen = useCallback(() => {
+    setPinnedNewPresetIds(new Set());
     if (!unseenAssetIds.size) return;
     setSeenAssetIds(prev => {
       const next = new Set(prev ?? []);
@@ -172,7 +188,7 @@ export function App() {
   const connectedAccount = state?.accounts.find(account => account.id === state.activeAccountId);
   const readyCount = project?.presets.filter(item => item.resultAssetId && assetMap.has(item.resultAssetId)).length || 0;
   const newCount = project?.presets.filter(item => item.resultAssetId && unseenAssetIds.has(item.resultAssetId)).length || 0;
-  const displayedPresets = project?.presets.filter(item => filter === 'all' || (filter === 'ready' ? !!item.resultAssetId : filter === 'empty' ? !item.resultAssetId : Boolean(item.resultAssetId && unseenAssetIds.has(item.resultAssetId)))) || [];
+  const displayedPresets = project?.presets.filter(item => filter === 'all' || (filter === 'ready' ? !!item.resultAssetId : filter === 'empty' ? !item.resultAssetId : Boolean(item.resultAssetId && (unseenAssetIds.has(item.resultAssetId) || pinnedNewPresetIds.has(item.id))))) || [];
   const menuProject = state?.projects.find(item => item.id === projectMenu?.projectId);
   const chooseProject = (id: string, folderId?: string | null) => { const next = state?.projects.find(item => item.id === id); setSelectedFolderId(folderId === undefined ? next?.folderId ?? null : folderId); setSelectedProjectId(id); setSidebarOpen(false); setProjectMenu(null); };
   const chooseFolder = (id: string | null) => { setSelectedFolderId(id); setSelectedProjectId(state?.projects.find(item => (item.folderId ?? null) === id)?.id ?? ''); setProjectMenu(null); };
