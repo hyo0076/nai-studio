@@ -726,7 +726,10 @@ export class Studio {
   }
   async export(input:unknown) {
     const options:ExportOptions=exportSchema.parse(input),settings=this.store.settings;
+    const keyFilter = options.presetKeys ? new Set(options.presetKeys.map(k => k.trim().toLowerCase())) : null;
     const items=this.store.list<Project>('projects').filter(p=>!options.projectIds||options.projectIds.includes(p.id)).flatMap(project=>project.presets.flatMap(preset=>{
+      if(options.presetIds&&!options.presetIds.includes(preset.id))return[];
+      if(keyFilter&&!keyFilter.has(preset.key.toLowerCase())&&!keyFilter.has(preset.label.trim().toLowerCase()))return[];
       const asset=preset.resultAssetId?this.store.get<Asset>('assets',preset.resultAssetId):undefined;
       if(!asset||(options.assetIds&&!options.assetIds.includes(asset.id)))return[];
       return [{asset,project,preset,filePath:this.assetPath(asset.id)}];

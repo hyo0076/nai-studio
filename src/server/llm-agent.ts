@@ -617,7 +617,7 @@ function buildAgentTools(studio: Studio, allowQueueGeneration: boolean, mode: 'c
       { name: 'set_preset_seed', description: '사용자가 요청한 경우 특정 프리셋 시드 고정/해제', parameters: inlineToolSchema(setPresetSeedSchema) },
       { name: 'get_generation_settings', description: '현재 스튜디오 생성 설정·화풍·모델 확인', parameters: inlineToolSchema(empty) },
       { name: 'get_queue_status', description: '생성 대기열·계정 잔량 상태 조회', parameters: inlineToolSchema(empty) },
-      { name: 'export_assets', description: '완성된 에셋 WebP ZIP 내보내기', parameters: inlineToolSchema(exportSchema) },
+      { name: 'export_assets', description: '완성된 에셋 WebP ZIP 내보내기 (projectIds, presetKeys 예: ["eating","drinking"], presetIds, assetIds로 특정 프리셋만 필터링 가능)', parameters: inlineToolSchema(exportSchema) },
     );
   }
   if (studio.listEnabledModules().length > 0) {
@@ -733,7 +733,7 @@ async function executeAgentTool(studio: Studio, tool: string, args: Record<strin
       case 'read_character': {
         const { projectId } = z.object({ projectId: z.string().min(1) }).strict().parse(args);
         const p = studio.project(projectId);
-        return { ok: true, body: { id: p.id, name: p.name, folderId: p.folderId ?? null, sheet: p.sheet, characterTags: p.characterTags, characterNaturalLanguage: p.characterNaturalLanguage, negativeTags: p.negativeTags, design: p.design, presets: p.presets.map(s => ({ id: s.id, key: s.key, label: s.label, enabled: s.enabled, hasImage: !!s.resultAssetId, framing: s.framing ?? '', background: s.background ?? '', prompt: s.prompt })) } };
+        return { ok: true, body: { id: p.id, name: p.name, folderId: p.folderId ?? null, sheet: p.sheet, characterTags: p.characterTags, characterNaturalLanguage: p.characterNaturalLanguage, negativeTags: p.negativeTags, design: p.design, presets: p.presets.map(s => ({ id: s.id, key: s.key, label: s.label, enabled: s.enabled, detachCharacterDesign: Boolean(s.detachCharacterDesign), hasImage: !!s.resultAssetId, resultAssetId: s.resultAssetId ?? null, framing: s.framing ?? '', background: s.background ?? '', prompt: s.prompt })) } };
       }
       case 'list_characters': {
         const input = folderListSchema.extend({ folderId: mcpFolderId.optional() }).parse(args ?? {});

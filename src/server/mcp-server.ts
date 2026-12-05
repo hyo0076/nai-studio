@@ -45,7 +45,7 @@ export function createStudioMcpServer(call: StudioMcpHandler, transport: 'stdio'
     get_queue_status:'생성 대기열·오류·계정 잔량 조회',
     pause_generation:'현재 요청 이후 생성 일시정지',
     resume_generation:'보류된 대기열 재개',
-    export_assets:'현재 채택된 결과물을 캐릭터 영문명_감정키.webp로 내보내기',
+    export_assets:'현재 채택된 결과물을 캐릭터 영문명_프리셋키.webp ZIP으로 내보내기. projectIds, presetKeys(예: ["eating","drinking"]), presetIds, assetIds로 원하는 캐릭터·프리셋만 골라 내보내기 가능',
     import_character_files:'절대 경로의 PNG/CHARX/텍스트 또는 SDStudio 파일 가져오기. folderId를 지정하면 가져온 캐릭터를 해당 폴더에 저장',
   };
   const deletePresetsSchema=z.object({projectId:z.string().min(1),all:z.boolean().optional(),presetIds:z.array(z.string().min(1)).min(1).max(1000).optional()}).strict();

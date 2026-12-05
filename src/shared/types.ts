@@ -161,7 +161,7 @@ export type StyleGenerationSettings = Omit<Settings, 'stylePrompt' | 'qualityPro
 export interface StylePreset { id: string; name: string; stylePrompt: string; qualityPrompt: string; suffixPrompt: string; negativePrompt: string; generation?: Partial<StyleGenerationSettings>; source?: string; raw?: unknown }
 export interface GuideModule { id: string; name: string; description: string; content: string; enabled: boolean; builtin?: boolean; createdAt: string; updatedAt: string }
 export interface StudioState { settings: Settings; projects: Project[]; folders: ProjectFolder[]; assets: Asset[]; jobs: Job[]; accounts: Account[]; styles: StylePreset[]; modules: GuideModule[]; paused: boolean; activeAccountId: string | null }
-export interface ExportOptions { projectIds?: string[]; assetIds?: string[]; quality?: number; maxSide?: number; folders?: boolean }
+export interface ExportOptions { projectIds?: string[]; presetIds?: string[]; presetKeys?: string[]; assetIds?: string[]; quality?: number; maxSide?: number; folders?: boolean }
 export interface ExportFile { name: string; size: number; assetId: string }
 export interface ExportResult { id: string; files: ExportFile[]; totalBytes: number; downloadUrl: string; folderPath?: string }
 export interface UpdateCheckResult {

@@ -24,8 +24,11 @@ export async function createExport(items: ExportItem[], options: ExportOptions, 
   const maxSide = options.maxSide ?? 0;
   if (!Number.isInteger(quality) || quality < 1 || quality > 100) throw new Error('WebP 품질은 1~100의 정수여야 합니다.');
   if (!Number.isInteger(maxSide) || maxSide < 0 || maxSide > 16384) throw new Error('최대 크기는 0~16384의 정수여야 합니다.');
-  const selected = items.filter(({ asset, project }) =>
+  const keyFilter = options.presetKeys ? new Set(options.presetKeys.map(k => k.trim().toLowerCase())) : null;
+  const selected = items.filter(({ asset, project, preset }) =>
     (!options.projectIds || options.projectIds.includes(project.id)) &&
+    (!options.presetIds || (preset && options.presetIds.includes(preset.id))) &&
+    (!keyFilter || (preset && (keyFilter.has(preset.key.toLowerCase()) || keyFilter.has(preset.label.trim().toLowerCase())))) &&
     (!options.assetIds || options.assetIds.includes(asset.id)));
   if (!selected.length) throw new Error('내보낼 이미지가 없습니다.');
   const folders = options.folders ?? true;

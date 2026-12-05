@@ -59,3 +59,16 @@ test('rejects collisions, traversal and reserved names before writing', async t 
   await assert.rejects(createExport([item], { quality: 101 }, path.join(dir, 'exports')));
   await assert.rejects(createExport([item], { assetIds: [] }, path.join(dir, 'exports')));
 });
+
+test('filters exports by presetKeys and presetIds across characters', async t => {
+  const { dir, item } = await fixture(t);
+  const items = [
+    { ...item, asset: { ...asset, id: 'a-eat' }, preset: { ...preset, id: 'p-eat', key: 'eating', label: '먹는 모습' } },
+    { ...item, asset: { ...asset, id: 'a-drink' }, preset: { ...preset, id: 'p-drink', key: 'drinking', label: '마시는 모습' } },
+    { ...item, asset: { ...asset, id: 'a-neutral' }, preset: { ...preset, id: 'p-neutral', key: 'neutral', label: '기본' } },
+  ];
+  const byKey = await createExport(items, { presetKeys: ['eating', 'drinking'], folders: false }, path.join(dir, 'exports'));
+  assert.deepEqual(byKey.files.map(f => f.assetId).sort(), ['a-drink', 'a-eat']);
+  const byId = await createExport(items, { presetIds: ['p-drink'], folders: false }, path.join(dir, 'exports'));
+  assert.deepEqual(byId.files.map(f => f.assetId), ['a-drink']);
+});
