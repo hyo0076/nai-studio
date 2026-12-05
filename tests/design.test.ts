@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/server/store.js';
 import { Studio, composePrompt } from '../src/server/studio.js';
+import { buildPayload } from '../src/server/novelai.js';
+import { buildDesignBrief } from '../src/server/design-workflow.js';
 import { compileCharacterTags, designSourceFingerprint, designStatus, IDENTITY_PARTS, promptContextFingerprint, sourceSheetHash } from '../src/server/design.js';
 import type { Job } from '../src/shared/types.js';
 import sharp from 'sharp';
@@ -387,4 +389,65 @@ test('renaming preset keys via renamePresets, apply_character_plan, or rollback 
   const rolled = studio.rollbackProject(planned.id, { snapshotId: preSwapSnap!.id, restoreImageSelections: false });
   assert.equal(rolled.project.presets.find(p => p.id === p0.id)?.resultAssetId, asset0.id);
   assert.equal(rolled.project.presets.find(p => p.id === p1.id)?.resultAssetId, asset1.id);
+});
+
+test('AI character positioning toggle gates apply_character_plan and compiles NovelAI v4_prompt char_captions with use_coords', async t => {
+  const { studio, store } = await harness(t);
+  studio.saveSettings({
+    model: 'v5-full',
+    stylePrompt: 'anime style',
+    qualityPrompt: 'best quality',
+    negativePrompt: 'global-neg',
+    allowAiCharacterPosition: false,
+  });
+  const project = studio.createProject({ name: '좌표 테스트', sheet: '차분한 검사.' });
+
+  // 1. When allowAiCharacterPosition is OFF, AI cannot set characterPosition
+  const blockedPlan = mechanicalPlan(project, store.settings);
+  blockedPlan.presets[0]!.characterPosition = { x: 0.3, y: 0.5 };
+  assert.throws(() => studio.saveAgentPlan(blockedPlan), /인물 위치 조절 위임/);
+
+  // 2. When allowAiCharacterPosition is ON, brief exposes guidance and plan saves characterPosition
+  studio.saveSettings({ allowAiCharacterPosition: true });
+  const brief = buildDesignBrief(studio.project(project.id), store.settings);
+  assert.ok(brief.instructions.includes('Character Position (AI-Delegated)'));
+  const allowedPlan = mechanicalPlan(studio.project(project.id), store.settings);
+  allowedPlan.presets[0]!.characterPosition = { x: 0.3, y: 0.5 };
+  allowedPlan.presets[1]!.characterPosition = null;
+  const saved = studio.saveAgentPlan(allowedPlan);
+  assert.deepEqual(saved.presets[0]!.characterPosition, { x: 0.3, y: 0.5 });
+  assert.equal(saved.presets[1]!.characterPosition, null);
+
+  // 3. Positioned preset emits NovelAI use_coords + char_captions + characterPrompts
+  const composedPos = composePrompt(store.settings, saved, saved.presets[0]!);
+  assert.equal(composedPos.useCoords, true);
+  assert.equal(composedPos.characterPrompts?.length, 1);
+  assert.deepEqual(composedPos.characterPrompts?.[0]!.center, { x: 0.3, y: 0.5 });
+  const payloadPos = await buildPayload({
+    settings: store.settings,
+    ...composedPos,
+    seed: 12345,
+    references: [],
+  });
+  assert.equal(payloadPos.parameters.use_coords, true);
+  const v4Prompt = payloadPos.parameters.v4_prompt as { use_coords: boolean; caption: { base_caption: string; char_captions: Array<{ char_caption: string; centers: Array<{ x: number; y: number }> }> } };
+  assert.equal(v4Prompt.use_coords, true);
+  assert.ok(v4Prompt.caption.base_caption.includes('anime style'));
+  assert.equal(v4Prompt.caption.char_captions.length, 1);
+  assert.deepEqual(v4Prompt.caption.char_captions[0]!.centers, [{ x: 0.3, y: 0.5 }]);
+  assert.ok(v4Prompt.caption.char_captions[0]!.char_caption.includes(saved.characterTags));
+
+  // 4. Unpositioned preset keeps legacy use_coords: false and empty char_captions
+  const composedDefault = composePrompt(store.settings, saved, saved.presets[1]!);
+  assert.equal(composedDefault.useCoords, undefined);
+  const payloadDefault = await buildPayload({
+    settings: store.settings,
+    ...composedDefault,
+    seed: 12345,
+    references: [],
+  });
+  assert.equal(payloadDefault.parameters.use_coords, false);
+  const v4Default = payloadDefault.parameters.v4_prompt as { use_coords: boolean; caption: { char_captions: unknown[] } };
+  assert.equal(v4Default.use_coords, false);
+  assert.equal(v4Default.caption.char_captions.length, 0);
 });

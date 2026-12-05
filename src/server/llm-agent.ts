@@ -832,6 +832,7 @@ function buildCompactBriefForAgent(studio: Studio, project: Project) {
         ...(settings.background === 'custom' ? { backgroundPrompt: settings.backgroundPrompt ?? '' } : {}),
         allowAnlas: settings.allowAnlas,
         allowAiStyleEdit: settings.allowAiStyleEdit,
+        allowAiCharacterPosition: Boolean(settings.allowAiCharacterPosition),
       },
       sheet: brief.sheet,
       existingCharacterTags: brief.existingCharacterTags,
@@ -993,6 +994,7 @@ async function executeAgentTool(studio: Studio, tool: string, args: Record<strin
             width: settings.width,
             height: settings.height,
             allowAnlas: settings.allowAnlas,
+            allowAiCharacterPosition: Boolean(settings.allowAiCharacterPosition),
             sheet: brief.sheet,
             existingCharacterTags: brief.existingCharacterTags,
             existingCharacterNaturalLanguage: brief.existingCharacterNaturalLanguage,
@@ -1005,6 +1007,7 @@ async function executeAgentTool(studio: Studio, tool: string, args: Record<strin
               existingPrompt: p.existingPrompt,
               existingFraming: p.existingFraming,
               existingBackground: p.existingBackground,
+              characterPosition: p.characterPosition,
               hasImage: p.hasImage,
             })),
             availableModules: brief.availableModules,
@@ -1033,7 +1036,7 @@ async function executeAgentTool(studio: Studio, tool: string, args: Record<strin
       case 'read_character': {
         const { projectId } = z.object({ projectId: z.string().min(1) }).strict().parse(args);
         const p = studio.project(projectId);
-        return { ok: true, body: { id: p.id, name: p.name, folderId: p.folderId ?? null, sheet: p.sheet, characterTags: p.characterTags, characterNaturalLanguage: p.characterNaturalLanguage, negativeTags: p.negativeTags, design: p.design, presets: p.presets.map(s => ({ id: s.id, key: s.key, label: s.label, enabled: s.enabled, detachCharacterDesign: Boolean(s.detachCharacterDesign), hasImage: !!s.resultAssetId, resultAssetId: s.resultAssetId ?? null, framing: s.framing ?? '', background: s.background ?? '', prompt: s.prompt })) } };
+        return { ok: true, body: { id: p.id, name: p.name, folderId: p.folderId ?? null, sheet: p.sheet, characterTags: p.characterTags, characterNaturalLanguage: p.characterNaturalLanguage, negativeTags: p.negativeTags, design: p.design, presets: p.presets.map(s => ({ id: s.id, key: s.key, label: s.label, enabled: s.enabled, detachCharacterDesign: Boolean(s.detachCharacterDesign), characterPosition: s.characterPosition ?? null, hasImage: !!s.resultAssetId, resultAssetId: s.resultAssetId ?? null, framing: s.framing ?? '', background: s.background ?? '', prompt: s.prompt })) } };
       }
       case 'list_characters': {
         const input = folderListSchema.extend({ folderId: mcpFolderId.optional() }).parse(args ?? {});

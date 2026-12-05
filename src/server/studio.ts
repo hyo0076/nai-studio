@@ -28,7 +28,22 @@ export function composePrompt(settings: Settings, project: Project, preset: Pres
   const tags = joinPrompt(settings.stylePrompt, settings.qualityPrompt, settings.addQualityTags ? 'best quality, amazing quality, very aesthetic' : '', detached ? '' : project.characterTags, preset.prompt, framing, background);
   const descriptions = settings.model.startsWith('v5') ? [detached ? '' : (project.characterNaturalLanguage ?? ''), preset.naturalLanguage ?? ''].filter(part => part.trim().length > 0) : [];
   const prompt = descriptions.length ? [tags, ...descriptions, settings.suffixPrompt].filter(part => part.length > 0).join('\n\n') : joinPrompt(tags, settings.suffixPrompt);
-  return { prompt, negativePrompt: joinPrompt(settings.negativePrompt, detached ? '' : project.negativeTags, preset.negativePrompt) };
+  const negativePrompt = joinPrompt(settings.negativePrompt, detached ? '' : project.negativeTags, preset.negativePrompt);
+  if (preset.characterPosition) {
+    const basePrompt = joinPrompt(settings.stylePrompt, settings.qualityPrompt, settings.addQualityTags ? 'best quality, amazing quality, very aesthetic' : '', framing, background, settings.suffixPrompt);
+    const charTags = joinPrompt(detached ? '' : project.characterTags, preset.prompt);
+    const charPrompt = descriptions.length ? [charTags, ...descriptions].filter(part => part.length > 0).join('\n\n') : charTags;
+    const charUc = joinPrompt(detached ? '' : project.negativeTags, preset.negativePrompt);
+    return {
+      prompt,
+      negativePrompt,
+      basePrompt,
+      baseNegativePrompt: settings.negativePrompt,
+      useCoords: true,
+      characterPrompts: [{ prompt: charPrompt, uc: charUc, center: { x: preset.characterPosition.x, y: preset.characterPosition.y } }],
+    };
+  }
+  return { prompt, negativePrompt };
 }
 function makePreset(key: string, label: string, prompt: string): Preset { return { id: id(), key, label, prompt, negativePrompt: '', enabled: true, resultAssetId: null, revision: 1, suppressed: false }; }
 type Dependencies = { generate?: typeof generateImage; subscription?: typeof fetchSubscription; startWorker?: boolean };
@@ -427,10 +442,12 @@ export class Studio {
     }
     const keys = new Set<string>();
     const allowBackground = settings.background === 'ai';
+    const allowPosition = Boolean(settings.allowAiCharacterPosition);
     for (const preset of plan.presets) {
       if (keys.has(preset.key)) throw new StudioError('계획에 감정 키가 중복되어 있습니다.');
       keys.add(preset.key);
       if (!allowBackground && preset.background?.trim()) throw new StudioError(`${preset.key}: 현재 배경 설정이 ‘AI 지정’이 아니므로 프리셋별 배경 태그를 작성할 수 없습니다.`);
+      if (!allowPosition && preset.characterPosition !== undefined && preset.characterPosition !== null) throw new StudioError(`${preset.key}: 현재 설정에서 ‘AI에게 인물 위치 조절 위임’이 꺼져 있으므로 characterPosition을 지정할 수 없습니다.`);
       validateAgentTags(preset.prompt, { allowBackground });
       validateAgentTags(preset.framing ?? '', { allowBackground });
       validateAgentTags(preset.background ?? '', { allowBackground });
@@ -691,7 +708,7 @@ export class Studio {
       if (this.store.paused || this.store.get<Job>('jobs',job.id)?.status !== 'queued') return;
       this.abort=new AbortController();
       this.store.put('jobs',{...job,status:'running',startedAt:now(),accountId:account.id});
-      const result=await this.generate({token:this.store.token(account.id),settings:job.settings,prompt:job.prompt,negativePrompt:job.negativePrompt,seed:job.seed,references:refs,signal:this.abort.signal});
+      const result=await this.generate({token:this.store.token(account.id),settings:job.settings,prompt:job.prompt,negativePrompt:job.negativePrompt,basePrompt:job.basePrompt,baseNegativePrompt:job.baseNegativePrompt,characterPrompts:job.characterPrompts,useCoords:job.useCoords,seed:job.seed,references:refs,signal:this.abort.signal});
       const afterGen = this.store.get<Job>('jobs',job.id);
       if (this.closed || !afterGen || afterGen.status==='cancelled') return;
       const latest = this.store.get<Project>('projects',job.projectId), latestPreset=latest?.presets.find(x=>x.id===job.presetId);

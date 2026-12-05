@@ -16,6 +16,8 @@ export function Inspector({ designFocus, project, preset, state, refresh, onRequ
 }
 
 const QUICK_FRAMINGS = ['upper body', 'cowboy shot', 'full body', 'portrait', 'close-up', 'from above', 'pov'] as const;
+const NAI_GRID_COORDS = [0.1, 0.3, 0.5, 0.7, 0.9] as const;
+const NAI_GRID_COLS = ['A', 'B', 'C', 'D', 'E'] as const;
 
 function useAutoSave<T>(
   initial: () => T,
@@ -114,7 +116,7 @@ function useAutoSave<T>(
 }
 
 function PresetForm({ project, preset, state, effectiveModel, refresh, onRequestGenerate, onOpenRollback, onEdit, onDeleted }: { project: Project; preset: Preset; state: StudioState; effectiveModel: Model; refresh: () => Promise<void>; onRequestGenerate: RequestGenerateFn; onOpenRollback: (tab: RollbackTab) => void; onEdit: (asset: Asset) => void; onDeleted: () => void }) {
-  const pick = () => ({ label: preset.label, key: preset.key, prompt: preset.prompt, framing: preset.framing || '', background: preset.background || '', width: preset.width ?? null, height: preset.height ?? null, seed: preset.seed ?? null, naturalLanguage: preset.naturalLanguage || '', interpretation: preset.interpretation || '', negativePrompt: preset.negativePrompt, enabled: preset.enabled, detachCharacterDesign: Boolean(preset.detachCharacterDesign) });
+  const pick = () => ({ label: preset.label, key: preset.key, prompt: preset.prompt, framing: preset.framing || '', background: preset.background || '', width: preset.width ?? null, height: preset.height ?? null, seed: preset.seed ?? null, naturalLanguage: preset.naturalLanguage || '', interpretation: preset.interpretation || '', negativePrompt: preset.negativePrompt, enabled: preset.enabled, detachCharacterDesign: Boolean(preset.detachCharacterDesign), characterPosition: preset.characterPosition ?? null });
   const auto = useAutoSave(pick, preset.revision, async payload => { await api(`/api/projects/${project.id}/presets/${preset.id}`, 'PATCH', payload); }, refresh);
   const { draft } = auto;
   const task = useTask(refresh); const input = useRef<HTMLInputElement>(null);
@@ -158,6 +160,76 @@ function PresetForm({ project, preset, state, effectiveModel, refresh, onRequest
       </div>
     </Field>
     <Toggle label="공통 캐릭터 디자인에서 분리 (독립 프롬프트)" hint="켜면 캐릭터의 공통 외형 태그·자연어·캐릭터 네거티브를 빼고, 스튜디오 화풍 + 이 프리셋 프롬프트만으로 생성해요." checked={draft.detachCharacterDesign} onChange={value => change('detachCharacterDesign', value, true)} />
+    <div className="field">
+      <div className="position-field-head">
+        <span className="field-label">인물 위치 (NAI 좌표)</span>
+        {draft.characterPosition ? (
+          <Button variant="ghost" onClick={() => change('characterPosition', null, true)}>미지정으로 해제</Button>
+        ) : (
+          <span className="field-hint" style={{ margin: 0 }}>미지정 (기본 구도)</span>
+        )}
+      </div>
+      <div className="position-editor">
+        <div className="position-grid" role="group" aria-label="NAI 인물 위치 5x5 그리드">
+          {NAI_GRID_COORDS.map((gy, rowIdx) =>
+            NAI_GRID_COORDS.map((gx, colIdx) => {
+              const active = Boolean(draft.characterPosition && Math.abs(draft.characterPosition.x - gx) < 0.05 && Math.abs(draft.characterPosition.y - gy) < 0.05);
+              const cellLabel = `${NAI_GRID_COLS[colIdx]}${rowIdx + 1}`;
+              return (
+                <button
+                  key={cellLabel}
+                  type="button"
+                  className={`position-cell ${active ? 'active' : ''}`}
+                  title={`${cellLabel} (x: ${gx}, y: ${gy})`}
+                  onClick={() => change('characterPosition', { x: gx, y: gy }, true)}
+                >
+                  {cellLabel}
+                </button>
+              );
+            }),
+          )}
+        </div>
+        <div className="position-coords-inputs">
+          <Field label="X (좌 0 ~ 우 1)">
+            <input
+              type="number"
+              min={0}
+              max={1}
+              step={0.05}
+              placeholder="0.5"
+              value={draft.characterPosition?.x ?? ''}
+              onChange={e => {
+                if (e.target.value === '') { change('characterPosition', null); return; }
+                const x = Math.max(0, Math.min(1, Number(e.target.value)));
+                change('characterPosition', { x, y: draft.characterPosition?.y ?? 0.5 });
+              }}
+              onBlur={blurSave}
+            />
+          </Field>
+          <Field label="Y (상 0 ~ 하 1)">
+            <input
+              type="number"
+              min={0}
+              max={1}
+              step={0.05}
+              placeholder="0.5"
+              value={draft.characterPosition?.y ?? ''}
+              onChange={e => {
+                if (e.target.value === '') { change('characterPosition', null); return; }
+                const y = Math.max(0, Math.min(1, Number(e.target.value)));
+                change('characterPosition', { x: draft.characterPosition?.x ?? 0.5, y });
+              }}
+              onBlur={blurSave}
+            />
+          </Field>
+          <span className="field-hint" style={{ margin: 0 }}>
+            {state.settings.allowAiCharacterPosition
+              ? '설정에서 AI 인물 위치 위임이 켜져 있어요.'
+              : '설정 → 생성 설정에서 AI에게 인물 위치 조절을 위임할 수 있어요.'}
+          </span>
+        </div>
+      </div>
+    </div>
     <Field label="이 캐릭터의 감정 표현" hint="설계 설명이에요. 생성 프롬프트에는 들어가지 않아요."><textarea rows={3} value={draft.interpretation} onChange={event => change('interpretation', event.target.value)} onBlur={blurSave} placeholder="이 감정을 드러내거나 숨기는 방식과 얼굴·시선·몸짓을 구체적으로 적어 주세요." /></Field><Field label="감정·행동 태그"><textarea rows={5} value={draft.prompt} onChange={event => change('prompt', event.target.value)} onBlur={blurSave} placeholder="이 캐릭터에 맞춰 작성한 표정, 자세, 행동 태그" spellCheck={false} /></Field><Field label="감정·행동 자연어 · V5" hint={effectiveModel.startsWith('v5') ? '태그로 부족한 표정·시선·손짓의 관계를 짧은 영어 문장으로 보완해요.' : 'V4.5에서는 이 자연어를 생성에 넣지 않아요.'}><textarea rows={3} value={draft.naturalLanguage} onChange={event => change('naturalLanguage', event.target.value)} onBlur={blurSave} spellCheck={false} /></Field><Field label="추가 네거티브 태그"><textarea rows={3} value={draft.negativePrompt} onChange={event => change('negativePrompt', event.target.value)} onBlur={blurSave} spellCheck={false} /></Field><Toggle label="일괄 생성에 포함" checked={draft.enabled} onChange={enabled => change('enabled', enabled, true)} /><div className="protected-note"><LockKeyhole size={13} /><span>공통 화풍과 퀄리티는 설정(또는 캐릭터별 화풍 지정)에서 관리해요.</span></div><ErrorNotice message={auto.error || task.error} onDismiss={() => { auto.clearError(); task.setError(null); }} />
     {(!draft.prompt.trim() || (!draft.detachCharacterDesign && !project.characterTags.trim())) && <p className="design-notice">외형과 이 감정의 프롬프트를 먼저 작성하세요. (또는 위 ‘공통 캐릭터 디자인에서 분리’를 켜고 단독 프롬프트로 생성할 수 있어요.)</p>}<div className="button-row"><Button variant="primary" busy={task.busy} disabled={!!activeJob || !draft.prompt.trim() || (!draft.detachCharacterDesign && !project.characterTags.trim())} onClick={() => void task.run(async () => { const ok = await auto.flush(); if (!ok) return; await onRequestGenerate({ projectIds: [project.id], presetIds: [preset.id], force: true }); })}><Play size={15} />{activeJob ? '대기열에 있음' : asset ? '다시 생성' : '생성'}</Button>{auto.status === 'saving' && <span className="save-indicator"><LoaderCircle size={13} className="spin" />저장 중…</span>}{auto.status === 'saved' && <span className="save-indicator"><Check size={13} />자동 적용됨</span>}</div>
     <input className="visually-hidden" ref={input} type="file" accept="image/png,image/jpeg,image/webp" onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; if (file) void task.run(async () => { const form = new FormData(); form.append('file', file); form.append('kind', 'imported'); form.append('presetId', preset.id); await api(`/api/projects/${project.id}/assets`, 'POST', form); }); }} /><div className="button-row"><Button onClick={() => input.current?.click()} busy={task.busy}><Upload size={15} />이미지 직접 가져오기</Button><Button variant="ghost" onClick={() => onOpenRollback('preset')}><RotateCcw size={15} />이 프리셋 롤백</Button></div>

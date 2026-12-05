@@ -844,6 +844,14 @@ details[open] > summary { color: var(--color-ink); }
 .risu-controller-toggle { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px; border: 0; background: transparent; padding: 2px 0; cursor: pointer; font-size: var(--text-sm); color: var(--color-ink); text-align: left; }
 .risu-controller-toggle > span { display: inline-flex; align-items: center; gap: 6px; }
 .risu-controller-toggle:hover { color: var(--color-accent); }
+.position-field-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.position-editor { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; align-items: start; }
+.position-grid { display: grid; grid-template-columns: repeat(5, 28px); gap: 3px; padding: 4px; border: 1px solid var(--color-rule-strong); border-radius: var(--radius-sm); background: var(--color-sidebar); }
+.position-cell { width: 28px; height: 28px; padding: 0; border: 1px solid var(--color-rule); border-radius: 3px; background: var(--color-surface); color: var(--color-dim); font: 600 10px/1 var(--font-mono); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; transition: border-color var(--dur-micro), background var(--dur-micro), color var(--dur-micro); }
+.position-cell:hover { border-color: var(--color-accent); color: var(--color-accent); background: var(--color-accent-muted); }
+.position-cell.active { border-color: var(--color-accent); background: var(--color-accent); color: var(--color-accent-ink); }
+.position-coords-inputs { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.position-coords-inputs input { min-height: 30px; padding: 4px 8px; font-size: var(--text-xs); }
 @media (max-width: 760px) {
   .agent-workspace { grid-template-columns: 1fr; }
   .agent-sidebar { max-height: 180px; }

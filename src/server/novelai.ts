@@ -1,6 +1,6 @@
 import AdmZip from 'adm-zip';
 import sharp from 'sharp';
-import type { Model, ReferenceMode, Settings } from '../shared/types.js';
+import type { CharacterPromptEntry, Model, ReferenceMode, Settings } from '../shared/types.js';
 
 /**
  * Protocol: https://image.novelai.net/docs/doc.json
@@ -48,6 +48,10 @@ export interface PayloadInput {
   settings: Settings;
   prompt: string;
   negativePrompt: string;
+  basePrompt?: string;
+  baseNegativePrompt?: string;
+  characterPrompts?: CharacterPromptEntry[];
+  useCoords?: boolean;
   seed: number;
   references: GenerationReference[];
 }
@@ -136,8 +140,19 @@ function validateInput(input: PayloadInput): void {
   if (!['white', 'transparent', 'custom', 'ai'].includes(s.background)) invalid('지원하지 않는 배경 설정입니다.');
   if (s.background === 'transparent' && !isV5) invalid('알파 투명 배경 생성은 V5에서 지원합니다. 모델을 직접 변경해 주세요.');
   if (!Number.isInteger(seed) || seed < 0 || seed > 0xffffffff) invalid('Seed는 0~4294967295 정수여야 합니다.');
-  if (typeof input.prompt !== 'string' || !input.prompt.trim() || input.prompt.length > 50_000) invalid('프롬프트가 비어 있거나 너무 깁니다.');
+  const hasCharPrompts = Array.isArray(input.characterPrompts) && input.characterPrompts.length > 0;
+  if (typeof input.prompt !== 'string' || (!input.prompt.trim() && !hasCharPrompts) || input.prompt.length > 50_000) invalid('프롬프트가 비어 있거나 너무 깁니다.');
   if (typeof input.negativePrompt !== 'string' || input.negativePrompt.length > 50_000) invalid('제외 프롬프트가 너무 깁니다.');
+  if (hasCharPrompts) {
+    const maxChars = isV5 ? 22 : 6;
+    if (input.characterPrompts!.length > maxChars) invalid(`인물 프롬프트는 최대 ${maxChars}명까지 지원합니다.`);
+    for (const cp of input.characterPrompts!) {
+      if (typeof cp.prompt !== 'string' || !cp.prompt.trim() || cp.prompt.length > 50_000) invalid('인물 프롬프트가 비어 있거나 너무 깁니다.');
+      if (!cp.center || !Number.isFinite(cp.center.x) || !Number.isFinite(cp.center.y) || cp.center.x < 0 || cp.center.x > 1 || cp.center.y < 0 || cp.center.y > 1) {
+        invalid('인물 위치 좌표(x, y)는 0~1 사이의 숫자여야 합니다.');
+      }
+    }
+  }
   if (!Array.isArray(references) || references.length > 8) invalid('참조 이미지는 작업당 최대 8개까지 지원합니다.');
   if (references.length && !modelSupportsReferences(s.model)) invalid('선택한 모델에서는 Precise Reference를 지원하지 않습니다.');
   const maxStrength = modelReferenceStrengthMax(s.model);
@@ -248,20 +263,45 @@ async function prepareReference(data: Buffer, isV5: boolean): Promise<string> {
 
 export async function buildPayload(input: PayloadInput): Promise<NovelAIPayload> {
   validateInput(input);
-  const { settings: s, negativePrompt, seed, references } = input;
+  const { settings: s, seed, references } = input;
   const isV5 = modelSupportsTransparency(s.model);
-  let prompt = input.prompt;
-  if (s.background === 'transparent' && !/\btransparent background\b/i.test(prompt)) prompt += ', transparent background';
+  const characterEntries = (input.characterPrompts ?? [])
+    .filter(entry => entry.prompt.trim().length > 0)
+    .map(entry => ({
+      prompt: entry.prompt,
+      uc: entry.uc ?? '',
+      center: { x: entry.center.x, y: entry.center.y },
+    }));
+  const hasChars = characterEntries.length > 0;
+  const useCoords = hasChars && input.useCoords !== false;
+  let basePrompt = hasChars ? (input.basePrompt ?? '') : input.prompt;
+  const baseNegative = hasChars ? (input.baseNegativePrompt ?? '') : input.negativePrompt;
+  if (s.background === 'transparent' && !/\btransparent background\b/i.test(basePrompt)) {
+    basePrompt = basePrompt ? `${basePrompt}, transparent background` : 'transparent background';
+  }
+  const inputText = basePrompt || input.prompt || characterEntries[0]?.prompt || '';
   const parameters: Record<string, unknown> = {
     params_version: isV5 ? 4 : 3,
     width: s.width, height: s.height, scale: s.guidance, steps: s.steps,
     sampler: s.sampler, noise_schedule: isV5 ? 'karras' : 'native',
-    seed, n_samples: 1, image_format: 'png', negative_prompt: negativePrompt,
+    seed, n_samples: 1, image_format: 'png', negative_prompt: baseNegative,
     qualityToggle: s.addQualityTags, // A provider metadata hint; caller composes actual quality text.
-    cfg_rescale: s.cfgRescale ?? 0, use_coords: false, characterPrompts: [],
+    cfg_rescale: s.cfgRescale ?? 0, use_coords: useCoords, characterPrompts: characterEntries,
     prefer_brownian: s.sampler === 'k_euler_ancestral', deliberate_euler_ancestral_bug: false,
-    v4_prompt: { caption: { base_caption: prompt, char_captions: [] }, use_coords: false, use_order: true },
-    v4_negative_prompt: { caption: { base_caption: negativePrompt, char_captions: [] } },
+    v4_prompt: {
+      caption: {
+        base_caption: basePrompt,
+        char_captions: characterEntries.map(entry => ({ char_caption: entry.prompt, centers: [entry.center] })),
+      },
+      use_coords: useCoords,
+      use_order: true,
+    },
+    v4_negative_prompt: {
+      caption: {
+        base_caption: baseNegative,
+        char_captions: characterEntries.map(entry => ({ char_caption: entry.uc, centers: [entry.center] })),
+      },
+    },
   };
   if (isV5) {
     parameters.tag_hint_transparent_background = s.background === 'transparent';
@@ -282,7 +322,7 @@ export async function buildPayload(input: PayloadInput): Promise<NovelAIPayload>
     parameters.director_reference_secondary_strength_values = references.map(ref => isV5 ? 0 : 1 - ref.fidelity);
     parameters.director_reference_information_extracted = references.map(() => 1);
   }
-  return { input: prompt, model: MODEL_IDS[s.model], action: 'generate', parameters, ...(isV5 ? { use_new_shared_trial: true } : {}) };
+  return { input: inputText, model: MODEL_IDS[s.model], action: 'generate', parameters, ...(isV5 ? { use_new_shared_trial: true } : {}) };
 }
 
 function validToken(token: string): string {
