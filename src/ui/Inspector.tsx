@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Download, ImagePlus, Images, LockKeyhole, Paintbrush, Play, RotateCcw, Save, Trash2, Upload, X } from 'lucide-react';
+import { Check, Download, ImagePlus, Images, LoaderCircle, LockKeyhole, Paintbrush, Play, RotateCcw, Trash2, Upload, X } from 'lucide-react';
 import type { Asset, Model, Preset, Project, Reference, StudioState } from '../shared/types';
 import { api, bytes, dateTime } from './api';
 import type { RequestGenerateFn } from './App';
@@ -17,52 +17,149 @@ export function Inspector({ designFocus, project, preset, state, refresh, onRequ
 
 const QUICK_FRAMINGS = ['upper body', 'cowboy shot', 'full body', 'portrait', 'close-up', 'from above', 'pov'] as const;
 
+function useAutoSave<T>(
+  initial: () => T,
+  revision: number,
+  saveFn: (draft: T) => Promise<void>,
+  refresh: () => Promise<void>,
+  delayMs = 450,
+) {
+  const [draft, setDraft] = useState<T>(initial);
+  const [status, setStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const [error, setError] = useState<string | null>(null);
+  const draftRef = useRef<T>(draft);
+  draftRef.current = draft;
+  const dirtyVersionRef = useRef(0);
+  const savedVersionRef = useRef(0);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const inFlightRef = useRef<Promise<void> | null>(null);
+  const mountedRef = useRef(true);
+  const saveFnRef = useRef(saveFn);
+  saveFnRef.current = saveFn;
+  const refreshRef = useRef(refresh);
+  refreshRef.current = refresh;
+
+  useEffect(() => {
+    if (dirtyVersionRef.current === savedVersionRef.current) {
+      const next = initial();
+      draftRef.current = next;
+      setDraft(next);
+    }
+  }, [revision]);
+
+  const flush = async (): Promise<boolean> => {
+    if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; }
+    if (inFlightRef.current) {
+      await inFlightRef.current;
+    }
+    while (dirtyVersionRef.current > savedVersionRef.current) {
+      const targetVersion = dirtyVersionRef.current;
+      const payload = draftRef.current;
+      if (mountedRef.current) { setStatus('saving'); setError(null); }
+      let ok = true;
+      const run = (async () => {
+        try {
+          await saveFnRef.current(payload);
+          savedVersionRef.current = Math.max(savedVersionRef.current, targetVersion);
+          await refreshRef.current();
+          if (mountedRef.current && dirtyVersionRef.current === savedVersionRef.current) {
+            setStatus('saved');
+          }
+        } catch (err) {
+          ok = false;
+          if (mountedRef.current) {
+            setStatus('idle');
+            setError(err instanceof Error ? err.message : '저장에 실패했어요.');
+          }
+        } finally {
+          inFlightRef.current = null;
+        }
+      })();
+      inFlightRef.current = run;
+      await run;
+      if (!ok) return false;
+    }
+    return true;
+  };
+
+  const update = (updater: (current: T) => T, immediate = false) => {
+    const next = updater(draftRef.current);
+    draftRef.current = next;
+    setDraft(next);
+    dirtyVersionRef.current++;
+    setError(null);
+    if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; }
+    if (immediate) {
+      void flush();
+    } else {
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null;
+        void flush();
+      }, delayMs);
+    }
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; }
+      if (dirtyVersionRef.current > savedVersionRef.current) {
+        void flush();
+      }
+    };
+  }, []);
+
+  return { draft, status, error, clearError: () => setError(null), update, flush };
+}
+
 function PresetForm({ project, preset, state, effectiveModel, refresh, onRequestGenerate, onOpenRollback, onEdit, onDeleted }: { project: Project; preset: Preset; state: StudioState; effectiveModel: Model; refresh: () => Promise<void>; onRequestGenerate: RequestGenerateFn; onOpenRollback: (tab: RollbackTab) => void; onEdit: (asset: Asset) => void; onDeleted: () => void }) {
   const pick = () => ({ label: preset.label, key: preset.key, prompt: preset.prompt, framing: preset.framing || '', background: preset.background || '', width: preset.width ?? null, height: preset.height ?? null, seed: preset.seed ?? null, naturalLanguage: preset.naturalLanguage || '', interpretation: preset.interpretation || '', negativePrompt: preset.negativePrompt, enabled: preset.enabled, detachCharacterDesign: Boolean(preset.detachCharacterDesign) });
-  const [draft, setDraft] = useState(pick); const [dirty, setDirty] = useState(false); const task = useTask(refresh); const input = useRef<HTMLInputElement>(null);
-  useEffect(() => { if (!dirty) setDraft(pick()); }, [preset.revision]);
+  const auto = useAutoSave(pick, preset.revision, async payload => { await api(`/api/projects/${project.id}/presets/${preset.id}`, 'PATCH', payload); }, refresh);
+  const { draft } = auto;
+  const task = useTask(refresh); const input = useRef<HTMLInputElement>(null);
   const asset = state.assets.find(item => item.id === preset.resultAssetId);
   const oldAssets = state.assets.filter(item => item.projectId === project.id && (item.presetId === preset.id || !item.presetId) && item.id !== asset?.id && item.kind !== 'reference');
   const activeJob = state.jobs.find(job => job.projectId === project.id && job.presetId === preset.id && ['queued', 'running', 'waiting'].includes(job.status));
-  const change = <K extends keyof typeof draft>(key: K, value: typeof draft[K]) => { setDraft(current => ({ ...current, [key]: value })); setDirty(true); };
-  async function save() { await api(`/api/projects/${project.id}/presets/${preset.id}`, 'PATCH', draft); setDirty(false); }
-  return <div className="stack"><div className="inspector-title"><h2>{preset.label}</h2><span className="mono">{preset.key}</span></div>
+  const change = <K extends keyof typeof draft>(key: K, value: typeof draft[K], immediate = false) => auto.update(current => ({ ...current, [key]: value }), immediate);
+  const blurSave = () => { void auto.flush(); };
+  return <div className="stack"><div className="inspector-title"><h2>{draft.label || preset.label}</h2><span className="mono">{auto.status === 'saving' ? '저장 중… · ' : auto.status === 'saved' ? '✓ 자동 적용 · ' : ''}{draft.key || preset.key}</span></div>
     {asset && <div className="selected-asset"><a href={asset.url} target="_blank" rel="noreferrer" title="원본 이미지 열기"><img src={asset.url} alt={`${project.name} ${preset.label}`} width={asset.width} height={asset.height} /></a><div className="asset-meta"><span>{asset.width} × {asset.height}</span><span>{bytes(asset.size)}</span><span>{asset.kind === 'edited' ? '편집본' : asset.kind === 'imported' ? '가져온 이미지' : '생성 이미지'}</span></div><div className="button-row"><Button onClick={() => onEdit(asset)}><Paintbrush size={15} />이미지 편집</Button><a className="icon-button" href={asset.url} download={asset.filename} aria-label="원본 다운로드" title="원본 다운로드"><Download size={17} /></a><IconButton label="현재 이미지 삭제" onClick={() => void task.run(() => api(`/api/assets/${asset.id}`, 'DELETE'))}><Trash2 size={16} /></IconButton></div></div>}
-    <div className="form-grid compact"><Field label="이름"><input value={draft.label} onChange={event => change('label', event.target.value)} /></Field><Field label="파일명 키"><input value={draft.key} onChange={event => change('key', event.target.value)} spellCheck={false} /></Field></div>
+    <div className="form-grid compact"><Field label="이름"><input value={draft.label} onChange={event => change('label', event.target.value)} onBlur={blurSave} /></Field><Field label="파일명 키"><input value={draft.key} onChange={event => change('key', event.target.value)} onBlur={blurSave} spellCheck={false} /></Field></div>
     <Field label="개별 구도 (Framing)" hint="기본 3가지 외에도 원하는 구도·앵글 태그를 자유롭게 적을 수 있어요.">
-      <input value={draft.framing} onChange={event => change('framing', event.target.value)} placeholder="예: cowboy shot, from above, close-up" spellCheck={false} />
-      <div className="quick-chip-row">{QUICK_FRAMINGS.map(item => <button type="button" key={item} className={`quick-chip ${draft.framing.trim() === item ? 'active' : ''}`} onClick={() => change('framing', item)}>{item}</button>)}</div>
+      <input value={draft.framing} onChange={event => change('framing', event.target.value)} onBlur={blurSave} placeholder="예: cowboy shot, from above, close-up" spellCheck={false} />
+      <div className="quick-chip-row">{QUICK_FRAMINGS.map(item => <button type="button" key={item} className={`quick-chip ${draft.framing.trim() === item ? 'active' : ''}`} onClick={() => change('framing', item, true)}>{item}</button>)}</div>
     </Field>
     <Field label="개별 배경 태그 (AI 지정용)" hint={state.settings.background === 'ai' ? '배경이 ‘AI 지정’으로 설정되어 있어요. 이 칸의 태그가 프롬프트에 그대로 추가돼요.' : '설정 → 생성 설정에서 배경을 ‘AI 지정’으로 선택하면 이 칸의 배경 태그가 적용돼요.'}>
-      <input value={draft.background} onChange={event => change('background', event.target.value)} placeholder="예: pastel pink background, warm sunlight, gradient background" spellCheck={false} />
+      <input value={draft.background} onChange={event => change('background', event.target.value)} onBlur={blurSave} placeholder="예: pastel pink background, warm sunlight, gradient background" spellCheck={false} />
     </Field>
     <div className="field">
       <span className="field-label">개별 이미지 크기 {state.settings.allowAnlas ? '(고해상도 허용됨)' : '(무료 범위 기준)'}</span>
       <div className="quick-chip-row">
-        <button type="button" className={`quick-chip ${draft.width === null && draft.height === null ? 'active' : ''}`} onClick={() => { setDraft(c => ({ ...c, width: null, height: null })); setDirty(true); }}>추천 기본 ({state.settings.width}×{state.settings.height})</button>
-        <button type="button" className={`quick-chip ${draft.width === 832 && draft.height === 1216 ? 'active' : ''}`} onClick={() => { setDraft(c => ({ ...c, width: 832, height: 1216 })); setDirty(true); }}>세로 832×1216</button>
-        <button type="button" className={`quick-chip ${draft.width === 1216 && draft.height === 832 ? 'active' : ''}`} onClick={() => { setDraft(c => ({ ...c, width: 1216, height: 832 })); setDirty(true); }}>가로 1216×832</button>
-        <button type="button" className={`quick-chip ${draft.width === 1024 && draft.height === 1024 ? 'active' : ''}`} onClick={() => { setDraft(c => ({ ...c, width: 1024, height: 1024 })); setDirty(true); }}>정사각 1024×1024</button>
+        <button type="button" className={`quick-chip ${draft.width === null && draft.height === null ? 'active' : ''}`} onClick={() => auto.update(c => ({ ...c, width: null, height: null }), true)}>추천 기본 ({state.settings.width}×{state.settings.height})</button>
+        <button type="button" className={`quick-chip ${draft.width === 832 && draft.height === 1216 ? 'active' : ''}`} onClick={() => auto.update(c => ({ ...c, width: 832, height: 1216 }), true)}>세로 832×1216</button>
+        <button type="button" className={`quick-chip ${draft.width === 1216 && draft.height === 832 ? 'active' : ''}`} onClick={() => auto.update(c => ({ ...c, width: 1216, height: 832 }), true)}>가로 1216×832</button>
+        <button type="button" className={`quick-chip ${draft.width === 1024 && draft.height === 1024 ? 'active' : ''}`} onClick={() => auto.update(c => ({ ...c, width: 1024, height: 1024 }), true)}>정사각 1024×1024</button>
         {state.settings.allowAnlas && <>
-          <button type="button" className={`quick-chip ${draft.width === 1024 && draft.height === 1536 ? 'active' : ''}`} onClick={() => { setDraft(c => ({ ...c, width: 1024, height: 1536 })); setDirty(true); }}>고해상도 1024×1536</button>
-          <button type="button" className={`quick-chip ${draft.width === 1536 && draft.height === 1024 ? 'active' : ''}`} onClick={() => { setDraft(c => ({ ...c, width: 1536, height: 1024 })); setDirty(true); }}>고해상도 1536×1024</button>
+          <button type="button" className={`quick-chip ${draft.width === 1024 && draft.height === 1536 ? 'active' : ''}`} onClick={() => auto.update(c => ({ ...c, width: 1024, height: 1536 }), true)}>고해상도 1024×1536</button>
+          <button type="button" className={`quick-chip ${draft.width === 1536 && draft.height === 1024 ? 'active' : ''}`} onClick={() => auto.update(c => ({ ...c, width: 1536, height: 1024 }), true)}>고해상도 1536×1024</button>
         </>}
       </div>
       <div className="form-grid compact">
-        <Field label="가로"><input type="number" min={64} max={4096} step={64} placeholder={String(state.settings.width)} value={draft.width ?? ''} onChange={e => change('width', e.target.value === '' ? null : Number(e.target.value))} /></Field>
-        <Field label="세로"><input type="number" min={64} max={4096} step={64} placeholder={String(state.settings.height)} value={draft.height ?? ''} onChange={e => change('height', e.target.value === '' ? null : Number(e.target.value))} /></Field>
+        <Field label="가로"><input type="number" min={64} max={4096} step={64} placeholder={String(state.settings.width)} value={draft.width ?? ''} onChange={e => change('width', e.target.value === '' ? null : Number(e.target.value))} onBlur={blurSave} /></Field>
+        <Field label="세로"><input type="number" min={64} max={4096} step={64} placeholder={String(state.settings.height)} value={draft.height ?? ''} onChange={e => change('height', e.target.value === '' ? null : Number(e.target.value))} onBlur={blurSave} /></Field>
       </div>
     </div>
     <Field label="고정 Seed (유저 전용)" hint="AI는 멋대로 건드리지 않아요. 비워 두면 매번 새로 뽑아요.">
       <div className="seed-control-row">
-        <input type="number" min={0} max={4294967295} placeholder="무작위" value={draft.seed ?? ''} onChange={e => change('seed', e.target.value === '' ? null : Number(e.target.value))} />
-        {asset?.generation && <Button variant="ghost" onClick={() => change('seed', asset.generation!.seed)}>현재 Seed</Button>}
-        {draft.seed !== null && <Button variant="ghost" onClick={() => change('seed', null)}>해제</Button>}
+        <input type="number" min={0} max={4294967295} placeholder="무작위" value={draft.seed ?? ''} onChange={e => change('seed', e.target.value === '' ? null : Number(e.target.value))} onBlur={blurSave} />
+        {asset?.generation && <Button variant="ghost" onClick={() => change('seed', asset.generation!.seed, true)}>현재 Seed</Button>}
+        {draft.seed !== null && <Button variant="ghost" onClick={() => change('seed', null, true)}>해제</Button>}
       </div>
     </Field>
-    <Toggle label="공통 캐릭터 디자인에서 분리 (독립 프롬프트)" hint="켜면 캐릭터의 공통 외형 태그·자연어·캐릭터 네거티브를 빼고, 스튜디오 화풍 + 이 프리셋 프롬프트만으로 생성해요." checked={draft.detachCharacterDesign} onChange={value => change('detachCharacterDesign', value)} />
-    <Field label="이 캐릭터의 감정 표현" hint="설계 설명이에요. 생성 프롬프트에는 들어가지 않아요."><textarea rows={3} value={draft.interpretation} onChange={event => change('interpretation', event.target.value)} placeholder="이 감정을 드러내거나 숨기는 방식과 얼굴·시선·몸짓을 구체적으로 적어 주세요." /></Field><Field label="감정·행동 태그"><textarea rows={5} value={draft.prompt} onChange={event => change('prompt', event.target.value)} placeholder="이 캐릭터에 맞춰 작성한 표정, 자세, 행동 태그" spellCheck={false} /></Field><Field label="감정·행동 자연어 · V5" hint={effectiveModel.startsWith('v5') ? '태그로 부족한 표정·시선·손짓의 관계를 짧은 영어 문장으로 보완해요.' : 'V4.5에서는 이 자연어를 생성에 넣지 않아요.'}><textarea rows={3} value={draft.naturalLanguage} onChange={event => change('naturalLanguage', event.target.value)} spellCheck={false} /></Field><Field label="추가 네거티브 태그"><textarea rows={3} value={draft.negativePrompt} onChange={event => change('negativePrompt', event.target.value)} spellCheck={false} /></Field><Toggle label="일괄 생성에 포함" checked={draft.enabled} onChange={enabled => change('enabled', enabled)} /><div className="protected-note"><LockKeyhole size={13} /><span>공통 화풍과 퀄리티는 설정(또는 캐릭터별 화풍 지정)에서 관리해요.</span></div><ErrorNotice message={task.error} />
-    {(!draft.prompt.trim() || (!draft.detachCharacterDesign && !project.characterTags.trim())) && <p className="design-notice">외형과 이 감정의 프롬프트를 먼저 작성하세요. (또는 위 ‘공통 캐릭터 디자인에서 분리’를 켜고 단독 프롬프트로 생성할 수 있어요.)</p>}<div className="button-row"><Button busy={task.busy} disabled={!dirty} onClick={() => void task.run(save)}><Save size={15} />프리셋 저장</Button><Button variant="primary" busy={task.busy} disabled={!!activeJob || !draft.prompt.trim() || (!draft.detachCharacterDesign && !project.characterTags.trim())} onClick={() => void task.run(async () => { if (dirty) await save(); await onRequestGenerate({ projectIds: [project.id], presetIds: [preset.id], force: true }); })}><Play size={15} />{activeJob ? '대기열에 있음' : asset ? '다시 생성' : '생성'}</Button></div>
+    <Toggle label="공통 캐릭터 디자인에서 분리 (독립 프롬프트)" hint="켜면 캐릭터의 공통 외형 태그·자연어·캐릭터 네거티브를 빼고, 스튜디오 화풍 + 이 프리셋 프롬프트만으로 생성해요." checked={draft.detachCharacterDesign} onChange={value => change('detachCharacterDesign', value, true)} />
+    <Field label="이 캐릭터의 감정 표현" hint="설계 설명이에요. 생성 프롬프트에는 들어가지 않아요."><textarea rows={3} value={draft.interpretation} onChange={event => change('interpretation', event.target.value)} onBlur={blurSave} placeholder="이 감정을 드러내거나 숨기는 방식과 얼굴·시선·몸짓을 구체적으로 적어 주세요." /></Field><Field label="감정·행동 태그"><textarea rows={5} value={draft.prompt} onChange={event => change('prompt', event.target.value)} onBlur={blurSave} placeholder="이 캐릭터에 맞춰 작성한 표정, 자세, 행동 태그" spellCheck={false} /></Field><Field label="감정·행동 자연어 · V5" hint={effectiveModel.startsWith('v5') ? '태그로 부족한 표정·시선·손짓의 관계를 짧은 영어 문장으로 보완해요.' : 'V4.5에서는 이 자연어를 생성에 넣지 않아요.'}><textarea rows={3} value={draft.naturalLanguage} onChange={event => change('naturalLanguage', event.target.value)} onBlur={blurSave} spellCheck={false} /></Field><Field label="추가 네거티브 태그"><textarea rows={3} value={draft.negativePrompt} onChange={event => change('negativePrompt', event.target.value)} onBlur={blurSave} spellCheck={false} /></Field><Toggle label="일괄 생성에 포함" checked={draft.enabled} onChange={enabled => change('enabled', enabled, true)} /><div className="protected-note"><LockKeyhole size={13} /><span>공통 화풍과 퀄리티는 설정(또는 캐릭터별 화풍 지정)에서 관리해요.</span></div><ErrorNotice message={auto.error || task.error} onDismiss={() => { auto.clearError(); task.setError(null); }} />
+    {(!draft.prompt.trim() || (!draft.detachCharacterDesign && !project.characterTags.trim())) && <p className="design-notice">외형과 이 감정의 프롬프트를 먼저 작성하세요. (또는 위 ‘공통 캐릭터 디자인에서 분리’를 켜고 단독 프롬프트로 생성할 수 있어요.)</p>}<div className="button-row"><Button variant="primary" busy={task.busy} disabled={!!activeJob || !draft.prompt.trim() || (!draft.detachCharacterDesign && !project.characterTags.trim())} onClick={() => void task.run(async () => { const ok = await auto.flush(); if (!ok) return; await onRequestGenerate({ projectIds: [project.id], presetIds: [preset.id], force: true }); })}><Play size={15} />{activeJob ? '대기열에 있음' : asset ? '다시 생성' : '생성'}</Button>{auto.status === 'saving' && <span className="save-indicator"><LoaderCircle size={13} className="spin" />저장 중…</span>}{auto.status === 'saved' && <span className="save-indicator"><Check size={13} />자동 적용됨</span>}</div>
     <input className="visually-hidden" ref={input} type="file" accept="image/png,image/jpeg,image/webp" onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; if (file) void task.run(async () => { const form = new FormData(); form.append('file', file); form.append('kind', 'imported'); form.append('presetId', preset.id); await api(`/api/projects/${project.id}/assets`, 'POST', form); }); }} /><div className="button-row"><Button onClick={() => input.current?.click()} busy={task.busy}><Upload size={15} />이미지 직접 가져오기</Button><Button variant="ghost" onClick={() => onOpenRollback('preset')}><RotateCcw size={15} />이 프리셋 롤백</Button></div>
     {preset.suppressed && <p className="field-hint">삭제한 이미지는 자동 생성에서 제외돼요. ‘생성’을 누르면 다시 만들 수 있어요.</p>}
     {asset?.generation && <details className="metadata-details"><summary>생성에 사용한 설정</summary><dl><dt>생성 시각</dt><dd>{dateTime(asset.createdAt)}</dd><dt>Seed</dt><dd>{asset.generation.seed}</dd><dt>모델</dt><dd>{asset.generation.settings.model}</dd></dl><pre>{asset.generation.prompt}</pre><p className="field-label">네거티브</p><pre>{asset.generation.negativePrompt}</pre></details>}
@@ -73,9 +170,11 @@ function PresetForm({ project, preset, state, effectiveModel, refresh, onRequest
 
 function CharacterForm({ project, state, effectiveModel, refresh, onOpenReferences, onOpenRollback }: { project: Project; state: StudioState; effectiveModel: Model; refresh: () => Promise<void>; onOpenReferences: () => void; onOpenRollback: (tab: RollbackTab) => void }) {
   const pick = () => ({ name: project.name, exportName: project.exportName, sheet: project.sheet, characterTags: project.characterTags, characterNaturalLanguage: project.characterNaturalLanguage || '', negativeTags: project.negativeTags });
-  const [draft, setDraft] = useState(pick); const [dirty, setDirty] = useState(false); const input = useRef<HTMLInputElement>(null); const task = useTask(refresh);
-  useEffect(() => { if (!dirty) setDraft(pick()); }, [project.revision]);
-  const change = <K extends keyof typeof draft>(key: K, value: typeof draft[K]) => { setDraft(current => ({ ...current, [key]: value })); setDirty(true); };
+  const auto = useAutoSave(pick, project.revision, async payload => { await api(`/api/projects/${project.id}`, 'PATCH', payload); }, refresh);
+  const { draft } = auto;
+  const input = useRef<HTMLInputElement>(null); const task = useTask(refresh);
+  const change = <K extends keyof typeof draft>(key: K, value: typeof draft[K]) => auto.update(current => ({ ...current, [key]: value }));
+  const blurSave = () => { void auto.flush(); };
   const validStyleId = project.stylePresetId && state.styles.some(s => s.id === project.stylePresetId) ? project.stylePresetId : '';
   return <div className="stack">
     <Field label="캐릭터 전용 화풍 프리셋" hint={state.styles.length ? '선택 즉시 이 캐릭터에 반영돼요. 미지정이면 스튜디오 기본 화풍을 써요.' : '설정 → 화풍·퀄리티에서 화풍 프리셋을 먼저 보관하면 캐릭터별로 고를 수 있어요.'}>
@@ -84,8 +183,8 @@ function CharacterForm({ project, state, effectiveModel, refresh, onOpenReferenc
         {state.styles.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
       </select>
     </Field>
-    <div className="button-row"><Button variant="ghost" onClick={() => onOpenRollback('character')}><RotateCcw size={15} />캐릭터 롤백 · 백업</Button></div>
-    <Field label="캐릭터 이름"><input value={draft.name} onChange={event => change('name', event.target.value)} /></Field><Field label="내보내기 이름"><input value={draft.exportName} onChange={event => change('exportName', event.target.value)} /></Field><DesignRequestButton project={project} /><p className="field-hint">시트를 수정했다면 먼저 저장하고 디자인 요청을 복사하세요.</p><Field label="캐릭터 시트"><textarea rows={11} value={draft.sheet} onChange={event => change('sheet', event.target.value)} placeholder="외형, 성격, 배경 설명" /></Field><Field label="공통 외형 태그"><textarea rows={5} value={draft.characterTags} onChange={event => change('characterTags', event.target.value)} placeholder="머리색, 눈, 의상 등 캐릭터 태그" spellCheck={false} /></Field><Field label="공통 외형 자연어 · V5" hint={effectiveModel.startsWith('v5') ? '의상 구조나 얼굴의 비율처럼 태그만으로 부족한 관계를 영어 문장으로 작성해요.' : 'V4.5에서는 이 자연어를 생성에 넣지 않아요.'}><textarea rows={4} value={draft.characterNaturalLanguage} onChange={event => change('characterNaturalLanguage', event.target.value)} spellCheck={false} /></Field><Field label="캐릭터 네거티브 태그"><textarea rows={3} value={draft.negativeTags} onChange={event => change('negativeTags', event.target.value)} spellCheck={false} /></Field><ErrorNotice message={task.error} /><Button busy={task.busy} variant="primary" disabled={!dirty} onClick={() => void task.run(async () => { await api(`/api/projects/${project.id}`, 'PATCH', draft); setDirty(false); })}><Save size={15} />캐릭터 저장</Button>
+    <div className="button-row"><Button variant="ghost" onClick={() => onOpenRollback('character')}><RotateCcw size={15} />캐릭터 롤백 · 백업</Button>{auto.status === 'saving' && <span className="save-indicator"><LoaderCircle size={13} className="spin" />저장 중…</span>}{auto.status === 'saved' && <span className="save-indicator"><Check size={13} />자동 적용됨</span>}</div>
+    <Field label="캐릭터 이름"><input value={draft.name} onChange={event => change('name', event.target.value)} onBlur={blurSave} /></Field><Field label="내보내기 이름"><input value={draft.exportName} onChange={event => change('exportName', event.target.value)} onBlur={blurSave} /></Field><DesignRequestButton project={project} /><p className="field-hint">입력한 내용은 자동으로 반영돼요. 수정 후 바로 디자인 요청을 복사할 수 있어요.</p><Field label="캐릭터 시트"><textarea rows={11} value={draft.sheet} onChange={event => change('sheet', event.target.value)} onBlur={blurSave} placeholder="외형, 성격, 배경 설명" /></Field><Field label="공통 외형 태그"><textarea rows={5} value={draft.characterTags} onChange={event => change('characterTags', event.target.value)} onBlur={blurSave} placeholder="머리색, 눈, 의상 등 캐릭터 태그" spellCheck={false} /></Field><Field label="공통 외형 자연어 · V5" hint={effectiveModel.startsWith('v5') ? '의상 구조나 얼굴의 비율처럼 태그만으로 부족한 관계를 영어 문장으로 작성해요.' : 'V4.5에서는 이 자연어를 생성에 넣지 않아요.'}><textarea rows={4} value={draft.characterNaturalLanguage} onChange={event => change('characterNaturalLanguage', event.target.value)} onBlur={blurSave} spellCheck={false} /></Field><Field label="캐릭터 네거티브 태그"><textarea rows={3} value={draft.negativeTags} onChange={event => change('negativeTags', event.target.value)} onBlur={blurSave} spellCheck={false} /></Field><ErrorNotice message={auto.error || task.error} onDismiss={() => { auto.clearError(); task.setError(null); }} />
     <section className="form-section"><div className="section-heading"><h3>참고 이미지 ({project.references.filter(r => r.enabled).length}장 활성)</h3><Button variant="ghost" onClick={onOpenReferences}><Images size={15} />레퍼런스 창 열기</Button></div><p className="field-hint">상단 ‘레퍼런스’ 버튼 또는 에셋 우클릭으로도 바로 추가·관리할 수 있어요(참고 1장당 5 Anlas).</p><input className="visually-hidden" ref={input} type="file" accept="image/png,image/jpeg,image/webp" onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; if (file) void task.run(async () => { const form = new FormData(); form.append('file', file); form.append('kind', 'reference'); const asset = await api<Asset>(`/api/projects/${project.id}/assets`, 'POST', form); await api(`/api/projects/${project.id}`, 'PATCH', { references: [...project.references, { assetId: asset.id, enabled: true, strength: 1, fidelity: 1, mode: 'character' }] }); }); }} />
       {project.references.length === 0 ? <button className="reference-empty" onClick={() => input.current?.click()}><ImagePlus size={22} /><span>참고 그림 추가</span></button> : project.references.map(reference => <ReferenceEditor key={reference.assetId} reference={reference} project={project} model={effectiveModel} asset={state.assets.find(asset => asset.id === reference.assetId)} refresh={refresh} />)}
     </section>{project.importWarnings && project.importWarnings.length > 0 && <details className="metadata-details"><summary>가져오기 알림</summary><ul>{project.importWarnings.map((warning, i) => <li key={i}>{warning}</li>)}</ul></details>}

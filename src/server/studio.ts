@@ -131,6 +131,12 @@ export class Studio {
     return { id: mod.id, name: mod.name, description: mod.description, content: mod.content };
   }
   private recordSnapshot(project: Project, source: SnapshotSource, label: string, batchId?: string | null): ProjectSnapshot {
+    if (source === 'manual' && !batchId) {
+      const latest = this.store.listProjectSnapshots(project.id)[0];
+      if (latest && latest.source === 'manual' && latest.label === label && Date.now() - Date.parse(latest.createdAt) < 15_000) {
+        return latest;
+      }
+    }
     return this.store.addSnapshot({
       id: id(),
       projectId: project.id,
