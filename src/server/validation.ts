@@ -43,6 +43,23 @@ export const presetSchema = z.object({ key: makeEmotionKey(), label: makeName(),
 export const batchSchema = z.object({ projectIds: z.array(makeName()).max(500).optional(), presetIds: z.array(makeName()).max(10000).optional(), force: z.boolean().optional() }).strict();
 export const uiBatchSchema = z.object({ projectIds: z.array(makeName()).max(500).optional(), presetIds: z.array(makeName()).max(10000).optional(), force: z.boolean().optional(), confirmReferenceAnlas: z.boolean().optional() }).strict();
 export const addReferencesFromAssetsSchema = z.object({ assetIds: z.array(makeName()).min(1).max(16), mode: z.enum(['character','style','character&style','outfit']).optional() }).strict();
+export const manageReferencesSchema = z.object({
+  projectIds: z.array(makeName()).min(1).max(200).optional(),
+  folderId: folderIdSchema.optional(),
+  action: z.enum(['copy_from_character', 'add_from_assets', 'add_from_preset', 'add_from_files', 'update', 'remove']),
+  sourceProjectId: makeName().optional(),
+  sourcePresetKey: makeEmotionKey().optional(),
+  onlyEnabledSource: z.boolean().optional(),
+  assetIds: z.array(makeName()).min(1).max(16).optional(),
+  imagePaths: z.array(z.string().min(1).max(4096)).min(1).max(16).optional(),
+  replace: z.boolean().optional(),
+  clearAll: z.boolean().optional(),
+  mode: z.enum(['character', 'style', 'character&style', 'outfit']).optional(),
+  strength: z.number().min(0).max(5).optional(),
+  fidelity: z.number().min(0).max(1).optional(),
+  preferSameOutfit: z.boolean().optional(),
+  enabled: z.boolean().optional(),
+}).strict();
 export const exportSchema = z.object({ projectIds: z.array(makeName()).optional(), presetIds: z.array(makeName()).optional(), presetKeys: z.array(makeName()).optional(), assetIds: z.array(makeName()).optional(), quality: z.number().int().min(1).max(100).optional(), maxSide: z.number().int().min(0).max(8192).optional(), folders: z.boolean().optional() }).strict();
 const forbidden = /(?:\b(?:artist|style|quality|aesthetic|masterpiece|photorealistic|watercolor|oil painting|rendering|illustration style)\b|화풍|그림체|퀄리티)/i;
 const protectedBackground = /\b(?:(?:white|black|transparent|simple|colored|colourful|colorful) background|background removal)\b/i;

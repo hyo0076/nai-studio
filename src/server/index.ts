@@ -9,7 +9,8 @@ import { z, ZodError } from 'zod';
 import { Store } from './store.js';
 import { Studio, StudioError } from './studio.js';
 import { EMOTIONS, type Job, type Asset, type Project, type StylePreset, type GuideModule } from '../shared/types.js';
-import { name, settingsSchema, batchSchema, exportSchema, projectCreateSchema, agentPlanSchema, mcpRunAgentSchema, validateAgentTags, folderIdSchema, folderListSchema, importCharacterFilesSchema } from './validation.js';
+import { name, settingsSchema, batchSchema, exportSchema, projectCreateSchema, agentPlanSchema, manageReferencesSchema, mcpRunAgentSchema, validateAgentTags, folderIdSchema, folderListSchema, importCharacterFilesSchema } from './validation.js';
+import { mcpFolderId } from './mcp-schema.js';
 import { buildDesignBrief, DEFAULT_GUIDE_MODULES } from './design-workflow.js';
 import { designSourceFingerprint, designStatus, promptContextFingerprint } from './design.js';
 import { lookupPromptTags, tagLookupSchema } from './tag-lookup.js';
@@ -254,6 +255,7 @@ export async function runAutomation(studio:Studio,tool:string,args:unknown,llmAg
         hasSheet:!!p.sheet,hasCharacterTags:!!p.characterTags,designStatus:designStatus(p,studio.resolveProjectSettings(p).model),
         presetCount:p.presets.length,enabledPresetCount:p.presets.filter(s=>s.enabled).length,
         promptedPresetCount:p.presets.filter(s=>s.enabled&&s.prompt.trim()).length,imageCount:p.presets.filter(s=>s.resultAssetId).length,
+        referenceCount:p.references.length,activeReferenceCount:p.references.filter(r=>r.enabled).length,
       }));
       // Fail with actionable pagination instead of sending a list that a host truncates halfway through a character.
       if(Buffer.byteLength(JSON.stringify(result),'utf8')>40_000)throw new StudioError(`목록이 응답 크기 제한을 넘습니다(대상 ${matching.length}명). 같은 folderId 필터를 유지하고 limit:10, offset:${offset}으로 다시 조회한 뒤 offset을 10씩 늘려 빈 배열까지 읽으세요.`,413);
@@ -264,6 +266,7 @@ export async function runAutomation(studio:Studio,tool:string,args:unknown,llmAg
     case 'create_character':{const spec=projectCreateSchema.parse(args);validateAgentTags(spec.characterTags??'');validateAgentTags(spec.negativeTags??'');validateAgentTags(spec.characterNaturalLanguage??'');const created=studio.createProject(spec);const s=studio.resolveProjectSettings(created);return {...created,sourceRevision:created.revision,sourceFingerprint:designSourceFingerprint(created),targetModel:s.model,promptContextFingerprint:promptContextFingerprint(s)};}
     case 'apply_character_plan':{const plan=agentPlanSchema.parse(args);const project=studio.saveAgentPlan(plan);return {...project,sourceRevision:project.revision,sourceFingerprint:designSourceFingerprint(project),promptReview:inspectPromptPlan(plan,studio.resolveProjectSettings(project)),tagVerificationNote:'형식 검사 결과이며 태그의 학습 여부·그림 품질을 보증하지 않습니다. 불확실한 태그는 lookup_prompt_tags로 확인하세요.'};}
     case 'rename_presets':{const res=studio.renamePresets(args);return {...res,sourceRevision:res.project.revision,sourceFingerprint:designSourceFingerprint(res.project)};}
+    case 'manage_references':return studio.manageReferences(manageReferencesSchema.extend({folderId:mcpFolderId.optional()}).parse(args));
     case 'delete_presets':{const spec=z.object({projectId:name,all:z.boolean().optional(),presetIds:z.array(name).min(1).max(1000).optional()}).strict().parse(args);const res=studio.deletePresets(spec.projectId,{all:spec.all,presetIds:spec.presetIds});const latest=studio.project(spec.projectId);return {...res,sourceRevision:latest.revision,sourceFingerprint:designSourceFingerprint(latest)};}
     case 'set_preset_seed':{const spec=z.object({projectId:name,presetKey:z.string().min(1),seed:z.number().nullable().optional()}).strict().parse(args);const preset=studio.setPresetSeed(args);const latest=studio.project(spec.projectId);return {preset,sourceRevision:latest.revision,sourceFingerprint:designSourceFingerprint(latest)};}
     case 'update_style_prompts':return studio.updateStylePromptsByAgent(args);

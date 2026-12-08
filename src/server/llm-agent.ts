@@ -1,12 +1,12 @@
 import { createSign } from 'node:crypto';
 import { z } from 'zod';
-import type { GeminiSafetyThreshold, GuideModule, Job, LlmProfile, LlmProviderKind, LlmReasoningEffort, LlmRunState, LlmRunStep, LlmServiceTier, Project, VertexAuthMode } from '../shared/types.js';
+import type { Asset, GeminiSafetyThreshold, GuideModule, Job, LlmProfile, LlmProviderKind, LlmReasoningEffort, LlmRunState, LlmRunStep, LlmServiceTier, Project, VertexAuthMode } from '../shared/types.js';
 import { Studio, StudioError } from './studio.js';
 import { id, now } from './store.js';
 import { buildDesignBrief, DESIGN_WORKFLOW } from './design-workflow.js';
 import { designSourceFingerprint, promptContextFingerprint } from './design.js';
 import { inlineToolSchema, mcpFolderId } from './mcp-schema.js';
-import { agentPlanSchema, batchSchema, exportSchema, folderListSchema, folderSchema, moveProjectsSchema, projectCreateSchema, readModuleSchema, renamePresetsSchema, setPresetSeedSchema, updateStylePromptsSchema, validateAgentTags } from './validation.js';
+import { agentPlanSchema, batchSchema, exportSchema, folderListSchema, folderSchema, manageReferencesSchema, moveProjectsSchema, projectCreateSchema, readModuleSchema, renamePresetsSchema, setPresetSeedSchema, updateStylePromptsSchema, validateAgentTags } from './validation.js';
 import { lookupPromptTags, tagLookupSchema } from './tag-lookup.js';
 import { inspectPromptPlan } from './prompt-policy.js';
 import { renderRisuPresetMessages, type RisuStructuredMessage } from './risup.js';
@@ -857,7 +857,7 @@ function buildChatSystemPrompt(studio: Studio, context: { folderId?: string | nu
       activeProjectSummary = `${p.name} (projectId: ${p.id}, folderId: ${p.folderId ?? 'unfiled'})`;
     } catch { /* ignore */ }
   }
-  const body = `You are Nyoru Studio's full-capability built-in AI Agent (like Codex/Antigravity). You can handle end-to-end A-to-Z requests across folders, characters, designs, presets, modules, styles, generation queue, and exports using the provided tools.
+  const body = `You are Nyoru Studio's full-capability built-in AI Agent (like Codex/Antigravity). You can handle end-to-end A-to-Z requests across folders, characters, designs, presets, references, modules, styles, generation queue, and exports using the provided tools.
 
 [Core Design Rules]
 ${DESIGN_WORKFLOW}
@@ -888,6 +888,11 @@ function buildAgentTools(studio: Studio, allowQueueGeneration: boolean, mode: 'c
       name: 'rename_presets',
       description: '기존 프리셋의 파일명 key(및 선택적으로 label)를 생성된 이미지·기록을 100% 유지한 채 변경. 키 변경 시 절대 delete_presets 후 새로 만들지 말고 이 도구를 사용하세요.',
       parameters: inlineToolSchema(renamePresetsSchema),
+    },
+    {
+      name: 'manage_references',
+      description: '사용자가 명시적으로 요청했을 때 캐릭터 레퍼런스(참고 이미지)를 관리. 다른 캐릭터의 레퍼런스 복사(copy_from_character), 프리셋 결과 이미지 등록(add_from_preset), 스튜디오 에셋 ID로 추가(add_from_assets), 로컬 이미지 파일 추가(add_from_files), 모드·강도·충실도·같은 의상·활성화 변경(update), 제거(remove). projectIds 또는 folderId(폴더 UUID 또는 unfiled)로 여러 캐릭터에 일괄 적용 가능. 요청이 없으면 임의로 건드리지 말 것',
+      parameters: inlineToolSchema(manageReferencesSchema.extend({ folderId: mcpFolderId.optional() })),
     },
     {
       name: 'lookup_prompt_tags',
@@ -1053,6 +1058,18 @@ async function executeAgentTool(
         turnCtx?.agentMutatedFingerprints.set(res.project.id, fp);
         return { ok: true, body: { ...res, sourceRevision: res.project.revision, sourceFingerprint: fp } };
       }
+      case 'manage_references': {
+        const parsed = manageReferencesSchema.extend({ folderId: mcpFolderId.optional() }).parse(args);
+        const res = await studio.manageReferences(parsed);
+        for (const t of res.targets) {
+          if (t.skipped) continue;
+          try {
+            const latest = studio.project(t.projectId);
+            turnCtx?.agentMutatedFingerprints.set(latest.id, designSourceFingerprint(latest));
+          } catch { /* ignore */ }
+        }
+        return { ok: true, body: res };
+      }
       case 'set_preset_seed': {
         const parsed = setPresetSeedSchema.parse(args);
         const preset = studio.setPresetSeed(parsed);
@@ -1101,14 +1118,45 @@ async function executeAgentTool(
         const settings = studio.resolveProjectSettings(p);
         const fp = designSourceFingerprint(p);
         turnCtx?.agentMutatedFingerprints.set(p.id, fp);
-        return { ok: true, body: { id: p.id, name: p.name, folderId: p.folderId ?? null, sourceRevision: p.revision, sourceFingerprint: fp, targetModel: settings.model, promptContextFingerprint: promptContextFingerprint(settings), sheet: p.sheet, characterTags: p.characterTags, characterNaturalLanguage: p.characterNaturalLanguage, negativeTags: p.negativeTags, design: p.design, presets: p.presets.map(s => ({ id: s.id, key: s.key, label: s.label, enabled: s.enabled, detachCharacterDesign: Boolean(s.detachCharacterDesign), characterPosition: s.characterPosition ?? null, hasImage: !!s.resultAssetId, resultAssetId: s.resultAssetId ?? null, framing: s.framing ?? '', background: s.background ?? '', prompt: s.prompt })) } };
+        return {
+          ok: true,
+          body: {
+            id: p.id,
+            name: p.name,
+            folderId: p.folderId ?? null,
+            sourceRevision: p.revision,
+            sourceFingerprint: fp,
+            targetModel: settings.model,
+            promptContextFingerprint: promptContextFingerprint(settings),
+            sheet: p.sheet,
+            characterTags: p.characterTags,
+            characterNaturalLanguage: p.characterNaturalLanguage,
+            negativeTags: p.negativeTags,
+            design: p.design,
+            references: p.references.map(r => {
+              const asset = studio.store.get<Asset>('assets', r.assetId);
+              return {
+                assetId: r.assetId,
+                enabled: r.enabled,
+                mode: r.mode,
+                strength: r.strength,
+                fidelity: r.fidelity,
+                preferSameOutfit: Boolean(r.preferSameOutfit),
+                filename: asset?.filename ?? null,
+                width: asset?.width ?? null,
+                height: asset?.height ?? null,
+              };
+            }),
+            presets: p.presets.map(s => ({ id: s.id, key: s.key, label: s.label, enabled: s.enabled, detachCharacterDesign: Boolean(s.detachCharacterDesign), characterPosition: s.characterPosition ?? null, hasImage: !!s.resultAssetId, resultAssetId: s.resultAssetId ?? null, framing: s.framing ?? '', background: s.background ?? '', prompt: s.prompt })),
+          },
+        };
       }
       case 'list_characters': {
         const input = folderListSchema.extend({ folderId: mcpFolderId.optional() }).parse(args ?? {});
         const matching = studio.store.list<Project>('projects').filter(p => input.folderId === undefined || (p.folderId ?? null) === input.folderId);
         const offset = input.offset ?? 0;
         const sliced = matching.slice(offset, input.limit === undefined ? undefined : offset + input.limit);
-        return { ok: true, body: sliced.map(p => ({ id: p.id, name: p.name, folderId: p.folderId ?? null, presetCount: p.presets.length, imageCount: p.presets.filter(s => s.resultAssetId).length })) };
+        return { ok: true, body: sliced.map(p => ({ id: p.id, name: p.name, folderId: p.folderId ?? null, presetCount: p.presets.length, imageCount: p.presets.filter(s => s.resultAssetId).length, referenceCount: p.references.length, activeReferenceCount: p.references.filter(r => r.enabled).length })) };
       }
       case 'get_generation_settings':
         return { ok: true, body: studio.store.settings };

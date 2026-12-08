@@ -5,7 +5,7 @@ import AdmZip from 'adm-zip';
 import sharp from 'sharp';
 import { Store, id, now } from './store.js';
 import { EMOTIONS, type Project, type ProjectFolder, type ProjectSnapshot, type SnapshotSource, type Preset, type Settings, type Asset, type Job, type Reference, type ExportOptions, type Account, type StylePreset, type GuideModule } from '../shared/types.js';
-import { settingsSchema, projectCreateSchema, projectPatchSchema, presetSchema, batchSchema, uiBatchSchema, addReferencesFromAssetsSchema, exportSchema, agentPlanSchema, renamePresetsSchema, setPresetSeedSchema, updateStylePromptsSchema, folderStyleSchema, readModuleSchema, checkpointSchema, rollbackProjectSchema, rollbackFolderSchema, validateAgentTags, folderSchema, folderIdSchema, moveProjectsSchema } from './validation.js';
+import { settingsSchema, projectCreateSchema, projectPatchSchema, presetSchema, batchSchema, uiBatchSchema, addReferencesFromAssetsSchema, manageReferencesSchema, exportSchema, agentPlanSchema, renamePresetsSchema, setPresetSeedSchema, updateStylePromptsSchema, folderStyleSchema, readModuleSchema, checkpointSchema, rollbackProjectSchema, rollbackFolderSchema, validateAgentTags, folderSchema, folderIdSchema, moveProjectsSchema } from './validation.js';
 import { BUILTIN_DANBOORU_OFFLINE_MODULE_ID, BUILTIN_E621_FURRY_MODULE_ID, BUILTIN_WORKFLOW_MODULE_ID } from './design-workflow.js';
 import { fetchSubscription, generateImage, NovelAIError, isFreeEligible } from './novelai.js';
 import { parseImport } from './imports.js';
@@ -379,6 +379,233 @@ export class Studio {
       return this.store.put('projects', { ...current, references: nextRefs, revision: current.revision + 1, updatedAt: now() });
     });
     return { project: updated, added: createdAssets.length, enabledAdded };
+  }
+  async manageReferences(input: unknown) {
+    const data = manageReferencesSchema.parse(input);
+    let targets: Project[];
+    if (data.projectIds?.length) {
+      targets = [...new Set(data.projectIds)].map(pid => this.project(pid));
+    } else if (data.folderId !== undefined) {
+      if (data.folderId !== null) this.folder(data.folderId);
+      targets = this.store.list<Project>('projects').filter(p => (p.folderId ?? null) === data.folderId);
+    } else {
+      throw new StudioError('대상 캐릭터(projectIds) 또는 폴더(folderId)를 지정하세요.');
+    }
+    if (!targets.length) throw new StudioError('대상 폴더에 캐릭터가 없습니다.');
+
+    const batchId = targets.length > 1 ? id() : null;
+    const summary: Array<{ projectId: string; projectName: string; referenceCount: number; activeCount: number; skipped?: string }> = [];
+
+    const readValidatedLocalImage = async (filename: string) => {
+      if (!path.isAbsolute(filename) || /^(?:\\\\|\/\/)/.test(filename)) throw new StudioError('이미지 파일은 이 PC의 절대 경로로 지정하세요.');
+      if (!/\.(png|jpe?g|webp)$/i.test(filename)) throw new StudioError('PNG, JPEG, WebP 이미지 파일만 레퍼런스로 등록할 수 있습니다.');
+      const buf = await readFile(filename);
+      if (!buf.length || buf.length > 32 * 1024 * 1024) throw new StudioError('32MB 이하의 일반 이미지 파일만 사용할 수 있습니다.');
+      return { bytes: buf, filename: path.basename(filename) };
+    };
+
+    const applyNewRefs = async (
+      target: Project,
+      entries: Array<{ bytes: Buffer; filename: string; mode: Reference['mode']; strength: number; fidelity: number; enabled: boolean; preferSameOutfit?: boolean }>,
+      replace: boolean,
+      snapshotLabel: string,
+    ) => {
+      const existingBase = replace ? [] : target.references;
+      if (existingBase.length + entries.length > 16) {
+        throw new StudioError(`${target.name}: 참고 이미지는 캐릭터당 최대 16개까지 보관할 수 있습니다.`);
+      }
+      const createdAssets: Array<{ asset: Asset; spec: (typeof entries)[number] }> = [];
+      for (const spec of entries) {
+        const savedAsset = await this.saveAsset(target.id, null, spec.bytes, 'reference', spec.filename || 'reference.png', false);
+        createdAssets.push({ asset: savedAsset, spec });
+      }
+      const updated = this.store.transaction(() => {
+        const current = this.project(target.id);
+        this.recordSnapshot(current, 'manual', snapshotLabel, batchId);
+        const nextRefs: Reference[] = replace ? [] : [...current.references];
+        let activeCount = nextRefs.filter(r => r.enabled).length;
+        for (const { asset, spec } of createdAssets) {
+          const canEnable = spec.enabled && activeCount < 8;
+          if (canEnable) activeCount++;
+          nextRefs.push({
+            assetId: asset.id,
+            enabled: canEnable,
+            strength: spec.strength,
+            fidelity: spec.fidelity,
+            mode: spec.mode,
+            ...(spec.preferSameOutfit !== undefined ? { preferSameOutfit: spec.preferSameOutfit } : {}),
+          });
+        }
+        return this.store.put<Project>('projects', { ...current, references: nextRefs, revision: current.revision + 1, updatedAt: now() });
+      });
+      summary.push({ projectId: updated.id, projectName: updated.name, referenceCount: updated.references.length, activeCount: updated.references.filter(r => r.enabled).length });
+    };
+
+    if (data.action === 'copy_from_character') {
+      if (!data.sourceProjectId) throw new StudioError('복사할 원본 캐릭터(sourceProjectId)를 지정하세요.');
+      const source = this.project(data.sourceProjectId);
+      const sourceRefs = data.onlyEnabledSource ? source.references.filter(r => r.enabled) : source.references;
+      if (!sourceRefs.length) throw new StudioError(`원본 캐릭터 ‘${source.name}’에 복사할 레퍼런스 이미지가 없습니다.`);
+      const loadedSources = await Promise.all(sourceRefs.map(async ref => {
+        const asset = this.store.get<Asset>('assets', ref.assetId);
+        if (!asset) throw new StudioError('원본 레퍼런스 이미지 파일을 찾을 수 없습니다.', 404);
+        const bytes = await readFile(this.assetPath(asset.id));
+        return {
+          bytes,
+          filename: asset.filename || 'reference.png',
+          mode: data.mode ?? ref.mode,
+          strength: data.strength ?? ref.strength,
+          fidelity: data.fidelity ?? ref.fidelity,
+          enabled: data.enabled ?? ref.enabled,
+          preferSameOutfit: data.preferSameOutfit ?? ref.preferSameOutfit,
+        };
+      }));
+      for (const target of targets) {
+        if (target.id === source.id) {
+          summary.push({ projectId: target.id, projectName: target.name, referenceCount: target.references.length, activeCount: target.references.filter(r => r.enabled).length, skipped: '원본 캐릭터 본인 제외' });
+          continue;
+        }
+        await applyNewRefs(target, loadedSources, data.replace === true, `‘${source.name}’ 레퍼런스 복사 전`);
+      }
+      return { ok: true as const, action: data.action, updated: summary.filter(s => !s.skipped).length, targets: summary };
+    }
+
+    if (data.action === 'add_from_assets') {
+      if (!data.assetIds?.length) throw new StudioError('레퍼런스로 추가할 assetIds를 1개 이상 지정하세요.');
+      const uniqueAssetIds = [...new Set(data.assetIds)];
+      const loaded = await Promise.all(uniqueAssetIds.map(async assetId => {
+        const asset = this.store.get<Asset>('assets', assetId);
+        if (!asset) throw new StudioError(`이미지(${assetId})를 찾을 수 없습니다.`, 404);
+        return {
+          bytes: await readFile(this.assetPath(asset.id)),
+          filename: asset.filename || 'reference.png',
+          mode: data.mode ?? ('character' as const),
+          strength: data.strength ?? 1,
+          fidelity: data.fidelity ?? 1,
+          enabled: data.enabled ?? true,
+          ...(data.preferSameOutfit !== undefined ? { preferSameOutfit: data.preferSameOutfit } : {}),
+        };
+      }));
+      for (const target of targets) {
+        await applyNewRefs(target, loaded, data.replace === true, '레퍼런스 이미지 추가 전');
+      }
+      return { ok: true as const, action: data.action, updated: summary.length, targets: summary };
+    }
+
+    if (data.action === 'add_from_preset') {
+      const presetKey = data.sourcePresetKey ?? 'neutral';
+      if (data.sourceProjectId) {
+        const source = this.project(data.sourceProjectId);
+        const preset = source.presets.find(p => p.key === presetKey);
+        if (!preset || !preset.resultAssetId) throw new StudioError(`원본 캐릭터 ‘${source.name}’의 ‘${presetKey}’ 프리셋에 생성된 이미지가 없습니다.`, 404);
+        const asset = this.store.get<Asset>('assets', preset.resultAssetId);
+        if (!asset) throw new StudioError('프리셋 결과 이미지를 찾을 수 없습니다.', 404);
+        const entry = [{
+          bytes: await readFile(this.assetPath(asset.id)),
+          filename: asset.filename || `${presetKey}.png`,
+          mode: data.mode ?? ('character' as const),
+          strength: data.strength ?? 1,
+          fidelity: data.fidelity ?? 1,
+          enabled: data.enabled ?? true,
+          ...(data.preferSameOutfit !== undefined ? { preferSameOutfit: data.preferSameOutfit } : {}),
+        }];
+        for (const target of targets) {
+          await applyNewRefs(target, entry, data.replace === true, `‘${source.name}/${presetKey}’ 레퍼런스 등록 전`);
+        }
+      } else {
+        for (const target of targets) {
+          const preset = target.presets.find(p => p.key === presetKey);
+          const asset = preset?.resultAssetId ? this.store.get<Asset>('assets', preset.resultAssetId) : undefined;
+          if (!asset) {
+            summary.push({ projectId: target.id, projectName: target.name, referenceCount: target.references.length, activeCount: target.references.filter(r => r.enabled).length, skipped: `‘${presetKey}’ 이미지 없음` });
+            continue;
+          }
+          const bytes = await readFile(this.assetPath(asset.id));
+          await applyNewRefs(target, [{
+            bytes,
+            filename: asset.filename || `${presetKey}.png`,
+            mode: data.mode ?? ('character' as const),
+            strength: data.strength ?? 1,
+            fidelity: data.fidelity ?? 1,
+            enabled: data.enabled ?? true,
+            ...(data.preferSameOutfit !== undefined ? { preferSameOutfit: data.preferSameOutfit } : {}),
+          }], data.replace === true, `‘${presetKey}’ 레퍼런스 등록 전`);
+        }
+      }
+      return { ok: true as const, action: data.action, updated: summary.filter(s => !s.skipped).length, targets: summary };
+    }
+
+    if (data.action === 'add_from_files') {
+      if (!data.imagePaths?.length) throw new StudioError('레퍼런스로 추가할 로컬 파일 경로(imagePaths)를 지정하세요.');
+      const loaded = await Promise.all(data.imagePaths.map(async filePath => {
+        const file = await readValidatedLocalImage(filePath);
+        return {
+          bytes: file.bytes,
+          filename: file.filename,
+          mode: data.mode ?? ('character' as const),
+          strength: data.strength ?? 1,
+          fidelity: data.fidelity ?? 1,
+          enabled: data.enabled ?? true,
+          ...(data.preferSameOutfit !== undefined ? { preferSameOutfit: data.preferSameOutfit } : {}),
+        };
+      }));
+      for (const target of targets) {
+        await applyNewRefs(target, loaded, data.replace === true, '로컬 파일 레퍼런스 추가 전');
+      }
+      return { ok: true as const, action: data.action, updated: summary.length, targets: summary };
+    }
+
+    if (data.action === 'update') {
+      const targetAssetSet = data.assetIds?.length ? new Set(data.assetIds) : null;
+      this.store.transaction(() => {
+        for (const target of targets) {
+          const current = this.project(target.id);
+          if (!current.references.length) {
+            summary.push({ projectId: current.id, projectName: current.name, referenceCount: 0, activeCount: 0, skipped: '등록된 레퍼런스 없음' });
+            continue;
+          }
+          this.recordSnapshot(current, 'manual', '레퍼런스 설정 변경 전', batchId);
+          let activeCount = 0;
+          const nextRefs = current.references.map(ref => {
+            const matched = !targetAssetSet || targetAssetSet.has(ref.assetId);
+            const next: Reference = matched
+              ? {
+                  ...ref,
+                  ...(data.mode !== undefined ? { mode: data.mode } : {}),
+                  ...(data.strength !== undefined ? { strength: data.strength } : {}),
+                  ...(data.fidelity !== undefined ? { fidelity: data.fidelity } : {}),
+                  ...(data.preferSameOutfit !== undefined ? { preferSameOutfit: data.preferSameOutfit } : {}),
+                  ...(data.enabled !== undefined ? { enabled: data.enabled } : {}),
+                }
+              : { ...ref };
+            if (next.enabled) {
+              if (activeCount < 8) activeCount++;
+              else next.enabled = false;
+            }
+            return next;
+          });
+          const saved = this.store.put<Project>('projects', { ...current, references: nextRefs, revision: current.revision + 1, updatedAt: now() });
+          summary.push({ projectId: saved.id, projectName: saved.name, referenceCount: saved.references.length, activeCount: saved.references.filter(r => r.enabled).length });
+        }
+      });
+      return { ok: true as const, action: data.action, updated: summary.filter(s => !s.skipped).length, targets: summary };
+    }
+
+    // action === 'remove'
+    if (!data.clearAll && !data.assetIds?.length) {
+      throw new StudioError('삭제할 레퍼런스의 assetIds 또는 clearAll: true를 지정하세요.');
+    }
+    const removeSet = new Set(data.assetIds ?? []);
+    this.store.transaction(() => {
+      for (const target of targets) {
+        const current = this.project(target.id);
+        this.recordSnapshot(current, 'manual', '레퍼런스 제거 전', batchId);
+        const nextRefs = data.clearAll ? [] : current.references.filter(r => !removeSet.has(r.assetId));
+        const saved = this.store.put<Project>('projects', { ...current, references: nextRefs, revision: current.revision + 1, updatedAt: now() });
+        summary.push({ projectId: saved.id, projectName: saved.name, referenceCount: saved.references.length, activeCount: saved.references.filter(r => r.enabled).length });
+      }
+    });
+    return { ok: true as const, action: data.action, updated: summary.length, targets: summary };
   }
   deleteProject(projectId: string) {
     this.project(projectId);

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
@@ -1076,6 +1076,151 @@ test('apply_character_plan avoids false 409 after image ops, delete_presets, or 
     assert.equal(done.status, 'completed');
     assert.equal(done.steps.some(s => s.kind === 'error'), false, 'No 409 error should occur after agent self-mutation');
     assert.equal(studio.project(project.id).presets.length, 15);
+  } finally {
+    globalThis.fetch = origFetch;
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    store.close();
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('manage_references works via MCP and built-in AI agent (copy_from_character, add_from_preset, add_from_files, update, remove, rollback)', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-manage-refs-'));
+  const key = randomBytes(32);
+  const store = new Store(dir, key);
+  const studio = new Studio(store, { startWorker: false });
+  const app = createApp(studio);
+  const { server, baseUrl } = await listenServer(app);
+  const origFetch = globalThis.fetch;
+
+  try {
+    const { csrfToken } = await (await origFetch(`${baseUrl}/api/session`)).json() as { csrfToken: string };
+    const folder = studio.createFolder({ name: '레퍼런스 테스트 폴더' });
+    const src = studio.createProject({ name: '기준캐', folderId: folder.id, sheet: '분홍 단발 소녀.' });
+    const dst1 = studio.createProject({ name: '대상캐1', folderId: folder.id, sheet: '파란 머리 소년.' });
+    const dst2 = studio.createProject({ name: '대상캐2', folderId: folder.id, sheet: '은발 기사.' });
+
+    const imgA = await sharp({ create: { width: 128, height: 128, channels: 4, background: { r: 240, g: 130, b: 190, alpha: 1 } } }).png().toBuffer();
+    const imgB = await sharp({ create: { width: 128, height: 128, channels: 4, background: { r: 100, g: 170, b: 240, alpha: 1 } } }).png().toBuffer();
+    const localFile = path.join(dir, 'style-ref.png');
+    writeFileSync(localFile, imgA);
+
+    // 1. add_from_files via MCP runAutomation
+    const addedFile = await runAutomation(studio, 'manage_references', {
+      projectIds: [src.id],
+      action: 'add_from_files',
+      imagePaths: [localFile],
+      mode: 'character&style',
+      strength: 0.85,
+      fidelity: 0.9,
+      preferSameOutfit: true,
+    }) as { ok: boolean; updated: number; targets: Array<{ projectId: string; referenceCount: number; activeCount: number }> };
+    assert.equal(addedFile.ok, true);
+    assert.equal(addedFile.updated, 1);
+    assert.equal(studio.project(src.id).references.length, 1);
+    assert.equal(studio.project(src.id).references[0]!.mode, 'character&style');
+    assert.equal(studio.project(src.id).references[0]!.strength, 0.85);
+    assert.equal(studio.project(src.id).references[0]!.preferSameOutfit, true);
+
+    // 2. add_from_preset (self preset)
+    const neutralPreset = studio.project(src.id).presets.find(p => p.key === 'neutral')!;
+    const savedPresetAsset = await studio.saveAsset(src.id, neutralPreset.id, imgB, 'generated', 'neutral.png', true);
+    const addedPreset = await runAutomation(studio, 'manage_references', {
+      projectIds: [src.id],
+      action: 'add_from_preset',
+      sourcePresetKey: 'neutral',
+      mode: 'character',
+    }) as { ok: boolean; updated: number };
+    assert.equal(addedPreset.updated, 1);
+    assert.equal(studio.project(src.id).references.length, 2);
+
+    // 3. copy_from_character across the entire folder via Built-in AI Agent (verifies self-skip + list/read_character visibility)
+    const profile = store.addLlmProfile({
+      name: 'RefAgent', provider: 'openai-compatible', baseUrl: 'https://mock.refagent.local/v1', model: 'gpt-4.1', apiKey: 'sk-ref-1234',
+    });
+    let stepNum = 0;
+    let sawListRefCounts = false;
+    let sawReadRefs = false;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith(baseUrl)) return origFetch(input, init);
+      const reqBody = JSON.parse(String(init?.body ?? '{}')) as { messages: Array<{ role: string; content?: string }> };
+      stepNum++;
+      if (stepNum === 1) {
+        return new Response(JSON.stringify({
+          choices: [{ message: { role: 'assistant', content: null, tool_calls: [
+            { id: 'c1', type: 'function', function: { name: 'list_characters', arguments: JSON.stringify({ folderId: folder.id }) } },
+            { id: 'c2', type: 'function', function: { name: 'read_character', arguments: JSON.stringify({ projectId: src.id }) } },
+          ] } }],
+          usage: { prompt_tokens: 40, completion_tokens: 20, total_tokens: 60 },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (stepNum === 2) {
+        const toolMsgs = reqBody.messages.filter(m => m.role === 'tool').map(m => String(m.content ?? ''));
+        sawListRefCounts = toolMsgs.some(t => t.includes('"referenceCount":2') && t.includes('"activeReferenceCount":2'));
+        sawReadRefs = toolMsgs.some(t => t.includes('"mode":"character&style"') && t.includes('"filename":"style-ref.png"'));
+        return new Response(JSON.stringify({
+          choices: [{ message: { role: 'assistant', content: null, tool_calls: [
+            { id: 'c3', type: 'function', function: { name: 'manage_references', arguments: JSON.stringify({ folderId: folder.id, action: 'copy_from_character', sourceProjectId: src.id, replace: true }) } },
+          ] } }],
+          usage: { prompt_tokens: 60, completion_tokens: 25, total_tokens: 85 },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: 'assistant', content: '기준캐 레퍼런스를 폴더 전체에 그대로 복사했어요!' } }],
+        usage: { prompt_tokens: 70, completion_tokens: 15, total_tokens: 85 },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    const run = await (await origFetch(`${baseUrl}/api/llm/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ profileId: profile.id, mode: 'chat', folderId: folder.id, instruction: '기준캐 레퍼런스를 이 폴더 다른 캐릭터들한테 그대로 넣어줘' }),
+    })).json() as LlmRunState;
+    const done = await waitForRunDone(baseUrl, run.id);
+    assert.equal(done.status, 'completed');
+    assert.equal(sawListRefCounts, true, 'list_characters should report referenceCount & activeReferenceCount');
+    assert.equal(sawReadRefs, true, 'read_character should report reference details');
+    // Source untouched (still 2), both targets now have 2 copied references with preserved settings
+    assert.equal(studio.project(src.id).references.length, 2);
+    for (const tid of [dst1.id, dst2.id]) {
+      const p = studio.project(tid);
+      assert.equal(p.references.length, 2);
+      assert.equal(p.references[0]!.mode, 'character&style');
+      assert.equal(p.references[0]!.strength, 0.85);
+      assert.equal(p.references[0]!.preferSameOutfit, true);
+      assert.notEqual(p.references[0]!.assetId, studio.project(src.id).references[0]!.assetId, 'Copied references must create independent target assets');
+    }
+
+    // 4. update & add_from_assets & remove (clearAll) + rollback verification
+    await runAutomation(studio, 'manage_references', {
+      projectIds: [dst1.id],
+      action: 'update',
+      strength: 0.6,
+      enabled: false,
+    });
+    assert.equal(studio.project(dst1.id).references.every(r => r.strength === 0.6 && !r.enabled), true);
+
+    await runAutomation(studio, 'manage_references', {
+      projectIds: [dst2.id],
+      action: 'add_from_assets',
+      assetIds: [savedPresetAsset.id],
+      mode: 'style',
+    });
+    assert.equal(studio.project(dst2.id).references.length, 3);
+
+    await runAutomation(studio, 'manage_references', {
+      projectIds: [dst1.id],
+      action: 'remove',
+      clearAll: true,
+    });
+    assert.equal(studio.project(dst1.id).references.length, 0);
+
+    // Rollback dst1 to snapshot right before removal -> restores 2 references
+    const snaps = studio.listProjectSnapshots(dst1.id);
+    assert.ok(snaps.length >= 1);
+    const rolled = studio.rollbackProject(dst1.id, { snapshotId: snaps[0]!.id });
+    assert.equal(rolled.project.references.length, 2);
   } finally {
     globalThis.fetch = origFetch;
     await new Promise<void>(resolve => server.close(() => resolve()));
