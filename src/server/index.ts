@@ -83,7 +83,7 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.delete('/api/folders/:id',(req,res)=>res.json(studio.deleteFolder(String(req.params.id),req.query.deleteProjects==='1')));
   app.post('/api/projects/move',(req,res)=>res.json(studio.moveProjects(req.body)));
   app.get('/api/projects/:id',(req,res)=>res.json(studio.project(String(req.params.id))));
-  app.get('/api/projects/:id/design-brief',(req,res)=>{const proj=studio.project(String(req.params.id));const st=studio.resolveProjectStyle(proj);res.json(buildDesignBrief(proj,studio.resolveProjectSettings(proj),studio.store.list<GuideModule>('modules'),st?{id:st.id,name:st.name}:null));});
+  app.get('/api/projects/:id/design-brief',(req,res)=>{const proj=studio.project(String(req.params.id));const st=studio.resolveProjectStyle(proj);res.json(buildDesignBrief(proj,studio.resolveProjectSettings(proj),studio.store.list<GuideModule>('modules'),st?{id:st.id,name:st.name}:null,studio.folderSiblings(proj)));});
   app.get('/api/projects/:id/snapshots',(req,res)=>res.json(studio.listProjectSnapshots(String(req.params.id))));
   app.post('/api/projects/:id/snapshots',(req,res)=>res.status(201).json(studio.createProjectCheckpoint(String(req.params.id),req.body)));
   app.post('/api/projects/:id/rollback',(req,res)=>res.json(studio.rollbackProject(String(req.params.id),req.body)));
@@ -262,7 +262,7 @@ export async function runAutomation(studio:Studio,tool:string,args:unknown,llmAg
       return result;
     }
     case 'read_character':{const p=studio.project(z.object({projectId:name}).strict().parse(args).projectId);const s=studio.resolveProjectSettings(p);return {...p,sourceRevision:p.revision,sourceFingerprint:designSourceFingerprint(p),targetModel:s.model,promptContextFingerprint:promptContextFingerprint(s)};}
-    case 'get_design_brief':{const proj=studio.project(z.object({projectId:name}).strict().parse(args).projectId);const st=studio.resolveProjectStyle(proj);return buildDesignBrief(proj,studio.resolveProjectSettings(proj),studio.store.list<GuideModule>('modules'),st?{id:st.id,name:st.name}:null);}
+    case 'get_design_brief':{const proj=studio.project(z.object({projectId:name}).strict().parse(args).projectId);const st=studio.resolveProjectStyle(proj);return buildDesignBrief(proj,studio.resolveProjectSettings(proj),studio.store.list<GuideModule>('modules'),st?{id:st.id,name:st.name}:null,studio.folderSiblings(proj));}
     case 'create_character':{const spec=projectCreateSchema.parse(args);validateAgentTags(spec.characterTags??'');validateAgentTags(spec.negativeTags??'');validateAgentTags(spec.characterNaturalLanguage??'');const created=studio.createProject(spec);const s=studio.resolveProjectSettings(created);return {...created,sourceRevision:created.revision,sourceFingerprint:designSourceFingerprint(created),targetModel:s.model,promptContextFingerprint:promptContextFingerprint(s)};}
     case 'apply_character_plan':{const plan=agentPlanSchema.parse(args);const project=studio.saveAgentPlan(plan);return {...project,sourceRevision:project.revision,sourceFingerprint:designSourceFingerprint(project),promptReview:inspectPromptPlan(plan,studio.resolveProjectSettings(project)),tagVerificationNote:'형식 검사 결과이며 태그의 학습 여부·그림 품질을 보증하지 않습니다. 불확실한 태그는 lookup_prompt_tags로 확인하세요.'};}
     case 'rename_presets':{const res=studio.renamePresets(args);return {...res,sourceRevision:res.project.revision,sourceFingerprint:designSourceFingerprint(res.project)};}

@@ -58,6 +58,12 @@ export function SettingsDialog({ state, theme, onSelectTheme, onOpenChangelog, o
         checked={Boolean(draft.allowAiCharacterPosition)}
         onChange={value => change('allowAiCharacterPosition', value)}
       />
+      <Toggle
+        label="폴더 내 복장별 같은 프리셋 포즈 중복 금지"
+        hint="켜면 같은 폴더 안의 캐릭터들을 동일 인물의 복장 변형으로 보고, 같은 프리셋(예: smile끼리)에 동일한 포즈·손동작·구도를 넣는 것을 금지해요. 브리프에 다른 복장의 기존 포즈가 자동 공유되고, 겹치면 저장이 차단되며, 폴더 일괄 설계는 자동으로 1개씩 순차 실행돼요."
+        checked={Boolean(draft.preventDuplicateFolderPresetPoses)}
+        onChange={value => change('preventDuplicateFolderPresetPoses', value)}
+      />
       <div className="form-grid">{number('steps', 'Steps', 1, 50)}{number('guidance', 'Prompt Guidance (CFG)', 0, draft.model.startsWith('v5') ? 10 : 20, 0.1, draft.model.startsWith('v5') ? 'V5: 최대 10' : undefined)}{number('cfgRescale', 'CFG 스케일링 (Guidance Rescale)', 0, 1, 0.05, '0 ~ 1 · 색감 타는 현상 완화 (기본 0)')}</div>
       <div className="form-grid"><Field label="Sampler" hint={draft.model.startsWith('v5') && draft.sampler === 'ddim_v3' ? 'V5에서는 DDIM 이외의 sampler를 선택해 주세요.' : undefined}><select value={draft.sampler} onChange={event => change('sampler', event.target.value)}>{['k_euler_ancestral', 'k_euler', 'k_dpmpp_2s_ancestral', 'k_dpmpp_2m', 'k_dpmpp_sde', 'k_dpmpp_2m_sde', 'ddim_v3'].map(value => <option value={value} key={value} disabled={value === 'ddim_v3' && draft.model.startsWith('v5')}>{value}</option>)}</select></Field><Field label="전체 기본 Seed" hint="프리셋별 고정 Seed가 없을 때만 사용돼요. 비워 두면 무작위예요."><input type="number" min={0} max={4294967295} value={draft.seed ?? ''} placeholder="무작위" onChange={event => change('seed', event.target.value === '' ? null : Number(event.target.value))} /></Field></div>
       <section className="form-section"><h3>대량 생성 및 Anlas 허용</h3>{number('delayMs', '요청 사이 대기 시간 (ms)', 0, 120000, 100)}<Toggle label="사용 가능한 계정으로 자동 전환" checked={draft.autoSwitchAccounts} onChange={value => change('autoSwitchAccounts', value)} />{number('minQuotaPercent', '계정 전환 기준 (%)', 0, 100, 1, '남은 무료 생성량이 이 기준 이하면 다음 계정을 확인해요.')}<Toggle label="무료 범위 초과 생성 허용 (Anlas 사용)" hint="켜면 Opus 무료 범위(1,048,576px · 28 Steps)보다 큰 고해상도(예: 1024×1536)나 AI 자동 레퍼런스 생성을 허용해요." checked={draft.allowAnlas} onChange={value => change('allowAnlas', value)} /><Toggle label="레퍼런스 생성 시 Anlas 사용 확인창 띄우기" hint="끄면 ‘더 이상 묻지 않기’ 상태가 되어 레퍼런스가 켜져 있어도 바로 생성해요." checked={askRefAnlas} onChange={value => { setAskRefAnlas(value); setSkipReferenceAnlasConfirm(!value); }} /></section>

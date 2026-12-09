@@ -810,7 +810,7 @@ function isAbnormalFinishReason(reason?: string): boolean {
 function buildCompactBriefForAgent(studio: Studio, project: Project) {
   const settings = studio.resolveProjectSettings(project);
   const style = studio.resolveProjectStyle(project);
-  const brief = buildDesignBrief(project, settings, studio.store.list<GuideModule>('modules'), style ? { id: style.id, name: style.name } : null);
+  const brief = buildDesignBrief(project, settings, studio.store.list<GuideModule>('modules'), style ? { id: style.id, name: style.name } : null, studio.folderSiblings(project));
   return {
     systemPrompt: prependTopSystemPrompt(
       studio,
@@ -834,12 +834,14 @@ function buildCompactBriefForAgent(studio: Studio, project: Project) {
         allowAnlas: settings.allowAnlas,
         allowAiStyleEdit: settings.allowAiStyleEdit,
         allowAiCharacterPosition: Boolean(settings.allowAiCharacterPosition),
+        preventDuplicateFolderPresetPoses: Boolean(settings.preventDuplicateFolderPresetPoses),
       },
       sheet: brief.sheet,
       existingCharacterTags: brief.existingCharacterTags,
       existingCharacterNaturalLanguage: brief.existingCharacterNaturalLanguage,
       existingNegativeTags: brief.existingNegativeTags,
       existingDesign: brief.existingDesign,
+      ...(brief.siblingPresetPoses ? { siblingPresetPoses: brief.siblingPresetPoses } : {}),
       requiredPresets: brief.requiredPresets,
       availableModules: brief.availableModules,
     },
@@ -867,6 +869,7 @@ ${DESIGN_WORKFLOW}
 - Background mode: ${settings.background}${settings.background === 'custom' ? ` (${settings.backgroundPrompt ?? ''})` : ''}
 - Recommended size: ${settings.width}x${settings.height} · Allow Anlas: ${settings.allowAnlas}
 - AI Style Edit Allowed: ${settings.allowAiStyleEdit}
+- Folder Outfit Pose-Uniqueness Mode: ${settings.preventDuplicateFolderPresetPoses ? 'ON (same-folder same-preset duplicate poses are strictly forbidden and rejected by server)' : 'OFF'}
 - Currently open folder: ${activeFolder ? `${activeFolder.name} (folderId: ${activeFolder.id})` : '미분류 (unfiled)'}
 - Currently selected character: ${activeProjectSummary}
 - Enabled (ON) guide modules: ${enabledModules.length ? enabledModules.map(m => `${m.name} (${m.id}): ${m.description}`).join(' | ') : '없음'}
@@ -1007,7 +1010,7 @@ async function executeAgentTool(
         const proj = studio.project(projectId);
         const settings = studio.resolveProjectSettings(proj);
         const st = studio.resolveProjectStyle(proj);
-        const brief = buildDesignBrief(proj, settings, studio.store.list<GuideModule>('modules'), st ? { id: st.id, name: st.name } : null);
+        const brief = buildDesignBrief(proj, settings, studio.store.list<GuideModule>('modules'), st ? { id: st.id, name: st.name } : null, studio.folderSiblings(proj));
         turnCtx?.agentMutatedFingerprints.set(proj.id, brief.sourceFingerprint);
         return {
           ok: true,
@@ -1025,6 +1028,8 @@ async function executeAgentTool(
             height: settings.height,
             allowAnlas: settings.allowAnlas,
             allowAiCharacterPosition: Boolean(settings.allowAiCharacterPosition),
+            preventDuplicateFolderPresetPoses: Boolean(settings.preventDuplicateFolderPresetPoses),
+            ...(brief.siblingPresetPoses ? { siblingPresetPoses: brief.siblingPresetPoses } : {}),
             sheet: brief.sheet,
             existingCharacterTags: brief.existingCharacterTags,
             existingCharacterNaturalLanguage: brief.existingCharacterNaturalLanguage,
@@ -1342,7 +1347,12 @@ export class LlmAgentManager {
     const uniqueIds = [...new Set(targetIds)];
     const targets = uniqueIds.map(pid => studio.project(pid));
 
-    const concurrency = input.mode === 'folder' ? Math.min(input.concurrency ?? 2, 4) : 1;
+    const forceSequential = input.mode === 'folder' && Boolean(studio.store.settings.preventDuplicateFolderPresetPoses);
+    const concurrency = forceSequential ? 1 : (input.mode === 'folder' ? Math.min(input.concurrency ?? 2, 4) : 1);
+    const initialSteps: LlmRunStep[] = [
+      { at: now(), kind: 'info', summary: `${profile.name} (${profile.model})로 ${targets.length}명 작업을 시작했어요.` },
+      ...(forceSequential && targets.length > 1 ? [{ at: now(), kind: 'info' as const, summary: '폴더 내 복장별 포즈 중복 금지 모드가 켜져 있어 앞 복장의 포즈를 확인하며 1개씩 순차 설계해요.' }] : []),
+    ];
     const state: LlmRunState = {
       id: runId,
       mode: input.mode,
@@ -1363,7 +1373,7 @@ export class LlmAgentManager {
       completedProjects: 0,
       failedProjects: 0,
       usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
-      steps: [{ at: now(), kind: 'info', summary: `${profile.name} (${profile.model})로 ${targets.length}명 작업을 시작했어요.` }],
+      steps: initialSteps,
       reply: '',
     };
     this.runs.set(runId, { state, abort });
@@ -1628,8 +1638,10 @@ export class LlmAgentManager {
     const apiKey = studio.store.llmApiKey(profile.id);
 
     const abort = new AbortController();
+    const forceSequential = existing.mode === 'folder' && Boolean(studio.store.settings.preventDuplicateFolderPresetPoses);
     const state: LlmRunState = {
       ...existing,
+      concurrency: forceSequential ? 1 : existing.concurrency,
       profileId: profile.id,
       profileName: profile.name,
       model: profile.model,

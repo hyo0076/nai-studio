@@ -607,8 +607,14 @@ export function AgentDialog({
                   <Button variant="ghost" disabled={isRunning} onClick={() => setSelectedIds(folderProjects.map(p => p.id))}>전체 선택</Button>
                   <Button variant="ghost" disabled={isRunning} onClick={() => setSelectedIds(folderProjects.filter(p => !p.characterTags.trim() || !p.design).map(p => p.id))}>미설계만</Button>
                   <Button variant="ghost" disabled={isRunning} onClick={() => setSelectedIds([])}>해제</Button>
-                  <select aria-label="동시 실행 수" value={concurrency} disabled={isRunning} onChange={event => setConcurrency(Number(event.target.value))}>
-                    <option value={1}>동시 1명 (안전)</option>
+                  <select
+                    aria-label="동시 실행 수"
+                    value={state.settings.preventDuplicateFolderPresetPoses ? 1 : concurrency}
+                    disabled={isRunning || Boolean(state.settings.preventDuplicateFolderPresetPoses)}
+                    title={state.settings.preventDuplicateFolderPresetPoses ? '폴더 내 복장별 포즈 중복 금지 모드가 켜져 있어 1명씩 순차 실행됩니다.' : undefined}
+                    onChange={event => setConcurrency(Number(event.target.value))}
+                  >
+                    <option value={1}>{state.settings.preventDuplicateFolderPresetPoses ? '동시 1명 (포즈 중복 방지 순차)' : '동시 1명 (안전)'}</option>
                     <option value={2}>동시 2명 (추천)</option>
                     <option value={3}>동시 3명 (빠름)</option>
                   </select>

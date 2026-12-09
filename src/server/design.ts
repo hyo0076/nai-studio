@@ -32,6 +32,7 @@ export function promptContextFingerprint(settings: Settings): string {
     suffixPrompt: settings.suffixPrompt, negativePrompt: settings.negativePrompt,
     addQualityTags: settings.addQualityTags, width: settings.width, height: settings.height,
     ...(settings.allowAiCharacterPosition ? { allowAiCharacterPosition: true } : {}),
+    ...(settings.preventDuplicateFolderPresetPoses ? { preventDuplicateFolderPresetPoses: true } : {}),
   }));
 }
 

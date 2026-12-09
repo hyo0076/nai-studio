@@ -4,7 +4,7 @@ export type BackgroundMode = 'white' | 'transparent' | 'custom' | 'ai';
 export interface CharacterPosition { x: number; y: number }
 export interface CharacterPromptEntry { prompt: string; uc?: string; center: CharacterPosition }
 export interface Settings {
-  stylePrompt: string; qualityPrompt: string; suffixPrompt: string; negativePrompt: string; addQualityTags: boolean; allowAiStyleEdit: boolean; allowAiCharacterPosition?: boolean; allowMcpAgentCall?: boolean; agentSystemPrompt?: string;
+  stylePrompt: string; qualityPrompt: string; suffixPrompt: string; negativePrompt: string; addQualityTags: boolean; allowAiStyleEdit: boolean; allowAiCharacterPosition?: boolean; preventDuplicateFolderPresetPoses?: boolean; allowMcpAgentCall?: boolean; agentSystemPrompt?: string;
   model: Model; framing: Framing; background: BackgroundMode; backgroundPrompt?: string; width: number; height: number;
   steps: number; guidance: number; cfgRescale: number; sampler: string; seed: number | null;
   delayMs: number; autoSwitchAccounts: boolean; minQuotaPercent: number; allowAnlas: boolean;
@@ -177,7 +177,7 @@ export interface UpdateCheckResult {
   updateAvailable: boolean; releaseUrl: string | null; releaseNotes: string | null; publishedAt: string | null; error?: string;
 }
 export const DEFAULT_SETTINGS: Settings = {
-  stylePrompt: '', qualityPrompt: '', suffixPrompt: '', negativePrompt: '', addQualityTags: false, allowAiStyleEdit: false, allowAiCharacterPosition: false, allowMcpAgentCall: false,
+  stylePrompt: '', qualityPrompt: '', suffixPrompt: '', negativePrompt: '', addQualityTags: false, allowAiStyleEdit: false, allowAiCharacterPosition: false, preventDuplicateFolderPresetPoses: false, allowMcpAgentCall: false,
   model: 'v4.5-full', framing: 'upper_body', background: 'white', backgroundPrompt: '', width: 832, height: 1216,
   steps: 28, guidance: 5, cfgRescale: 0, sampler: 'k_euler_ancestral', seed: null,
   delayMs: 2000, autoSwitchAccounts: true, minQuotaPercent: 1, allowAnlas: false,

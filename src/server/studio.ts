@@ -12,6 +12,7 @@ import { parseImport } from './imports.js';
 import { createExport } from './exports.js';
 import { compileCharacterTags, designSourceFingerprint, designStatus, IDENTITY_PARTS, promptContextFingerprint, sourceSheetHash } from './design.js';
 import { validatePromptPlan } from './prompt-policy.js';
+import { findSiblingPoseConflicts } from './pose-policy.js';
 
 export class StudioError extends Error { constructor(message: string, readonly status = 400) { super(message); } }
 export const joinPrompt = (...parts: string[]) => parts.filter(p => p.length > 0).join(', ');
@@ -61,6 +62,10 @@ export class Studio {
     if (options.startWorker !== false) { this.timer = setInterval(() => { void this.tick().catch(() => { this.store.paused = true; }); }, 500); this.timer.unref(); }
   }
   project(projectId: string) { const p = this.store.get<Project>('projects', projectId); if (!p) throw new StudioError('캐릭터를 찾을 수 없습니다.', 404); return p; }
+  folderSiblings(project: Project): Project[] {
+    if (!project.folderId) return [];
+    return this.store.list<Project>('projects').filter(p => p.id !== project.id && p.folderId === project.folderId);
+  }
   folder(folderId: string) { const folder = this.store.get<ProjectFolder>('folders', folderId); if (!folder) throw new StudioError('폴더를 찾을 수 없습니다.', 404); return folder; }
   listFolders() {
     const counts = new Map<string, number>();
@@ -114,6 +119,10 @@ export class Studio {
     return {
       ...base,
       ...(style.generation ?? {}),
+      allowAiStyleEdit: base.allowAiStyleEdit,
+      allowAiCharacterPosition: base.allowAiCharacterPosition,
+      preventDuplicateFolderPresetPoses: base.preventDuplicateFolderPresetPoses,
+      allowMcpAgentCall: base.allowMcpAgentCall,
       stylePrompt: style.stylePrompt,
       qualityPrompt: style.qualityPrompt,
       suffixPrompt: style.suffixPrompt,
@@ -651,7 +660,7 @@ export class Studio {
     });
   }
   saveSettings(input: unknown) { const settings = settingsSchema.parse({ ...this.store.settings, ...settingsSchema.partial().parse(input) }); if (settings.width * settings.height > 4194304) throw new StudioError('이미지 크기는 최대 4 메가픽셀입니다.'); this.store.setMeta('settings', settings); return settings; }
-  applyStyle(styleId: string) { const s = this.store.get<StylePreset>('styles',styleId); if (!s) throw new StudioError('그림체 프리셋을 찾을 수 없습니다.',404); return this.saveSettings({ ...(s.generation ?? {}), stylePrompt: s.stylePrompt, qualityPrompt: s.qualityPrompt, suffixPrompt: s.suffixPrompt, negativePrompt: s.negativePrompt }); }
+  applyStyle(styleId: string) { const s = this.store.get<StylePreset>('styles',styleId); if (!s) throw new StudioError('그림체 프리셋을 찾을 수 없습니다.',404); const cur = this.store.settings; return this.saveSettings({ ...(s.generation ?? {}), allowAiStyleEdit: cur.allowAiStyleEdit, allowAiCharacterPosition: cur.allowAiCharacterPosition, preventDuplicateFolderPresetPoses: cur.preventDuplicateFolderPresetPoses, allowMcpAgentCall: cur.allowMcpAgentCall, stylePrompt: s.stylePrompt, qualityPrompt: s.qualityPrompt, suffixPrompt: s.suffixPrompt, negativePrompt: s.negativePrompt }); }
   saveAgentPlan(input: unknown) {
     const plan = agentPlanSchema.parse(input);
     const initialProject = this.project(plan.projectId);
@@ -694,6 +703,15 @@ export class Studio {
       const currentSourceFp = designSourceFingerprint(project);
       if (project.revision !== plan.sourceRevision || currentSourceFp !== plan.sourceFingerprint) {
         throw new StudioError(`설계 중 시트나 프리셋이 수정되었습니다. 최신 캐릭터 설계 자료를 다시 읽고 반영하세요. (현재 sourceRevision=${project.revision}, sourceFingerprint=${currentSourceFp})`, 409);
+      }
+      if (settings.preventDuplicateFolderPresetPoses && project.folderId) {
+        const poseConflicts = findSiblingPoseConflicts(project, plan.presets, this.folderSiblings(project));
+        if (poseConflicts.length) {
+          throw new StudioError(
+            `같은 폴더 내 다른 복장과 동일한 프리셋 포즈가 감지되어 저장이 차단되었습니다. 아래 프리셋의 포즈·손동작·몸 각도를 다른 복장과 겹치지 않게 수정해 다시 제출하세요:\n${poseConflicts.map(c => `- ${c.message}`).join('\n')}`,
+            400,
+          );
+        }
       }
       this.recordSnapshot(project, 'ai-plan', `AI 디자인 적용 전 (rev ${project.revision})`);
       const timestamp = now();
