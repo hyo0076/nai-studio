@@ -209,6 +209,7 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   });
   app.delete('/api/assets/:id',async(req,res)=>{await studio.deleteAsset(String(req.params.id));res.json({ok:true});});
   app.post('/api/assets/delete',async(req,res)=>{const input=z.object({assetIds:z.array(name).min(1).max(1000)}).strict().parse(req.body);res.json(await studio.deleteAssets(input.assetIds));});
+  app.post('/api/projects/:id/assets/clear',async(req,res)=>res.json(await studio.clearProjectImages(String(req.params.id))));
   app.post('/api/assets/:id/select',(req,res)=>res.json(studio.selectAsset(String(req.params.id))));
   app.post('/api/export',async(req,res)=>res.json(await studio.export(req.body)));
   app.get('/api/exports/:id/download',(req,res)=>{const eid=String(req.params.id);if(!uuid.test(eid))throw new StudioError('잘못된 내보내기 ID입니다.');res.download(path.join(studio.store.exportsDir,eid,'assets.zip'),'NAI-Studio-assets.zip');});

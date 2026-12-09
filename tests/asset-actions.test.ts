@@ -96,3 +96,36 @@ test('bulk delete HTTP route requires CSRF and a strict nonempty bounded asset l
   assert.deepEqual(await response.json(), { deleted: [first.id, second.id], count: 2 });
   assert.equal(f.store.list('assets').length, 0);
 });
+
+test('clearProjectImages deletes all preset & history images while preserving presets, references, and re-enabling generation', async t => {
+  const f = await fixture(t, true);
+  const oldHistory = await f.image(0);
+  const cur0 = await f.image(0);
+  const cur1 = await f.image(1);
+  const gonePaths = [oldHistory, cur0, cur1].map(asset => f.studio.assetPath(asset.id));
+  const refAsset = await f.studio.saveAsset(f.project.id, null, png, 'reference', 'ref.png', false);
+  f.studio.updateProject(f.project.id, { references: [{ assetId: refAsset.id, enabled: true, strength: 1, fidelity: 1, mode: 'character' }] });
+  const { csrfToken } = await fetch(`${f.base}/api/session`).then(r => r.json()) as { csrfToken: string };
+
+  const res = await fetch(`${f.base}/api/projects/${f.project.id}/assets/clear`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Studio-Csrf': csrfToken },
+    body: '{}',
+  });
+  const bodyText = await res.text();
+  assert.equal(res.status, 200, bodyText);
+  assert.deepEqual(JSON.parse(bodyText), { ok: true, count: 3 });
+
+  const updated = f.studio.project(f.project.id);
+  assert.equal(updated.presets.length, 16);
+  assert.equal(updated.presets[0]!.resultAssetId, null);
+  assert.equal(updated.presets[0]!.suppressed, false);
+  assert.equal(updated.presets[1]!.resultAssetId, null);
+  assert.equal(updated.presets[1]!.suppressed, false);
+  assert.equal(updated.references.length, 1);
+  assert.equal(f.store.list('assets').length, 1);
+  for (const file of gonePaths) {
+    await assert.rejects(readFile(file), { code: 'ENOENT' });
+  }
+  assert.deepEqual(await readFile(f.studio.assetPath(refAsset.id)), png);
+});

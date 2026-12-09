@@ -1012,6 +1012,36 @@ export class Studio {
     for (const assetId of unique) await this.deleteAsset(assetId);
     return { deleted: unique, count: unique.length };
   }
+  async clearProjectImages(projectId: string) {
+    const p = this.project(projectId);
+    const targets = this.store.list<Asset>('assets').filter(a => a.projectId === projectId && a.kind !== 'reference');
+    const targetIds = new Set(targets.map(a => a.id));
+    let changed = false;
+    for (const preset of p.presets) {
+      if (preset.resultAssetId || preset.suppressed) {
+        if (preset.resultAssetId && !targetIds.has(preset.resultAssetId) && this.store.get<Asset>('assets', preset.resultAssetId)?.kind === 'reference') continue;
+        preset.resultAssetId = null;
+        preset.suppressed = false;
+        preset.revision++;
+        changed = true;
+      }
+      for (const j of this.store.list<Job>('jobs')) {
+        if (j.projectId === projectId && j.presetId === preset.id && ['queued', 'running', 'waiting'].includes(j.status)) {
+          this.cancelJob(j.id);
+        }
+      }
+    }
+    if (changed) {
+      p.updatedAt = now();
+      this.store.put('projects', p);
+    }
+    for (const asset of targets) {
+      const file = this.assetPath(asset.id);
+      this.store.remove('assets', asset.id);
+      await unlink(file).catch(() => {});
+    }
+    return { ok: true as const, count: targets.length };
+  }
   async importFile(filename:string,buffer:Buffer,folderId?:string|null) {
     const destination = folderIdSchema.parse(folderId ?? null);
     if(destination)this.folder(destination);
