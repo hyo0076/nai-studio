@@ -98,6 +98,7 @@ export interface LlmProfile {
   presencePenalty?: number | null;
   reasoningEffort?: LlmReasoningEffort;
   geminiSafetyThreshold?: GeminiSafetyThreshold;
+  streaming?: boolean;
   isDefault: boolean;
   createdAt: string;
   updatedAt: string;

@@ -19,8 +19,17 @@ export const RELEASE_CHANGELOG: ReleaseEntry[] = [
   {
     version: '0.3.13',
     date: '2026-12-13',
-    headline: 'NAI 멀티 캐릭터(캐릭터 1~6) 하이브리드 지원, AI 레퍼런스 관리, 폴더 복장별 포즈 중복 금지, 이미지 전체 삭제 & MCP 빈 프리셋 생성',
+    headline: 'NAI 멀티 캐릭터(캐릭터 1~6) 하이브리드 지원, 내장 AI 스트리밍 ON/OFF, AI 레퍼런스 관리, 폴더 복장별 포즈 중복 금지, 이미지 전체 삭제 & MCP 빈 프리셋 생성',
     items: [
+      {
+        title: '내장 AI 에이전트 SSE 스트리밍 응답 (ON / OFF 토글)',
+        summary: 'OpenRouter·OpenAI·Google Gemini·Vertex AI·Anthropic Claude 전 프로바이더에서 SSE 스트리밍으로 응답을 받을 수 있어요. 긴 추론 모델이나 Flex 모드, 대용량 프리셋 설계 중 keep-alive 신호로 연결이 유지되어 5분 타임아웃(aborted due to timeout)이 뜨지 않아요.',
+        howToUse: '기본으로 ON 상태예요. 평소처럼 AI 에이전트를 쓰시면 되고, 스트리밍을 지원하지 않는 특수 프록시나 구형 로컬 서버를 쓸 때만 OFF(일반)로 전환하세요.',
+        whereToFind: '프로필 기본값: [설정 → 내장 AI API → 프로필 추가/수정 → 스트리밍 응답 사용] / 즉시 전환: [AI 에이전트 → 세부 설정 → 스트리밍 ON/OFF]',
+        aiSupport: '내장 AI 에이전트(자유 대화·폴더 일괄 실행)에서 OpenAI 호환·Gemini·Vertex·Anthropic 모두 자동 지원하며, 응답이 일반 JSON으로 와도 자동으로 호환 처리해요.',
+        manualControl: '채팅 중에도 [세부 설정] 바에서 [ON (추천)] / [OFF (일반)] 버튼으로 턴마다 즉시 바꿀 수 있고, 프로필별 기본값도 저장할 수 있어요.',
+        cautions: '스트리밍이 켜져 있어도 서버에서 3분(180초) 동안 아무 데이터·keep-alive도 오지 않으면 안전하게 중단 후 자동 재시도해요.',
+      },
       {
         title: 'NAI 멀티 캐릭터 (캐릭터 1~6 · 하이브리드 Base + 캐릭터별 프롬프트)',
         summary: 'NovelAI V4.5/V5의 공식 다중 캐릭터(v4_prompt.caption.char_captions) 기능을 하이브리드 방식으로 지원해요. 커플·단체 팩은 [캐릭터 시트]의 기본 동반 캐릭터로, 특정 컷 투샷은 [감정 프리셋]에서 개별 추가해 최대 6명까지 색·외형 섞임 없이 분리 생성할 수 있어요.',

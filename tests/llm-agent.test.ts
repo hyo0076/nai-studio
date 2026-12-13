@@ -14,6 +14,7 @@ import { createApp, runAutomation } from '../src/server/index.js';
 import { LlmAgentManager } from '../src/server/llm-agent.js';
 import { mechanicalPlan } from './helpers.js';
 import type { GuideModule, LlmProfile, LlmRunState } from '../src/shared/types.js';
+import { BUILTIN_PRESET_CATALOG_MODULE_ID } from '../src/server/preset-catalog.js';
 
 async function listenServer(app: Express) {
   const server = app.listen(0, '127.0.0.1');
@@ -33,6 +34,54 @@ async function waitForRunDone(baseUrl: string, runId: string, timeoutMs = 5000):
   }
   throw new Error('Timed out waiting for LLM run to finish');
 }
+
+test('built-in agent exposes blank pack creation only when its module is ON and calls it without a design plan', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-llm-pack-'));
+  const store = new Store(dir, randomBytes(32));
+  const studio = new Studio(store, { startWorker: false });
+  const { server, baseUrl } = await listenServer(createApp(studio));
+  const originalFetch = globalThis.fetch;
+  try {
+    const { csrfToken } = await originalFetch(`${baseUrl}/api/session`).then(r => r.json()) as { csrfToken: string };
+    const project = studio.createProject({ name: 'Pack test', includeDefaultPresets: false });
+    const profile = store.addLlmProfile({ name: 'Mock', provider: 'openai-compatible', baseUrl: 'https://mock.packs.local/v1', model: 'mock', apiKey: 'mock-key-123456' });
+    let enabled = false;
+    let turn = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith(baseUrl)) return originalFetch(input, init);
+      assert.ok(url.startsWith('https://mock.packs.local/'), 'No external provider request');
+      const body = JSON.parse(String(init?.body));
+      assert.equal(body.tools.some((tool: { function: { name: string } }) => tool.function.name === 'add_preset_pack'), enabled);
+      if (enabled && turn++ === 0) {
+        return new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content: '', tool_calls: [{
+          id: 'pack-call', type: 'function', function: { name: 'add_preset_pack', arguments: JSON.stringify({ projectId: project.id, packId: 'emotion_basic', sourceRevision: project.revision }) },
+        }] } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (enabled) {
+        const result = body.messages.find((m: { role: string; tool_call_id?: string }) => m.role === 'tool' && m.tool_call_id === 'pack-call');
+        assert.ok(result?.content.includes('"added":16'));
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content: '빈 묶음 확인 완료' } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+    for (const on of [false, true]) {
+      enabled = on;
+      const mod = store.get<GuideModule>('modules', BUILTIN_PRESET_CATALOG_MODULE_ID)!;
+      store.put('modules', { ...mod, enabled });
+      const res = await originalFetch(`${baseUrl}/api/llm/runs`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Studio-Csrf': csrfToken }, body: JSON.stringify({ profileId: profile.id, mode: 'chat', instruction: '기본 감정의 빈 슬롯만 추가' }) });
+      assert.equal(res.status, 201);
+      const started = await res.json() as LlmRunState;
+      assert.equal((await waitForRunDone(baseUrl, started.id)).status, 'completed');
+      assert.equal(studio.project(project.id).presets.length, on ? 16 : 0);
+    }
+    assert.ok(studio.project(project.id).presets.every(p => p.prompt === ''));
+    assert.deepEqual(store.list('jobs'), []);
+  } finally {
+    globalThis.fetch = originalFetch;
+    await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); });
+    await studio.close(); store.close(); rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test('LLM API keys are encrypted at rest, never leaked, CSRF-guarded, and strictly isolated from MCP', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'nai-llm-sec-'));
@@ -1221,6 +1270,220 @@ test('manage_references works via MCP and built-in AI agent (copy_from_character
     assert.ok(snaps.length >= 1);
     const rolled = studio.rollbackProject(dst1.id, { snapshotId: snaps[0]!.id });
     assert.equal(rolled.project.references.length, 2);
+  } finally {
+    globalThis.fetch = origFetch;
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    store.close();
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+function makeSseResponse(chunks: string[]): Response {
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(encoder.encode(chunk));
+      }
+      controller.close();
+    },
+  });
+  return new Response(stream, {
+    status: 200,
+    headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+  });
+}
+
+test('Built-in AI agent supports toggleable SSE streaming across OpenAI/OpenRouter, Gemini, and Anthropic', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-llm-stream-'));
+  const key = randomBytes(32);
+  const store = new Store(dir, key);
+  const studio = new Studio(store, { startWorker: false });
+  const app = createApp(studio);
+  const { server, baseUrl } = await listenServer(app);
+  const origFetch = globalThis.fetch;
+
+  try {
+    const { csrfToken } = await (await origFetch(`${baseUrl}/api/session`)).json() as { csrfToken: string };
+
+    // 1. Verify profile persists streaming flag (create with false, patch to true)
+    const createdProfRes = await origFetch(`${baseUrl}/api/llm/profiles`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({
+        name: 'OpenRouter Stream',
+        provider: 'openai-compatible',
+        baseUrl: 'https://mock.openrouter.local/v1',
+        model: 'google/gemini-3-pro',
+        apiKey: 'sk-or-test-1234',
+        streaming: false,
+      }),
+    });
+    assert.equal(createdProfRes.status, 201);
+    const openRouterProfile = await createdProfRes.json() as LlmProfile;
+    assert.equal(openRouterProfile.streaming, false);
+
+    const patchedProf = await (await origFetch(`${baseUrl}/api/llm/profiles/${openRouterProfile.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ streaming: true }),
+    })).json() as LlmProfile;
+    assert.equal(patchedProf.streaming, true);
+
+    const geminiProfile = store.addLlmProfile({
+      name: 'Gemini Stream',
+      provider: 'gemini',
+      baseUrl: 'https://mock.gemini.local/v1beta',
+      model: 'gemini-2.5-pro',
+      apiKey: 'AIza-stream-test',
+      streaming: true,
+    });
+    const claudeProfile = store.addLlmProfile({
+      name: 'Claude Stream',
+      provider: 'anthropic',
+      baseUrl: 'https://mock.claude.local/v1',
+      model: 'claude-sonnet-4-20250514',
+      apiKey: 'sk-ant-stream-test',
+      streaming: true,
+    });
+
+    let openRouterCalls = 0;
+    let sawStreamOptionsFallback = false;
+    let sawNonStreamingCall = false;
+    let geminiCalls = 0;
+    let claudeCalls = 0;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith(baseUrl)) return origFetch(input, init);
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+
+      // OpenRouter / OpenAI-compatible
+      if (url.startsWith('https://mock.openrouter.local/v1/chat/completions')) {
+        if (!body.stream) {
+          sawNonStreamingCall = true;
+          return new Response(JSON.stringify({
+            choices: [{ message: { role: 'assistant', content: '비스트리밍 일반 응답 완료!' } }],
+            usage: { prompt_tokens: 25, completion_tokens: 10, total_tokens: 35 },
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        openRouterCalls++;
+        // First streaming request rejects stream_options with 400 -> must auto-retry cleanly without stream_options
+        if (openRouterCalls === 1) {
+          assert.ok(body.stream_options, 'First streaming request should include stream_options');
+          return new Response('Unsupported parameter: stream_options', { status: 400 });
+        }
+        if (openRouterCalls === 2) {
+          assert.equal('stream_options' in body, false, 'Retry after 400 must omit stream_options');
+          sawStreamOptionsFallback = true;
+          return makeSseResponse([
+            ': OPENROUTER PROCESSING\n\n',
+            'data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_stream_1","type":"function","function":{"name":"create_folder","arguments":""}}]}}]}\n\n',
+            ': OPENROUTER PROCESSING\n\n',
+            'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\\"name\\":\\"스트림"}}]}}]}\n\n',
+            'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":" 폴더\\"}"}}]},"finish_reason":"tool_calls"}]}\n\n',
+            'data: {"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":35,"total_tokens":155}}\n\n',
+            'data: [DONE]\n\n',
+          ]);
+        }
+        // Final streamed text answer
+        return makeSseResponse([
+          ': OPENROUTER PROCESSING\n\n',
+          'data: {"choices":[{"index":0,"delta":{"content":"스트리밍으로 "}}]}\n\n',
+          'data: {"choices":[{"index":0,"delta":{"content":"폴더를 만들었어요!"},"finish_reason":"stop"}]}\n\n',
+          'data: {"choices":[],"usage":{"prompt_tokens":180,"completion_tokens":20,"total_tokens":200}}\n\n',
+          'data: [DONE]\n\n',
+        ]);
+      }
+
+      // Gemini SSE (:streamGenerateContent?alt=sse)
+      if (url.startsWith('https://mock.gemini.local/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse')) {
+        geminiCalls++;
+        if (geminiCalls === 1) {
+          return makeSseResponse([
+            'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"thinking...","thought":true}]}}]}\n\n',
+            'data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"list_folders","args":{}},"thoughtSignature":"gem_sig_777"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":90,"candidatesTokenCount":15,"totalTokenCount":105}}\n\n',
+          ]);
+        }
+        assert.ok(JSON.stringify(body.contents).includes('gem_sig_777'), 'Gemini SSE must preserve thoughtSignature');
+        return makeSseResponse([
+          'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Gemini "}]}}]}\n\n',
+          'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"스트리밍 성공!"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":110,"candidatesTokenCount":10,"totalTokenCount":120}}\n\n',
+        ]);
+      }
+
+      // Anthropic SSE (stream: true)
+      if (url.startsWith('https://mock.claude.local/v1/messages')) {
+        assert.equal(body.stream, true);
+        claudeCalls++;
+        if (claudeCalls === 1) {
+          return makeSseResponse([
+            'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":80}}}\n\n',
+            'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_stream_1","name":"list_folders","input":{}}}\n\n',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}\n\n',
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":22}}\n\n',
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+          ]);
+        }
+        return makeSseResponse([
+          'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":100}}}\n\n',
+          'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+          'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Claude "}}\n\n',
+          'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"스트리밍 성공!"}}\n\n',
+          'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":18}}\n\n',
+          'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+        ]);
+      }
+
+      throw new Error(`Unexpected mocked URL: ${url}`);
+    }) as typeof fetch;
+
+    // 2. Run OpenRouter streaming chat (tool call + keep-alive + stream_options 400 fallback)
+    const orRun = await (await origFetch(`${baseUrl}/api/llm/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ profileId: openRouterProfile.id, mode: 'chat', instruction: '스트림 폴더 만들어 줘', streaming: true }),
+    })).json() as LlmRunState;
+    const orDone = await waitForRunDone(baseUrl, orRun.id);
+    assert.equal(orDone.status, 'completed');
+    assert.equal(sawStreamOptionsFallback, true);
+    assert.ok(studio.listFolders().some(f => f.name === '스트림 폴더'));
+    assert.equal(orDone.reply, '스트리밍으로 폴더를 만들었어요!');
+    assert.equal(orDone.usage.totalTokens, 355);
+
+    // 3. Toggle OFF per-message (streaming: false overrides profile default true)
+    await origFetch(`${baseUrl}/api/llm/runs/${orRun.id}/message`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ message: '이번엔 스트리밍 끄고 답해 줘', streaming: false }),
+    });
+    const orNonStreamDone = await waitForRunDone(baseUrl, orRun.id);
+    assert.equal(orNonStreamDone.status, 'completed');
+    assert.equal(sawNonStreamingCall, true);
+    assert.equal(orNonStreamDone.reply, '비스트리밍 일반 응답 완료!');
+
+    // 4. Run Gemini SSE streaming chat
+    const gemRun = await (await origFetch(`${baseUrl}/api/llm/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ profileId: geminiProfile.id, mode: 'chat', instruction: '폴더 목록 봐 줘' }),
+    })).json() as LlmRunState;
+    const gemDone = await waitForRunDone(baseUrl, gemRun.id);
+    assert.equal(gemDone.status, 'completed');
+    assert.equal(gemDone.reply, 'Gemini 스트리밍 성공!');
+    assert.equal(gemDone.usage.totalTokens, 225);
+
+    // 5. Run Anthropic SSE streaming chat
+    const claudeRun = await (await origFetch(`${baseUrl}/api/llm/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ profileId: claudeProfile.id, mode: 'chat', instruction: '폴더 목록 봐 줘' }),
+    })).json() as LlmRunState;
+    const claudeDone = await waitForRunDone(baseUrl, claudeRun.id);
+    assert.equal(claudeDone.status, 'completed');
+    assert.equal(claudeDone.reply, 'Claude 스트리밍 성공!');
+    assert.equal(claudeDone.usage.totalTokens, 220);
   } finally {
     globalThis.fetch = origFetch;
     await new Promise<void>(resolve => server.close(() => resolve()));

@@ -80,6 +80,7 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
   const [presencePenalty, setPresencePenalty] = useState<number | null>(null);
   const [reasoningEffort, setReasoningEffort] = useState<LlmReasoningEffort>('default');
   const [geminiSafetyThreshold, setGeminiSafetyThreshold] = useState<GeminiSafetyThreshold>('default');
+  const [streaming, setStreaming] = useState(true);
   const [isDefault, setIsDefault] = useState(true);
   const [showTosWarning, setShowTosWarning] = useState(false);
   const [topSystemPrompt, setTopSystemPrompt] = useState(() => state.settings.agentSystemPrompt ?? '');
@@ -123,6 +124,7 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
     setPresencePenalty(null);
     setReasoningEffort('default');
     setGeminiSafetyThreshold('default');
+    setStreaming(true);
     setIsDefault(profiles.length === 0);
     setShowTosWarning(false);
   };
@@ -173,6 +175,7 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
     setPresencePenalty(profile.presencePenalty ?? null);
     setReasoningEffort(profile.reasoningEffort ?? 'default');
     setGeminiSafetyThreshold(profile.geminiSafetyThreshold ?? 'default');
+    setStreaming(profile.streaming !== false);
     setIsDefault(profile.isDefault);
     setShowTosWarning(/github|copilot/i.test(profile.baseUrl));
   };
@@ -194,6 +197,7 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
         presencePenalty,
         reasoningEffort,
         geminiSafetyThreshold,
+        streaming,
         isDefault,
       };
       if (editingId) {
@@ -329,6 +333,7 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
               </>
             )}
             {profile.serviceTier === 'flex' && <span className="tag accent">Flex</span>}
+            <span>스트리밍: {profile.streaming === false ? 'OFF' : 'ON'}</span>
             {profile.reasoningEffort && profile.reasoningEffort !== 'default' && <span>추론: {profile.reasoningEffort}</span>}
             {profile.temperature != null && <span>온도: {profile.temperature}</span>}
             <span title={profile.baseUrl}>{profile.baseUrl}</span>
@@ -569,6 +574,13 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
           )}
         </div>
       </details>
+
+      <Toggle
+        label="스트리밍 응답 사용 (긴 추론·타임아웃 방지)"
+        hint="켜면 OpenRouter·OpenAI·Gemini·Vertex·Claude에서 SSE 스트리밍으로 응답을 받아 긴 추론이나 대량 프리셋 설계 중 5분 타임아웃을 방지해요. 스트리밍을 지원하지 않는 특수 프록시를 쓸 때만 끄세요."
+        checked={streaming}
+        onChange={setStreaming}
+      />
 
       <Toggle label="기본 AI API 프로필로 사용" checked={isDefault} onChange={setIsDefault} />
 

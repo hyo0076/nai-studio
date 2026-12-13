@@ -7,6 +7,8 @@ import { buildDesignBrief, DESIGN_WORKFLOW } from './design-workflow.js';
 import { designSourceFingerprint, promptContextFingerprint } from './design.js';
 import { inlineToolSchema, mcpFolderId } from './mcp-schema.js';
 import { agentPlanSchema, batchSchema, exportSchema, folderListSchema, folderSchema, manageReferencesSchema, moveProjectsSchema, projectCreateSchema, readModuleSchema, renamePresetsSchema, setPresetSeedSchema, updateStylePromptsSchema, validateAgentTags } from './validation.js';
+import { addPresetPackSchema } from './validation.js';
+import { BUILTIN_PRESET_CATALOG_MODULE_ID } from './preset-catalog.js';
 import { lookupPromptTags, tagLookupSchema } from './tag-lookup.js';
 import { inspectPromptPlan } from './prompt-policy.js';
 import { resolveFolderPoseGuardMode } from './pose-policy.js';
@@ -61,6 +63,7 @@ export const llmProfileCreateSchema = z.object({
   presencePenalty: penaltySchema.optional(),
   reasoningEffort: reasoningEffortSchema.optional(),
   geminiSafetyThreshold: geminiSafetyThresholdSchema.optional(),
+  streaming: z.boolean().optional(),
   isDefault: z.boolean().optional(),
 }).strict().superRefine((val, ctx) => {
   if (val.provider !== 'vertex' && (!val.baseUrl || !isValidHttpUrl(val.baseUrl))) {
@@ -103,6 +106,7 @@ export const llmProfilePatchSchema = z.object({
   presencePenalty: penaltySchema.optional(),
   reasoningEffort: reasoningEffortSchema.optional(),
   geminiSafetyThreshold: geminiSafetyThresholdSchema.optional(),
+  streaming: z.boolean().optional(),
   isDefault: z.boolean().optional(),
 }).strict().superRefine((val, ctx) => {
   if (val.baseUrl !== undefined && val.baseUrl !== '' && !isValidHttpUrl(val.baseUrl)) {
@@ -134,6 +138,7 @@ export const llmRunStartSchema = z.object({
   presencePenalty: penaltySchema.optional(),
   reasoningEffort: reasoningEffortSchema.optional(),
   geminiSafetyThreshold: geminiSafetyThresholdSchema.optional(),
+  streaming: z.boolean().optional(),
 }).strict();
 
 export const llmRunMessageSchema = z.object({
@@ -148,6 +153,7 @@ export const llmRunMessageSchema = z.object({
   presencePenalty: penaltySchema.optional(),
   reasoningEffort: reasoningEffortSchema.optional(),
   geminiSafetyThreshold: geminiSafetyThresholdSchema.optional(),
+  streaming: z.boolean().optional(),
 }).strict();
 
 export const llmRunUndoSchema = z.object({
@@ -166,6 +172,7 @@ interface TurnTuningOptions {
   presencePenalty?: number | null;
   reasoningEffort?: LlmReasoningEffort;
   geminiSafetyThreshold?: GeminiSafetyThreshold;
+  streaming?: boolean;
 }
 
 interface ToolDef {
@@ -432,6 +439,107 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+function isEventStreamResponse(res: Response): boolean {
+  const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+  return ct.includes('text/event-stream');
+}
+
+/**
+ * Reads an SSE response stream while resetting an idle timeout on EVERY received network chunk
+ * (including keep-alive comments like `: OPENROUTER PROCESSING`), so long reasoning/outputs never
+ * hit a hard 5-minute cutoff while genuinely dead connections still fail fast and retry.
+ */
+async function readSseStream(
+  res: Response,
+  signal: AbortSignal,
+  idleTimeoutMs: number,
+  onEvent: (data: string, eventName: string) => void,
+): Promise<void> {
+  if (!res.body) throw new Error('스트리밍 응답 본문이 비어 있습니다.');
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+
+  const dispatchFrame = (frame: string) => {
+    const lines = frame.split(/\r?\n/);
+    let eventName = 'message';
+    const dataLines: string[] = [];
+    for (const line of lines) {
+      if (!line || line.startsWith(':')) continue;
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim() || 'message';
+      } else if (line.startsWith('data:')) {
+        const val = line.slice(5);
+        dataLines.push(val.startsWith(' ') ? val.slice(1) : val);
+      }
+    }
+    if (dataLines.length > 0) {
+      onEvent(dataLines.join('\n'), eventName);
+    }
+  };
+
+  const readWithIdleTimeout = (): Promise<ReadableStreamReadResult<Uint8Array>> => {
+    if (signal.aborted) return Promise.reject(new Error('작업이 중단되었습니다.'));
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        void reader.cancel().catch(() => {});
+        reject(new Error('작업이 중단되었습니다.'));
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        void reader.cancel().catch(() => {});
+        const err = new Error('The operation was aborted due to timeout');
+        err.name = 'TimeoutError';
+        reject(err);
+      }, idleTimeoutMs);
+      signal.addEventListener('abort', onAbort, { once: true });
+      reader.read().then(
+        chunk => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(chunk);
+        },
+        err => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        },
+      );
+    });
+  };
+
+  try {
+    for (;;) {
+      const { value, done } = await readWithIdleTimeout();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let sepIdx: number;
+      while ((sepIdx = buffer.search(/\r?\n\r?\n/)) !== -1) {
+        const frame = buffer.slice(0, sepIdx);
+        const match = buffer.slice(sepIdx).match(/^\r?\n\r?\n/)!;
+        buffer = buffer.slice(sepIdx + match[0].length);
+        dispatchFrame(frame);
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) dispatchFrame(buffer);
+  } finally {
+    try { reader.releaseLock(); } catch { /* ignore */ }
+  }
+}
+
 async function callProviderTurn(
   provider: LlmProviderKind,
   baseUrl: string,
@@ -443,8 +551,14 @@ async function callProviderTurn(
   signal: AbortSignal,
   tuning: TurnTuningOptions = {},
 ): Promise<ProviderTurnResult> {
-  const timeoutMs = tuning.serviceTier === 'flex' ? 300_000 : 120_000;
-  const timeoutSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+  const useStreaming = tuning.streaming === true;
+  const headerTimeoutMs = tuning.serviceTier === 'flex' ? 300_000 : 240_000;
+  const streamIdleTimeoutMs = 180_000;
+  // For streaming, apply timeout ONLY to initial headers (so active streams aren't killed after 5 min);
+  // for non-streaming, keep timeout across full response body.
+  const fetchSignal = useStreaming
+    ? AbortSignal.any([signal, AbortSignal.timeout(headerTimeoutMs)])
+    : AbortSignal.any([signal, AbortSignal.timeout(headerTimeoutMs)]);
   const root = baseUrl.replace(/\/+$/, '');
   const temp = tuning.temperature !== undefined && tuning.temperature !== null ? tuning.temperature : undefined;
   const topP = tuning.topP !== undefined && tuning.topP !== null ? tuning.topP : undefined;
@@ -456,7 +570,7 @@ async function callProviderTurn(
 
   if (provider === 'openai-compatible') {
     const endpoint = root.endsWith('/chat/completions') ? root : `${root}/chat/completions`;
-    const body: Record<string, unknown> = {
+    const baseBody: Record<string, unknown> = {
       model,
       messages: [{ role: 'system', content: systemPrompt }, ...messages],
       ...(tuning.serviceTier === 'flex' ? { service_tier: 'flex' } : {}),
@@ -471,19 +585,167 @@ async function callProviderTurn(
         tool_choice: 'auto',
       } : {}),
     };
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
-      },
-      body: JSON.stringify(body),
-      signal: timeoutSignal,
-    });
+    const sendOpenAi = (includeUsageOption: boolean) => {
+      const body: Record<string, unknown> = {
+        ...baseBody,
+        ...(useStreaming ? { stream: true, ...(includeUsageOption ? { stream_options: { include_usage: true } } : {}) } : {}),
+      };
+      return fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(useStreaming ? { Accept: 'text/event-stream, application/json' } : {}),
+          ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+        },
+        body: JSON.stringify(body),
+        // When streaming, detach header timeout once headers arrive by using user signal for fetch if needed;
+        // AbortSignal.timeout only fires before completion, so pass signal directly when streaming and race headers separately!
+        signal: useStreaming ? signal : fetchSignal,
+      });
+    };
+
+    const fetchWithHeaderTimeout = async (includeUsageOption: boolean): Promise<Response> => {
+      if (!useStreaming) return sendOpenAi(includeUsageOption);
+      const headerCtrl = new AbortController();
+      const onUserAbort = () => headerCtrl.abort(signal.reason);
+      if (signal.aborted) headerCtrl.abort(signal.reason);
+      else signal.addEventListener('abort', onUserAbort, { once: true });
+      const headerTimer = setTimeout(() => {
+        const err = new Error('The operation was aborted due to timeout');
+        err.name = 'TimeoutError';
+        headerCtrl.abort(err);
+      }, headerTimeoutMs);
+      try {
+        const body: Record<string, unknown> = {
+          ...baseBody,
+          stream: true,
+          ...(includeUsageOption ? { stream_options: { include_usage: true } } : {}),
+        };
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'text/event-stream, application/json',
+            ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+          },
+          body: JSON.stringify(body),
+          signal: headerCtrl.signal,
+        });
+        clearTimeout(headerTimer);
+        return res;
+      } catch (err) {
+        clearTimeout(headerTimer);
+        if (headerCtrl.signal.aborted && headerCtrl.signal.reason instanceof Error) throw headerCtrl.signal.reason;
+        throw err;
+      } finally {
+        signal.removeEventListener('abort', onUserAbort);
+      }
+    };
+
+    let res = await fetchWithHeaderTimeout(true);
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
-      throw new ProviderHttpError(res.status, `API 오류 (${res.status}): ${sanitizeMessage(errText || res.statusText, apiKey)}`);
+      if (useStreaming && res.status === 400 && /stream_options/i.test(errText)) {
+        res = await fetchWithHeaderTimeout(false);
+        if (!res.ok) {
+          const retryErr = await res.text().catch(() => '');
+          throw new ProviderHttpError(res.status, `API 오류 (${res.status}): ${sanitizeMessage(retryErr || res.statusText, apiKey)}`);
+        }
+      } else {
+        throw new ProviderHttpError(res.status, `API 오류 (${res.status}): ${sanitizeMessage(errText || res.statusText, apiKey)}`);
+      }
     }
+
+    if (useStreaming && isEventStreamResponse(res)) {
+      const textParts: string[] = [];
+      let finishReason: string | undefined;
+      let inputTokens = 0;
+      let outputTokens = 0;
+      let totalTokens = 0;
+      const toolMap = new Map<number, { id: string; type: 'function'; function: { name: string; arguments: string } }>();
+      let sawChunk = false;
+
+      await readSseStream(res, signal, streamIdleTimeoutMs, rawData => {
+        const trimmed = rawData.trim();
+        if (!trimmed || trimmed === '[DONE]') return;
+        let chunk: {
+          error?: { message?: string; code?: number };
+          choices?: Array<{
+            finish_reason?: string | null;
+            delta?: {
+              content?: string | Array<{ text?: string }> | null;
+              tool_calls?: Array<{
+                index?: number;
+                id?: string;
+                type?: string;
+                function?: { name?: string; arguments?: string };
+              }>;
+            };
+          }>;
+          usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+        };
+        try {
+          chunk = JSON.parse(trimmed) as typeof chunk;
+        } catch {
+          return;
+        }
+        sawChunk = true;
+        if (chunk.error?.message) {
+          throw new ProviderHttpError(typeof chunk.error.code === 'number' ? chunk.error.code : 500, `API 오류: ${sanitizeMessage(chunk.error.message, apiKey)}`);
+        }
+        if (chunk.usage) {
+          if (typeof chunk.usage.prompt_tokens === 'number') inputTokens = chunk.usage.prompt_tokens;
+          if (typeof chunk.usage.completion_tokens === 'number') outputTokens = chunk.usage.completion_tokens;
+          totalTokens = typeof chunk.usage.total_tokens === 'number' ? chunk.usage.total_tokens : (inputTokens + outputTokens);
+        }
+        const choice = chunk.choices?.[0];
+        if (!choice) return;
+        if (choice.finish_reason) finishReason = choice.finish_reason;
+        const delta = choice.delta;
+        if (!delta) return;
+        if (typeof delta.content === 'string') {
+          textParts.push(delta.content);
+        } else if (Array.isArray(delta.content)) {
+          for (const part of delta.content) if (part?.text) textParts.push(part.text);
+        }
+        if (Array.isArray(delta.tool_calls)) {
+          for (const tc of delta.tool_calls) {
+            const idx = typeof tc.index === 'number'
+              ? tc.index
+              : (tc.id ? toolMap.size : Math.max(0, toolMap.size - 1));
+            const existing = toolMap.get(idx) ?? {
+              id: tc.id || `call_${idx}_${Date.now()}`,
+              type: 'function' as const,
+              function: { name: '', arguments: '' },
+            };
+            if (tc.id) existing.id = tc.id;
+            if (tc.function?.name) existing.function.name += tc.function.name;
+            if (tc.function?.arguments) existing.function.arguments += tc.function.arguments;
+            toolMap.set(idx, existing);
+          }
+        }
+      });
+
+      if (!sawChunk) throw new Error('API 스트리밍 응답이 비어 있습니다.');
+      const text = textParts.join('');
+      const assembledRawToolCalls = [...toolMap.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([, v]) => v)
+        .filter(tc => tc.function.name);
+      const toolCalls: ProviderToolCall[] = assembledRawToolCalls.map(tc => ({
+        id: tc.id,
+        name: tc.function.name,
+        args: safeJsonParse(tc.function.arguments),
+      }));
+      return {
+        text,
+        toolCalls,
+        finishReason,
+        usage: { inputTokens, outputTokens, totalTokens: totalTokens || (inputTokens + outputTokens) },
+        rawAssistantMessage: { role: 'assistant', content: text || null, ...(assembledRawToolCalls.length ? { tool_calls: assembledRawToolCalls } : {}) },
+      };
+    }
+
     const json = await res.json() as {
       choices?: Array<{ finish_reason?: string; message?: { role?: string; content?: string | Array<{ text?: string }>; tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }> } }>;
       usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
@@ -520,7 +782,7 @@ async function callProviderTurn(
     if (isVertex) {
       if (useServiceAccount) {
         const sa = validateServiceAccountJsonText(trimmedKey);
-        const accessToken = await getVertexAccessToken(sa, timeoutSignal);
+        const accessToken = await getVertexAccessToken(sa, fetchSignal);
         endpoint = resolveVertexEndpoint(baseUrl, model, {
           useServiceAccount: true,
           projectId: tuning.vertexProjectId || sa.project_id,
@@ -538,6 +800,10 @@ async function callProviderTurn(
     } else {
       endpoint = `${root}/models/${encodeURIComponent(model)}:generateContent`;
       if (trimmedKey) reqHeaders['x-goog-api-key'] = trimmedKey;
+    }
+    if (useStreaming) {
+      endpoint = endpoint.replace(/:generateContent$/i, ':streamGenerateContent?alt=sse');
+      reqHeaders.Accept = 'text/event-stream, application/json';
     }
 
     const buildThinkingConfig = (): Record<string, unknown> | undefined => {
@@ -576,31 +842,111 @@ async function callProviderTurn(
         tools: [{ functionDeclarations: tools.map(buildGeminiFunctionDeclaration) }],
       } : {}),
     };
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: reqHeaders,
-      body: JSON.stringify(body),
-      signal: timeoutSignal,
-    });
+
+    const res = await (async () => {
+      if (!useStreaming) {
+        return fetch(endpoint, { method: 'POST', headers: reqHeaders, body: JSON.stringify(body), signal: fetchSignal });
+      }
+      const headerCtrl = new AbortController();
+      const onUserAbort = () => headerCtrl.abort(signal.reason);
+      if (signal.aborted) headerCtrl.abort(signal.reason);
+      else signal.addEventListener('abort', onUserAbort, { once: true });
+      const headerTimer = setTimeout(() => {
+        const err = new Error('The operation was aborted due to timeout');
+        err.name = 'TimeoutError';
+        headerCtrl.abort(err);
+      }, headerTimeoutMs);
+      try {
+        const response = await fetch(endpoint, { method: 'POST', headers: reqHeaders, body: JSON.stringify(body), signal: headerCtrl.signal });
+        clearTimeout(headerTimer);
+        return response;
+      } catch (err) {
+        clearTimeout(headerTimer);
+        if (headerCtrl.signal.aborted && headerCtrl.signal.reason instanceof Error) throw headerCtrl.signal.reason;
+        throw err;
+      } finally {
+        signal.removeEventListener('abort', onUserAbort);
+      }
+    })();
+
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
       throw new ProviderHttpError(res.status, `${isVertex ? 'Vertex AI' : 'Gemini'} API 오류 (${res.status}): ${sanitizeMessage(errText || res.statusText, apiKey)}`);
     }
-    const json = await res.json() as {
-      candidates?: Array<{
-        finishReason?: string;
-        content?: {
-          role?: string;
-          parts?: Array<{
-            text?: string;
-            thought?: boolean;
-            thoughtSignature?: string;
-            functionCall?: { id?: string; name?: string; args?: Record<string, unknown> };
-          }>;
-        };
-      }>;
+
+    type GeminiPart = {
+      text?: string;
+      thought?: boolean;
+      thoughtSignature?: string;
+      functionCall?: { id?: string; name?: string; args?: Record<string, unknown> };
+    };
+    type GeminiPayload = {
+      candidates?: Array<{ finishReason?: string; content?: { role?: string; parts?: GeminiPart[] } }>;
       usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number };
     };
+
+    if (useStreaming && isEventStreamResponse(res)) {
+      const parts: GeminiPart[] = [];
+      let finishReason: string | undefined;
+      let inputTokens = 0;
+      let outputTokens = 0;
+      let totalTokens = 0;
+
+      await readSseStream(res, signal, streamIdleTimeoutMs, rawData => {
+        const trimmed = rawData.trim();
+        if (!trimmed || trimmed === '[DONE]') return;
+        let chunk: GeminiPayload;
+        try { chunk = JSON.parse(trimmed) as GeminiPayload; } catch { return; }
+        if (chunk.usageMetadata) {
+          if (typeof chunk.usageMetadata.promptTokenCount === 'number') inputTokens = chunk.usageMetadata.promptTokenCount;
+          if (typeof chunk.usageMetadata.candidatesTokenCount === 'number') outputTokens = chunk.usageMetadata.candidatesTokenCount;
+          totalTokens = typeof chunk.usageMetadata.totalTokenCount === 'number' ? chunk.usageMetadata.totalTokenCount : (inputTokens + outputTokens);
+        }
+        const cand = chunk.candidates?.[0];
+        if (!cand) return;
+        if (cand.finishReason) finishReason = cand.finishReason;
+        for (const part of cand.content?.parts ?? []) {
+          const prev = parts[parts.length - 1];
+          if (
+            prev &&
+            typeof part.text === 'string' &&
+            typeof prev.text === 'string' &&
+            !part.functionCall &&
+            !prev.functionCall &&
+            Boolean(part.thought) === Boolean(prev.thought) &&
+            !part.thoughtSignature &&
+            !prev.thoughtSignature
+          ) {
+            prev.text += part.text;
+          } else {
+            parts.push({ ...part });
+          }
+        }
+      });
+
+      if (!parts.length) {
+        if (finishReason) throw new Error(`${isVertex ? 'Vertex AI' : 'Gemini'} API가 응답을 중단했습니다 (사유: ${finishReason}).`);
+        throw new Error(`${isVertex ? 'Vertex AI' : 'Gemini'} API 스트리밍 응답에 후보 콘텐츠가 없습니다.`);
+      }
+      const text = parts.filter(p => !p.thought && typeof p.text === 'string').map(p => p.text!).join('\n');
+      const toolCalls: ProviderToolCall[] = parts
+        .filter(p => p.functionCall?.name)
+        .map((p, i) => ({
+          id: p.functionCall!.id || `gem_${i}_${Date.now()}`,
+          ...(p.functionCall!.id ? { callId: p.functionCall!.id } : {}),
+          name: p.functionCall!.name!,
+          args: safeJsonParse(p.functionCall!.args),
+        }));
+      return {
+        text,
+        toolCalls,
+        finishReason,
+        usage: { inputTokens, outputTokens, totalTokens: totalTokens || (inputTokens + outputTokens) },
+        rawAssistantMessage: { role: 'model', parts },
+      };
+    }
+
+    const json = await res.json() as GeminiPayload;
     const cand = json.candidates?.[0];
     const content = cand?.content;
     if (!content) {
@@ -637,6 +983,7 @@ async function callProviderTurn(
     max_tokens: maxTokens ?? 8192,
     system: systemPrompt,
     messages,
+    ...(useStreaming ? { stream: true } : {}),
     ...(useClaudeThinking
       ? { thinking: { type: 'enabled', budget_tokens: effort === 'low' ? 1024 : effort === 'medium' ? 2048 : 4096 } }
       : { ...(temp !== undefined ? { temperature: temp } : {}), ...(topP !== undefined ? { top_p: topP } : {}) }),
@@ -644,20 +991,126 @@ async function callProviderTurn(
       tools: tools.map(t => ({ name: t.name, description: t.description, input_schema: t.parameters })),
     } : {}),
   };
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
+  const res = await (async () => {
+    const reqHeaders = {
       'Content-Type': 'application/json',
       'anthropic-version': '2023-06-01',
+      ...(useStreaming ? { Accept: 'text/event-stream, application/json' } : {}),
       ...(apiKey ? { 'x-api-key': apiKey } : {}),
-    },
-    body: JSON.stringify(body),
-    signal: timeoutSignal,
-  });
+    };
+    if (!useStreaming) {
+      return fetch(endpoint, { method: 'POST', headers: reqHeaders, body: JSON.stringify(body), signal: fetchSignal });
+    }
+    const headerCtrl = new AbortController();
+    const onUserAbort = () => headerCtrl.abort(signal.reason);
+    if (signal.aborted) headerCtrl.abort(signal.reason);
+    else signal.addEventListener('abort', onUserAbort, { once: true });
+    const headerTimer = setTimeout(() => {
+      const err = new Error('The operation was aborted due to timeout');
+      err.name = 'TimeoutError';
+      headerCtrl.abort(err);
+    }, headerTimeoutMs);
+    try {
+      const response = await fetch(endpoint, { method: 'POST', headers: reqHeaders, body: JSON.stringify(body), signal: headerCtrl.signal });
+      clearTimeout(headerTimer);
+      return response;
+    } catch (err) {
+      clearTimeout(headerTimer);
+      if (headerCtrl.signal.aborted && headerCtrl.signal.reason instanceof Error) throw headerCtrl.signal.reason;
+      throw err;
+    } finally {
+      signal.removeEventListener('abort', onUserAbort);
+    }
+  })();
+
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
     throw new ProviderHttpError(res.status, `Anthropic API 오류 (${res.status}): ${sanitizeMessage(errText || res.statusText, apiKey)}`);
   }
+
+  if (useStreaming && isEventStreamResponse(res)) {
+    const blockMap = new Map<number, { type: string; text?: string; thinking?: string; signature?: string; id?: string; name?: string; inputJson?: string; input?: Record<string, unknown> }>();
+    let stopReason: string | undefined;
+    let inputTokens = 0;
+    let outputTokens = 0;
+
+    await readSseStream(res, signal, streamIdleTimeoutMs, rawData => {
+      const trimmed = rawData.trim();
+      if (!trimmed || trimmed === '[DONE]') return;
+      let ev: {
+        type?: string;
+        index?: number;
+        message?: { usage?: { input_tokens?: number; output_tokens?: number } };
+        content_block?: { type?: string; text?: string; thinking?: string; signature?: string; id?: string; name?: string; input?: Record<string, unknown> };
+        delta?: { type?: string; text?: string; thinking?: string; signature?: string; partial_json?: string; stop_reason?: string };
+        usage?: { output_tokens?: number };
+        error?: { message?: string };
+      };
+      try { ev = JSON.parse(trimmed) as typeof ev; } catch { return; }
+      if (ev.type === 'error' && ev.error?.message) {
+        throw new ProviderHttpError(500, `Anthropic API 오류: ${sanitizeMessage(ev.error.message, apiKey)}`);
+      }
+      if (ev.type === 'message_start' && ev.message?.usage) {
+        if (typeof ev.message.usage.input_tokens === 'number') inputTokens = ev.message.usage.input_tokens;
+        if (typeof ev.message.usage.output_tokens === 'number') outputTokens = ev.message.usage.output_tokens;
+      } else if (ev.type === 'content_block_start' && typeof ev.index === 'number' && ev.content_block?.type) {
+        blockMap.set(ev.index, {
+          type: ev.content_block.type,
+          ...(ev.content_block.text !== undefined ? { text: ev.content_block.text } : {}),
+          ...(ev.content_block.thinking !== undefined ? { thinking: ev.content_block.thinking } : {}),
+          ...(ev.content_block.signature !== undefined ? { signature: ev.content_block.signature } : {}),
+          ...(ev.content_block.id ? { id: ev.content_block.id } : {}),
+          ...(ev.content_block.name ? { name: ev.content_block.name } : {}),
+          ...(ev.content_block.type === 'tool_use' ? { inputJson: '' } : {}),
+          ...(ev.content_block.input ? { input: ev.content_block.input } : {}),
+        });
+      } else if (ev.type === 'content_block_delta' && typeof ev.index === 'number' && ev.delta) {
+        const blk = blockMap.get(ev.index);
+        if (!blk) return;
+        if (ev.delta.type === 'text_delta' && ev.delta.text) blk.text = (blk.text ?? '') + ev.delta.text;
+        else if (ev.delta.type === 'thinking_delta' && ev.delta.thinking) blk.thinking = (blk.thinking ?? '') + ev.delta.thinking;
+        else if (ev.delta.type === 'signature_delta' && ev.delta.signature) blk.signature = (blk.signature ?? '') + ev.delta.signature;
+        else if (ev.delta.type === 'input_json_delta' && ev.delta.partial_json) blk.inputJson = (blk.inputJson ?? '') + ev.delta.partial_json;
+      } else if (ev.type === 'message_delta') {
+        if (ev.delta?.stop_reason) stopReason = ev.delta.stop_reason;
+        if (typeof ev.usage?.output_tokens === 'number') outputTokens = ev.usage.output_tokens;
+      }
+    });
+
+    type AssembledAnthropicBlock = {
+      type: string;
+      text?: string;
+      thinking?: string;
+      signature?: string;
+      id?: string;
+      name?: string;
+      input?: Record<string, unknown>;
+    };
+    const blocks: AssembledAnthropicBlock[] = [...blockMap.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, blk]): AssembledAnthropicBlock => {
+        if (blk.type === 'tool_use') {
+          const parsedInput = blk.inputJson?.trim() ? safeJsonParse(blk.inputJson) : (blk.input ?? {});
+          return { type: 'tool_use', id: blk.id, name: blk.name, input: parsedInput };
+        }
+        if (blk.type === 'thinking') {
+          return { type: 'thinking', thinking: blk.thinking ?? '', ...(blk.signature ? { signature: blk.signature } : {}) };
+        }
+        return { type: blk.type, ...(blk.text !== undefined ? { text: blk.text } : {}) };
+      });
+    const text = blocks.filter(b => b.type === 'text' && b.text).map(b => b.text!).join('\n');
+    const toolCalls: ProviderToolCall[] = blocks
+      .filter(b => b.type === 'tool_use' && b.name)
+      .map((b, i) => ({ id: b.id || `ant_${i}_${Date.now()}`, name: b.name!, args: safeJsonParse(b.input) }));
+    return {
+      text,
+      toolCalls,
+      finishReason: stopReason,
+      usage: { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens },
+      rawAssistantMessage: { role: 'assistant', content: blocks },
+    };
+  }
+
   const json = await res.json() as {
     stop_reason?: string;
     content?: Array<{ type?: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }>;
@@ -692,6 +1145,7 @@ function extractTuning(profile: LlmProfile): TurnTuningOptions {
     presencePenalty: profile.presencePenalty,
     reasoningEffort: profile.reasoningEffort,
     geminiSafetyThreshold: profile.geminiSafetyThreshold,
+    streaming: profile.streaming,
   };
 }
 
@@ -944,6 +1398,13 @@ function buildAgentTools(studio: Studio, allowQueueGeneration: boolean, mode: 'c
       }] : []),
     );
   }
+  if (studio.isModuleEnabled(BUILTIN_PRESET_CATALOG_MODULE_ID)) {
+    tools.push({
+      name: 'add_preset_pack',
+      description: 'ON 카탈로그의 빈 프리셋 묶음 추가. read_module에서 packId 확인 후 최신 projectId/sourceRevision 전달. 기존 슬롯·이미지 보존, 프롬프트 작성·이미지 생성 없음',
+      parameters: inlineToolSchema(addPresetPackSchema),
+    });
+  }
   if (studio.store.settings.allowAiStyleEdit) {
     tools.push({
       name: 'update_style_prompts',
@@ -1100,6 +1561,11 @@ async function executeAgentTool(
         return { ok: true, body: { modules: studio.listEnabledModules() } };
       case 'read_module':
         return { ok: true, body: studio.readEnabledModule(args) };
+      case 'add_preset_pack': {
+        const result = studio.addPresetPack(args);
+        turnCtx?.agentMutatedFingerprints.set(result.projectId, result.sourceFingerprint);
+        return { ok: true, body: result };
+      }
       case 'lookup_prompt_tags':
         return { ok: true, body: await lookupPromptTags(tagLookupSchema.parse(args), fetch, studio.tagLookupOptions()) };
       case 'apply_character_plan': {
@@ -1291,7 +1757,7 @@ export class LlmAgentManager {
       profile.provider, profile.baseUrl, profile.model, apiKey,
       'You are a connectivity test. Reply briefly with OK.',
       initMessages, [], AbortSignal.timeout(25_000),
-      extractTuning(profile),
+      { ...extractTuning(profile), streaming: false },
     );
     return { ok: true as const, reply: result.text.trim() || 'OK', usage: result.usage };
   }
@@ -1313,6 +1779,7 @@ export class LlmAgentManager {
       ...(input.presencePenalty !== undefined ? { presencePenalty: input.presencePenalty } : {}),
       ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
       ...(input.geminiSafetyThreshold !== undefined ? { geminiSafetyThreshold: input.geminiSafetyThreshold } : {}),
+      ...(input.streaming !== undefined ? { streaming: input.streaming } : {}),
     };
     const apiKey = studio.store.llmApiKey(profile.id);
 
@@ -1423,6 +1890,7 @@ export class LlmAgentManager {
       ...(input.presencePenalty !== undefined ? { presencePenalty: input.presencePenalty } : {}),
       ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
       ...(input.geminiSafetyThreshold !== undefined ? { geminiSafetyThreshold: input.geminiSafetyThreshold } : {}),
+      ...(input.streaming !== undefined ? { streaming: input.streaming } : {}),
     };
     const apiKey = studio.store.llmApiKey(profile.id);
 

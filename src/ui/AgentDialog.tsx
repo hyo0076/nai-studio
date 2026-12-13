@@ -58,6 +58,7 @@ export function AgentDialog({
   const [serviceTier, setServiceTier] = useState<LlmServiceTier>('auto');
   const [temperature, setTemperature] = useState<number | null>(null);
   const [reasoningEffort, setReasoningEffort] = useState<LlmReasoningEffort>('default');
+  const [streaming, setStreaming] = useState(true);
   const [topPromptOpen, setTopPromptOpen] = useState(false);
   const [risuPanelOpen, setRisuPanelOpen] = useState(false);
   const [tuningOpen, setTuningOpen] = useState(false);
@@ -79,6 +80,7 @@ export function AgentDialog({
     setServiceTier(prof.serviceTier ?? 'auto');
     setTemperature(prof.temperature ?? null);
     setReasoningEffort(prof.reasoningEffort ?? 'default');
+    setStreaming(prof.streaming !== false);
   };
 
   const refreshActiveRisu = async () => {
@@ -162,7 +164,7 @@ export function AgentDialog({
   const sendChat = async () => {
     const text = chatInput.trim();
     if (!text || isRunning) return;
-    const tuning = { serviceTier, temperature, reasoningEffort };
+    const tuning = { serviceTier, temperature, reasoningEffort, streaming };
     await task.run(async () => {
       let next: LlmRunState;
       if (activeRun && activeRun.mode === 'chat') {
@@ -203,6 +205,7 @@ export function AgentDialog({
         serviceTier,
         temperature,
         reasoningEffort,
+        streaming,
       });
       prevStatusRef.current = started.status;
       setActiveRun(started);
@@ -443,7 +446,7 @@ export function AgentDialog({
             <span>{folderName}{project ? ` · ${project.name}` : ''}</span>
             <div className="agent-strip-toggles">
               <button type="button" className={`agent-top-prompt-toggle ${tuningOpen ? 'active' : ''}`} onClick={() => setTuningOpen(v => !v)}>
-                세부 설정 ({tierLabel} · {effortLabel} · {tempLabel})
+                세부 설정 ({tierLabel} · {effortLabel} · {tempLabel} · {streaming ? '스트리밍' : '일반'})
                 {tuningOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
               </button>
               <button type="button" className={`agent-top-prompt-toggle ${risuPanelOpen ? 'active' : ''}`} onClick={() => setRisuPanelOpen(v => !v)}>
@@ -482,6 +485,15 @@ export function AgentDialog({
                     {lbl}
                   </button>
                 ))}
+              </div>
+              <div className="agent-tuning-group">
+                <small>스트리밍:</small>
+                <button type="button" disabled={isRunning} className={`llm-preset-chip ${streaming ? 'active' : ''}`} onClick={() => setStreaming(true)}>
+                  ON (추천)
+                </button>
+                <button type="button" disabled={isRunning} className={`llm-preset-chip ${!streaming ? 'active' : ''}`} onClick={() => setStreaming(false)}>
+                  OFF (일반)
+                </button>
               </div>
               <Toggle
                 label="자동 생성 큐 등록·제어 허용 (기본 꺼짐 · 크레딧 보호)"
