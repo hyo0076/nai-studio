@@ -20,7 +20,7 @@ export function designStatus(project: Project, model?: Model, presetIds?: string
   const targetPresets = presetIds?.length
     ? project.presets.filter(preset => preset.enabled && presetIds.includes(preset.id))
     : project.presets.filter(preset => preset.enabled);
-  return targetPresets.every(preset => preset.prompt.trim() && preset.interpretation?.trim()) ? 'ready' : 'outdated';
+  return targetPresets.length > 0 && targetPresets.every(preset => preset.prompt.trim() && preset.interpretation?.trim()) ? 'ready' : 'outdated';
 }
 
 /** Generation context that changes how the agent must write the prompt. */
@@ -42,9 +42,13 @@ export function designSourceFingerprint(project: Project): string {
     id: project.id, name: project.name, exportName: project.exportName, revision: project.revision,
     ...(project.stylePresetId ? { stylePresetId: project.stylePresetId } : {}),
     sheet: project.sheet, characterTags: project.characterTags, characterNaturalLanguage: project.characterNaturalLanguage ?? '', negativeTags: project.negativeTags,
+    ...(project.companionCharacters?.length ? { companionCharacters: project.companionCharacters } : {}),
     references: project.references.map(ref => ({ assetId: ref.assetId, enabled: ref.enabled, strength: ref.strength, fidelity: ref.fidelity, mode: ref.mode, ...(ref.preferSameOutfit !== undefined ? { preferSameOutfit: ref.preferSameOutfit } : {}) })),
     presets: project.presets.map(preset => ({
       id: preset.id, key: preset.key, label: preset.label, prompt: preset.prompt,
+      ...(preset.basePrompt ? { basePrompt: preset.basePrompt } : {}),
+      ...(preset.useCharacterCoords !== undefined ? { useCharacterCoords: preset.useCharacterCoords } : {}),
+      ...(preset.characters?.length ? { characters: preset.characters } : {}),
       framing: preset.framing ?? '', ...(preset.background ? { background: preset.background } : {}), width: preset.width ?? null, height: preset.height ?? null,
       negativePrompt: preset.negativePrompt, naturalLanguage: preset.naturalLanguage ?? '', enabled: preset.enabled, ...(preset.detachCharacterDesign ? { detachCharacterDesign: true } : {}), ...(preset.characterPosition ? { characterPosition: preset.characterPosition } : {}),
       interpretation: preset.interpretation ?? '',

@@ -3,6 +3,25 @@ export type Framing = 'full_body' | 'cowboy_shot' | 'upper_body';
 export type BackgroundMode = 'white' | 'transparent' | 'custom' | 'ai';
 export interface CharacterPosition { x: number; y: number }
 export interface CharacterPromptEntry { prompt: string; uc?: string; center: CharacterPosition }
+export interface CompanionCharacter {
+  id: string;
+  name: string;
+  linkedProjectId?: string | null;
+  characterTags?: string;
+  characterNaturalLanguage?: string;
+  negativeTags?: string;
+}
+export interface PresetCharacterSlot {
+  id: string;
+  companionId?: string | null;
+  linkedProjectId?: string | null;
+  name?: string;
+  enabled?: boolean;
+  prompt: string;
+  naturalLanguage?: string;
+  negativePrompt?: string;
+  position?: CharacterPosition | null;
+}
 export interface Settings {
   stylePrompt: string; qualityPrompt: string; suffixPrompt: string; negativePrompt: string; addQualityTags: boolean; allowAiStyleEdit: boolean; allowAiCharacterPosition?: boolean; preventDuplicateFolderPresetPoses?: boolean; allowMcpAgentCall?: boolean; agentSystemPrompt?: string;
   model: Model; framing: Framing; background: BackgroundMode; backgroundPrompt?: string; width: number; height: number;
@@ -31,10 +50,14 @@ export interface Preset {
   framing?: string; background?: string; width?: number | null; height?: number | null; seed?: number | null;
   detachCharacterDesign?: boolean;
   characterPosition?: CharacterPosition | null;
+  basePrompt?: string;
+  useCharacterCoords?: boolean;
+  characters?: PresetCharacterSlot[];
 }
 export interface Project {
   id: string; name: string; exportName: string; sheet: string; characterTags: string; negativeTags: string; characterNaturalLanguage?: string;
   folderId?: string | null; stylePresetId?: string | null;
+  companionCharacters?: CompanionCharacter[];
   presets: Preset[]; references: Reference[]; revision: number; createdAt: string; updatedAt: string;
   source?: string; importWarnings?: string[]; design?: CharacterDesign;
 }

@@ -114,7 +114,7 @@ test('automation authentication and strict plan fields protect user style settin
   assert.equal((await f.automation('list_characters')).status, 200);
   await f.json('/api/settings', 'POST', { stylePrompt: '  locked artist,  ', qualityPrompt: '{{quality}}', framing: 'cowboy_shot', background: 'white' });
   const locked = f.store.settings;
-  const response = await f.automation('create_character', { name: '계획 대상', sheet: '분홍 머리의 캐릭터' });
+  const response = await f.automation('create_character', { name: '계획 대상', sheet: '분홍 머리의 캐릭터', includeDefaultPresets: true });
   assert.equal(response.status, 200);
   const project = await response.json() as Project;
   const plan = mechanicalPlan(project, f.store.settings);

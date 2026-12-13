@@ -65,8 +65,9 @@ function buildExternalPrompt(
   project: Project,
   preset: Preset,
   extraInstruction?: string,
+  resolveProject?: (projectId: string) => Project | undefined,
 ): string {
-  const composed = composePrompt(settings, project, preset);
+  const composed = composePrompt(settings, project, preset, resolveProject);
   const sections: string[] = [];
   if (composed.prompt.trim()) sections.push(composed.prompt.trim());
   if (preset.interpretation?.trim()) {
@@ -313,7 +314,7 @@ export async function generateExternalPresetImages(studio: Studio, rawInput: unk
     const freshPreset = studio.preset(freshProject, preset.id);
     const width = freshPreset.width ?? projectSettings.width;
     const height = freshPreset.height ?? projectSettings.height;
-    const promptText = buildExternalPrompt(projectSettings, freshProject, freshPreset, input.extraInstruction);
+    const promptText = buildExternalPrompt(projectSettings, freshProject, freshPreset, input.extraInstruction, pid => studio.store.get<Project>('projects', pid));
     if (!promptText.trim()) {
       throw new StudioError(`${freshPreset.label}: 생성할 프롬프트가 비어 있습니다.`);
     }

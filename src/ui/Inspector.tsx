@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, Download, ImagePlus, Images, LoaderCircle, LockKeyhole, Paintbrush, Play, RotateCcw, Sparkles, Trash2, Upload, X } from 'lucide-react';
-import type { Asset, Model, Preset, Project, Reference, StudioState } from '../shared/types';
+import { Check, Download, ImagePlus, Images, Link2, LoaderCircle, LockKeyhole, Paintbrush, Play, RotateCcw, Sparkles, Trash2, Upload, UserPlus, Users, X } from 'lucide-react';
+import type { Asset, CharacterPosition, CompanionCharacter, Model, Preset, PresetCharacterSlot, Project, Reference, StudioState } from '../shared/types';
 import { api, bytes, dateTime } from './api';
 import type { RequestGenerateFn } from './App';
 import type { RollbackTab } from './RollbackDialog';
@@ -115,16 +115,129 @@ function useAutoSave<T>(
   return { draft, status, error, clearError: () => setError(null), update, flush };
 }
 
+function makeClientId() {
+  return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `char_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
 function PresetForm({ project, preset, state, effectiveModel, refresh, onRequestGenerate, onOpenExternalGenerate, onOpenRollback, onEdit, onDeleted }: { project: Project; preset: Preset; state: StudioState; effectiveModel: Model; refresh: () => Promise<void>; onRequestGenerate: RequestGenerateFn; onOpenExternalGenerate: (presetIds: string[]) => void; onOpenRollback: (tab: RollbackTab) => void; onEdit: (asset: Asset) => void; onDeleted: () => void }) {
-  const pick = () => ({ label: preset.label, key: preset.key, prompt: preset.prompt, framing: preset.framing || '', background: preset.background || '', width: preset.width ?? null, height: preset.height ?? null, seed: preset.seed ?? null, naturalLanguage: preset.naturalLanguage || '', interpretation: preset.interpretation || '', negativePrompt: preset.negativePrompt, enabled: preset.enabled, detachCharacterDesign: Boolean(preset.detachCharacterDesign), characterPosition: preset.characterPosition ?? null });
+  const pick = () => ({
+    label: preset.label,
+    key: preset.key,
+    basePrompt: preset.basePrompt || '',
+    prompt: preset.prompt,
+    framing: preset.framing || '',
+    background: preset.background || '',
+    width: preset.width ?? null,
+    height: preset.height ?? null,
+    seed: preset.seed ?? null,
+    naturalLanguage: preset.naturalLanguage || '',
+    interpretation: preset.interpretation || '',
+    negativePrompt: preset.negativePrompt,
+    enabled: preset.enabled,
+    detachCharacterDesign: Boolean(preset.detachCharacterDesign),
+    characterPosition: preset.characterPosition ?? null,
+    useCharacterCoords: preset.useCharacterCoords !== undefined
+      ? preset.useCharacterCoords
+      : Boolean(preset.characterPosition || (preset.characters ?? []).some(c => c.position)),
+    characters: (preset.characters ?? []).map(c => ({ ...c })),
+  });
   const auto = useAutoSave(pick, preset.revision, async payload => { await api(`/api/projects/${project.id}/presets/${preset.id}`, 'PATCH', payload); }, refresh);
   const { draft } = auto;
+  const [activePosKey, setActivePosKey] = useState<string>('char1');
   const task = useTask(refresh); const input = useRef<HTMLInputElement>(null);
   const asset = state.assets.find(item => item.id === preset.resultAssetId);
   const oldAssets = state.assets.filter(item => item.projectId === project.id && (item.presetId === preset.id || !item.presetId) && item.id !== asset?.id && item.kind !== 'reference');
   const activeJob = state.jobs.find(job => job.projectId === project.id && job.presetId === preset.id && ['queued', 'running', 'waiting'].includes(job.status));
   const change = <K extends keyof typeof draft>(key: K, value: typeof draft[K], immediate = false) => auto.update(current => ({ ...current, [key]: value }), immediate);
   const blurSave = () => { void auto.flush(); };
+
+  const companions = project.companionCharacters ?? [];
+  const presetOnlyChars = draft.characters.filter(c => !c.companionId);
+  const hasMultiChar = companions.length > 0 || presetOnlyChars.length > 0;
+  const totalExtraSlots = companions.length + presetOnlyChars.length;
+  const folderNameMap = new Map((state.folders ?? []).map(f => [f.id, f.name]));
+  const linkableProjects = state.projects.filter(p => p.id !== project.id);
+
+  const upsertCompanionSlot = (comp: CompanionCharacter, patch: Partial<PresetCharacterSlot>, immediate = false) => {
+    auto.update(current => {
+      const idx = current.characters.findIndex(c => c.companionId === comp.id);
+      const base: PresetCharacterSlot = idx >= 0
+        ? current.characters[idx]!
+        : { id: makeClientId(), companionId: comp.id, name: comp.name, enabled: true, prompt: '', naturalLanguage: '', negativePrompt: '', position: null };
+      const nextSlot: PresetCharacterSlot = { ...base, ...patch };
+      const nextList = idx >= 0
+        ? current.characters.map((item, i) => i === idx ? nextSlot : item)
+        : [...current.characters, nextSlot];
+      return {
+        ...current,
+        characters: nextList,
+        ...(patch.position ? { useCharacterCoords: true } : {}),
+      };
+    }, immediate);
+  };
+
+  const updatePresetSlot = (slotId: string, patch: Partial<PresetCharacterSlot>, immediate = false) => {
+    auto.update(current => ({
+      ...current,
+      characters: current.characters.map(c => c.id === slotId ? { ...c, ...patch } : c),
+      ...(patch.position ? { useCharacterCoords: true } : {}),
+    }), immediate);
+  };
+
+  const addPresetCharacter = () => {
+    if (totalExtraSlots >= 5) return;
+    const nextNum = totalExtraSlots + 2;
+    const newSlot: PresetCharacterSlot = {
+      id: makeClientId(),
+      name: `캐릭터 ${nextNum}`,
+      linkedProjectId: null,
+      enabled: true,
+      prompt: '',
+      naturalLanguage: '',
+      negativePrompt: '',
+      position: null,
+    };
+    auto.update(current => ({ ...current, characters: [...current.characters, newSlot] }), true);
+  };
+
+  const removePresetSlot = (slotId: string) => {
+    auto.update(current => ({ ...current, characters: current.characters.filter(c => c.id !== slotId) }), true);
+    if (activePosKey === `slot:${slotId}`) setActivePosKey('char1');
+  };
+
+  const posTargets: Array<{ key: string; num: number; label: string; position: CharacterPosition | null; setPosition: (pos: CharacterPosition | null, immediate?: boolean) => void }> = [
+    {
+      key: 'char1',
+      num: 1,
+      label: project.name,
+      position: draft.characterPosition,
+      setPosition: (pos, immediate = false) => auto.update(c => ({ ...c, characterPosition: pos, ...(pos ? { useCharacterCoords: true } : {}) }), immediate),
+    },
+  ];
+  for (const comp of companions) {
+    const ov = draft.characters.find(c => c.companionId === comp.id);
+    if (ov?.enabled === false) continue;
+    posTargets.push({
+      key: `comp:${comp.id}`,
+      num: posTargets.length + 1,
+      label: ov?.name || comp.name,
+      position: ov?.position ?? null,
+      setPosition: (pos, immediate = false) => upsertCompanionSlot(comp, { position: pos }, immediate),
+    });
+  }
+  for (const slot of presetOnlyChars) {
+    if (slot.enabled === false) continue;
+    posTargets.push({
+      key: `slot:${slot.id}`,
+      num: posTargets.length + 1,
+      label: slot.name || `캐릭터 ${posTargets.length + 1}`,
+      position: slot.position ?? null,
+      setPosition: (pos, immediate = false) => updatePresetSlot(slot.id, { position: pos }, immediate),
+    });
+  }
+  const activeTarget = posTargets.find(t => t.key === activePosKey) ?? posTargets[0]!;
   return <div className="stack"><div className="inspector-title"><h2>{draft.label || preset.label}</h2><span className="mono">{auto.status === 'saving' ? '저장 중… · ' : auto.status === 'saved' ? '✓ 자동 적용 · ' : ''}{draft.key || preset.key}</span></div>
     {asset && <div className="selected-asset"><a href={asset.url} target="_blank" rel="noreferrer" title="원본 이미지 열기"><img src={asset.url} alt={`${project.name} ${preset.label}`} width={asset.width} height={asset.height} /></a><div className="asset-meta"><span>{asset.width} × {asset.height}</span><span>{bytes(asset.size)}</span><span>{asset.kind === 'edited' ? '편집본' : asset.kind === 'imported' ? '가져온 이미지' : '생성 이미지'}</span></div><div className="button-row"><Button onClick={() => onEdit(asset)}><Paintbrush size={15} />이미지 편집</Button><a className="icon-button" href={asset.url} download={asset.filename} aria-label="원본 다운로드" title="원본 다운로드"><Download size={17} /></a><IconButton label="현재 이미지 삭제" onClick={() => void task.run(() => api(`/api/assets/${asset.id}`, 'DELETE'))}><Trash2 size={16} /></IconButton></div></div>}
     <div className="form-grid compact"><Field label="이름"><input value={draft.label} onChange={event => change('label', event.target.value)} onBlur={blurSave} /></Field><Field label="파일명 키"><input value={draft.key} onChange={event => change('key', event.target.value)} onBlur={blurSave} spellCheck={false} /></Field></div>
@@ -159,78 +272,212 @@ function PresetForm({ project, preset, state, effectiveModel, refresh, onRequest
         {draft.seed !== null && <Button variant="ghost" onClick={() => change('seed', null, true)}>해제</Button>}
       </div>
     </Field>
-    <Toggle label="공통 캐릭터 디자인에서 분리 (독립 프롬프트)" hint="켜면 캐릭터의 공통 외형 태그·자연어·캐릭터 네거티브를 빼고, 스튜디오 화풍 + 이 프리셋 프롬프트만으로 생성해요." checked={draft.detachCharacterDesign} onChange={value => change('detachCharacterDesign', value, true)} />
+    <Toggle label="공통 캐릭터 디자인에서 분리 (독립 프롬프트)" hint="켜면 캐릭터 1의 공통 외형 태그·자연어·캐릭터 네거티브를 빼고, 스튜디오 화풍 + 이 프리셋 프롬프트만으로 생성해요." checked={draft.detachCharacterDesign} onChange={value => change('detachCharacterDesign', value, true)} />
     <div className="field">
       <div className="position-field-head">
-        <span className="field-label">인물 위치 (NAI 좌표)</span>
-        {draft.characterPosition ? (
-          <Button variant="ghost" onClick={() => change('characterPosition', null, true)}>미지정으로 해제</Button>
+        <span className="field-label">{hasMultiChar ? '인물 위치 배치 (NAI 멀티 캐릭터 좌표)' : '인물 위치 (NAI 좌표)'}</span>
+        {hasMultiChar ? (
+          <div className="quick-chip-row" style={{ margin: 0 }}>
+            <button type="button" className={`quick-chip ${!draft.useCharacterCoords ? 'active' : ''}`} onClick={() => change('useCharacterCoords', false, true)}>AI 자동 배치</button>
+            <button type="button" className={`quick-chip ${draft.useCharacterCoords ? 'active' : ''}`} onClick={() => change('useCharacterCoords', true, true)}>수동 좌표 배치</button>
+          </div>
+        ) : activeTarget.position ? (
+          <Button variant="ghost" onClick={() => activeTarget.setPosition(null, true)}>미지정으로 해제</Button>
         ) : (
           <span className="field-hint" style={{ margin: 0 }}>미지정 (기본 구도)</span>
         )}
       </div>
-      <div className="position-editor">
-        <div className="position-grid" role="group" aria-label="NAI 인물 위치 5x5 그리드">
-          {NAI_GRID_COORDS.map((gy, rowIdx) =>
-            NAI_GRID_COORDS.map((gx, colIdx) => {
-              const active = Boolean(draft.characterPosition && Math.abs(draft.characterPosition.x - gx) < 0.05 && Math.abs(draft.characterPosition.y - gy) < 0.05);
-              const cellLabel = `${NAI_GRID_COLS[colIdx]}${rowIdx + 1}`;
-              return (
-                <button
-                  key={cellLabel}
-                  type="button"
-                  className={`position-cell ${active ? 'active' : ''}`}
-                  title={`${cellLabel} (x: ${gx}, y: ${gy})`}
-                  onClick={() => change('characterPosition', { x: gx, y: gy }, true)}
-                >
-                  {cellLabel}
-                </button>
-              );
-            }),
-          )}
+      {hasMultiChar && (
+        <div className="quick-chip-row">
+          {posTargets.map(t => (
+            <button
+              key={t.key}
+              type="button"
+              className={`quick-chip ${activeTarget.key === t.key ? 'active' : ''}`}
+              onClick={() => setActivePosKey(t.key)}
+            >
+              {t.num}. {t.label}{t.position ? ` (${t.position.x.toFixed(1)}, ${t.position.y.toFixed(1)})` : ''}
+            </button>
+          ))}
         </div>
-        <div className="position-coords-inputs">
-          <Field label="X (좌 0 ~ 우 1)">
-            <input
-              type="number"
-              min={0}
-              max={1}
-              step={0.05}
-              placeholder="0.5"
-              value={draft.characterPosition?.x ?? ''}
-              onChange={e => {
-                if (e.target.value === '') { change('characterPosition', null); return; }
-                const x = Math.max(0, Math.min(1, Number(e.target.value)));
-                change('characterPosition', { x, y: draft.characterPosition?.y ?? 0.5 });
-              }}
-              onBlur={blurSave}
-            />
-          </Field>
-          <Field label="Y (상 0 ~ 하 1)">
-            <input
-              type="number"
-              min={0}
-              max={1}
-              step={0.05}
-              placeholder="0.5"
-              value={draft.characterPosition?.y ?? ''}
-              onChange={e => {
-                if (e.target.value === '') { change('characterPosition', null); return; }
-                const y = Math.max(0, Math.min(1, Number(e.target.value)));
-                change('characterPosition', { x: draft.characterPosition?.x ?? 0.5, y });
-              }}
-              onBlur={blurSave}
-            />
-          </Field>
-          <span className="field-hint" style={{ margin: 0 }}>
-            {state.settings.allowAiCharacterPosition
-              ? '설정에서 AI 인물 위치 위임이 켜져 있어요.'
-              : '설정 → 생성 설정에서 AI에게 인물 위치 조절을 위임할 수 있어요.'}
-          </span>
+      )}
+      {(!hasMultiChar || draft.useCharacterCoords) ? (
+        <div className="position-editor">
+          <div className="position-grid" role="group" aria-label="NAI 인물 위치 5x5 그리드">
+            {NAI_GRID_COORDS.map((gy, rowIdx) =>
+              NAI_GRID_COORDS.map((gx, colIdx) => {
+                const occupants = posTargets.filter(t => t.position && Math.abs(t.position.x - gx) < 0.05 && Math.abs(t.position.y - gy) < 0.05);
+                const isSelectedHere = occupants.some(o => o.key === activeTarget.key);
+                const cellLabel = `${NAI_GRID_COLS[colIdx]}${rowIdx + 1}`;
+                const display = occupants.length ? occupants.map(o => o.num).join('·') : cellLabel;
+                const title = occupants.length
+                  ? `${cellLabel} (x: ${gx}, y: ${gy}) — ${occupants.map(o => `${o.num}.${o.label}`).join(', ')}`
+                  : `${cellLabel} (x: ${gx}, y: ${gy})에 ${activeTarget.num}.${activeTarget.label} 배치`;
+                return (
+                  <button
+                    key={cellLabel}
+                    type="button"
+                    className={`position-cell ${isSelectedHere ? 'active' : occupants.length ? 'occupied' : ''}`}
+                    title={title}
+                    onClick={() => activeTarget.setPosition({ x: gx, y: gy }, true)}
+                  >
+                    {display}
+                  </button>
+                );
+              }),
+            )}
+          </div>
+          <div className="position-coords-inputs">
+            <Field label={`${hasMultiChar ? `캐릭터 ${activeTarget.num} ` : ''}X (좌 0 ~ 우 1)`}>
+              <input
+                type="number"
+                min={0}
+                max={1}
+                step={0.05}
+                placeholder="0.5"
+                value={activeTarget.position?.x ?? ''}
+                onChange={e => {
+                  if (e.target.value === '') { activeTarget.setPosition(null); return; }
+                  const x = Math.max(0, Math.min(1, Number(e.target.value)));
+                  activeTarget.setPosition({ x, y: activeTarget.position?.y ?? 0.5 });
+                }}
+                onBlur={blurSave}
+              />
+            </Field>
+            <Field label={`${hasMultiChar ? `캐릭터 ${activeTarget.num} ` : ''}Y (상 0 ~ 하 1)`}>
+              <input
+                type="number"
+                min={0}
+                max={1}
+                step={0.05}
+                placeholder="0.5"
+                value={activeTarget.position?.y ?? ''}
+                onChange={e => {
+                  if (e.target.value === '') { activeTarget.setPosition(null); return; }
+                  const y = Math.max(0, Math.min(1, Number(e.target.value)));
+                  activeTarget.setPosition({ x: activeTarget.position?.x ?? 0.5, y });
+                }}
+                onBlur={blurSave}
+              />
+            </Field>
+            {hasMultiChar && activeTarget.position && (
+              <Button variant="ghost" onClick={() => activeTarget.setPosition(null, true)}>캐릭터 {activeTarget.num} 좌표 해제</Button>
+            )}
+            <span className="field-hint" style={{ margin: 0 }}>
+              {state.settings.allowAiCharacterPosition
+                ? '설정에서 AI 인물 위치 위임이 켜져 있어요.'
+                : '설정 → 생성 설정에서 AI에게 인물 위치 조절을 위임할 수 있어요.'}
+            </span>
+          </div>
         </div>
-      </div>
+      ) : (
+        <p className="field-hint" style={{ margin: 0 }}>AI 자동 배치(use_coords: false)가 켜져 있어요. 캐릭터 1~{posTargets.length} 프롬프트는 서로 섞이지 않게 분리 전달되며 위치는 NAI가 자연스럽게 정해요.</p>
+      )}
     </div>
-    <Field label="이 캐릭터의 감정 표현" hint="설계 설명이에요. 생성 프롬프트에는 들어가지 않아요."><textarea rows={3} value={draft.interpretation} onChange={event => change('interpretation', event.target.value)} onBlur={blurSave} placeholder="이 감정을 드러내거나 숨기는 방식과 얼굴·시선·몸짓을 구체적으로 적어 주세요." /></Field><Field label="감정·행동 태그"><textarea rows={5} value={draft.prompt} onChange={event => change('prompt', event.target.value)} onBlur={blurSave} placeholder="이 캐릭터에 맞춰 작성한 표정, 자세, 행동 태그" spellCheck={false} /></Field><Field label="감정·행동 자연어 · V5" hint={effectiveModel.startsWith('v5') ? '태그로 부족한 표정·시선·손짓의 관계를 짧은 영어 문장으로 보완해요.' : 'V4.5에서는 이 자연어를 생성에 넣지 않아요.'}><textarea rows={3} value={draft.naturalLanguage} onChange={event => change('naturalLanguage', event.target.value)} onBlur={blurSave} spellCheck={false} /></Field><Field label="추가 네거티브 태그"><textarea rows={3} value={draft.negativePrompt} onChange={event => change('negativePrompt', event.target.value)} onBlur={blurSave} spellCheck={false} /></Field><Toggle label="일괄 생성에 포함" checked={draft.enabled} onChange={enabled => change('enabled', enabled, true)} /><div className="protected-note"><LockKeyhole size={13} /><span>공통 화풍과 퀄리티는 설정(또는 캐릭터별 화풍 지정)에서 관리해요.</span></div><ErrorNotice message={auto.error || task.error} onDismiss={() => { auto.clearError(); task.setError(null); }} />
+    {hasMultiChar && (
+      <Field
+        label="공통 장면 베이스 프롬프트 (Base)"
+        hint="인원수(2girls, 1girl, 1boy), 전체 상황·배경 상호작용을 적어요. 스튜디오 화풍·구도·배경과 함께 NAI Base에 들어가요."
+      >
+        <textarea rows={2} value={draft.basePrompt} onChange={event => change('basePrompt', event.target.value)} onBlur={blurSave} placeholder="예: 2girls, holding hands, cafe table, warm lighting" spellCheck={false} />
+      </Field>
+    )}
+    <div className="multi-char-section-bar">
+      <span className="multi-char-badge"><Users size={13} />{hasMultiChar ? `캐릭터 1 · ${project.name}` : '캐릭터 1 (단독)'}</span>
+      {totalExtraSlots < 5 && (
+        <Button variant="ghost" onClick={addPresetCharacter}>
+          <UserPlus size={14} />{hasMultiChar ? `캐릭터 추가 (${totalExtraSlots + 1}/6)` : '캐릭터 추가 (투샷·단체)'}
+        </Button>
+      )}
+    </div>
+    <Field label="이 캐릭터의 감정 표현" hint="설계 설명이에요. 생성 프롬프트에는 들어가지 않아요."><textarea rows={3} value={draft.interpretation} onChange={event => change('interpretation', event.target.value)} onBlur={blurSave} placeholder="이 감정을 드러내거나 숨기는 방식과 얼굴·시선·몸짓을 구체적으로 적어 주세요." /></Field><Field label={hasMultiChar ? '캐릭터 1 표정·행동 태그' : '감정·행동 태그'} hint={hasMultiChar ? '멀티 캐릭터 상호작용 태그(source#..., target#..., mutual#...)도 사용할 수 있어요.' : undefined}><textarea rows={5} value={draft.prompt} onChange={event => change('prompt', event.target.value)} onBlur={blurSave} placeholder={hasMultiChar ? '예: smile, source#hugging, looking at another' : '이 캐릭터에 맞춰 작성한 표정, 자세, 행동 태그'} spellCheck={false} /></Field><Field label={hasMultiChar ? '캐릭터 1 자연어 · V5' : '감정·행동 자연어 · V5'} hint={effectiveModel.startsWith('v5') ? '태그로 부족한 표정·시선·손짓의 관계를 짧은 영어 문장으로 보완해요.' : 'V4.5에서는 이 자연어를 생성에 넣지 않아요.'}><textarea rows={3} value={draft.naturalLanguage} onChange={event => change('naturalLanguage', event.target.value)} onBlur={blurSave} spellCheck={false} /></Field><Field label={hasMultiChar ? '캐릭터 1 추가 네거티브 태그' : '추가 네거티브 태그'}><textarea rows={2} value={draft.negativePrompt} onChange={event => change('negativePrompt', event.target.value)} onBlur={blurSave} spellCheck={false} /></Field>
+    {hasMultiChar && (
+      <section className="multi-char-list">
+        {companions.map((comp, idx) => {
+          const ov = draft.characters.find(c => c.companionId === comp.id);
+          const included = ov ? ov.enabled !== false : true;
+          const linkedProj = comp.linkedProjectId ? state.projects.find(p => p.id === comp.linkedProjectId) : null;
+          return (
+            <div key={comp.id} className={`multi-char-card ${included ? '' : 'muted-card'}`}>
+              <div className="multi-char-card-head">
+                <span className="multi-char-badge secondary">캐릭터 {idx + 2} · {comp.name}</span>
+                <label className="multi-char-include-toggle">
+                  <input type="checkbox" checked={included} onChange={e => upsertCompanionSlot(comp, { enabled: e.target.checked }, true)} />
+                  <span>이 프리셋에 포함</span>
+                </label>
+              </div>
+              {linkedProj && <p className="field-hint" style={{ margin: 0 }}><Link2 size={11} /> 연동 캐릭터: <strong>{linkedProj.name}</strong> (외형 프롬프트만 상속 · 레퍼런스 미이동)</p>}
+              {included && (
+                <>
+                  <Field label="표정·행동 태그" hint="기본 동반 캐릭터의 공통 외형 뒤에 붙어 NAI 캐릭터 캡션으로 들어가요.">
+                    <textarea rows={3} value={ov?.prompt ?? ''} onChange={e => upsertCompanionSlot(comp, { prompt: e.target.value })} onBlur={blurSave} placeholder="예: blush, target#hugging, gentle smile" spellCheck={false} />
+                  </Field>
+                  {effectiveModel.startsWith('v5') && (
+                    <Field label="자연어 · V5">
+                      <textarea rows={2} value={ov?.naturalLanguage ?? ''} onChange={e => upsertCompanionSlot(comp, { naturalLanguage: e.target.value })} onBlur={blurSave} spellCheck={false} />
+                    </Field>
+                  )}
+                  <Field label="캐릭터 네거티브">
+                    <input value={ov?.negativePrompt ?? ''} onChange={e => upsertCompanionSlot(comp, { negativePrompt: e.target.value })} onBlur={blurSave} placeholder="이 캐릭터에만 제외할 태그" spellCheck={false} />
+                  </Field>
+                </>
+              )}
+            </div>
+          );
+        })}
+        {presetOnlyChars.map((slot, idx) => {
+          const charNum = companions.length + idx + 2;
+          const linkedProj = slot.linkedProjectId ? state.projects.find(p => p.id === slot.linkedProjectId) : null;
+          return (
+            <div key={slot.id} className="multi-char-card">
+              <div className="multi-char-card-head">
+                <span className="multi-char-badge">캐릭터 {charNum} · 이 프리셋 전용</span>
+                <IconButton label={`캐릭터 ${charNum} 삭제`} onClick={() => removePresetSlot(slot.id)}><Trash2 size={14} /></IconButton>
+              </div>
+              <div className="form-grid compact">
+                <Field label="표시 이름">
+                  <input value={slot.name ?? ''} onChange={e => updatePresetSlot(slot.id, { name: e.target.value })} onBlur={blurSave} placeholder={`캐릭터 ${charNum}`} />
+                </Field>
+                <Field label="스튜디오 캐릭터 연결 (선택)">
+                  <select
+                    value={slot.linkedProjectId ?? ''}
+                    onChange={e => {
+                      const nextId = e.target.value || null;
+                      const picked = nextId ? state.projects.find(p => p.id === nextId) : null;
+                      updatePresetSlot(slot.id, { linkedProjectId: nextId, ...(picked && (!slot.name || /^캐릭터 \d+$/.test(slot.name)) ? { name: picked.name } : {}) }, true);
+                    }}
+                  >
+                    <option value="">직접 입력 (연결 안 함)</option>
+                    {linkableProjects.map(p => (
+                      <option key={p.id} value={p.id}>
+                        {p.folderId && folderNameMap.get(p.folderId) ? `[${folderNameMap.get(p.folderId)}] ` : ''}{p.name}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+              </div>
+              {linkedProj && (
+                <p className="field-hint" style={{ margin: 0 }}>
+                  <Link2 size={11} /> <strong>{linkedProj.name}</strong> 외형 자동 연동 (레퍼런스 자동 이동 없음){linkedProj.characterTags ? ` · ${linkedProj.characterTags.slice(0, 70)}${linkedProj.characterTags.length > 70 ? '…' : ''}` : ' · 외형 태그 미작성'}
+                </p>
+              )}
+              <Field label={linkedProj ? '표정·행동 태그 (연결 캐릭터 외형에 덧붙임)' : '외형·표정·행동 태그'}>
+                <textarea rows={3} value={slot.prompt} onChange={e => updatePresetSlot(slot.id, { prompt: e.target.value })} onBlur={blurSave} placeholder={linkedProj ? '예: smile, target#hugging, looking at another' : '예: 1boy, short black hair, suit, gentle smile'} spellCheck={false} />
+              </Field>
+              {effectiveModel.startsWith('v5') && (
+                <Field label="자연어 · V5">
+                  <textarea rows={2} value={slot.naturalLanguage ?? ''} onChange={e => updatePresetSlot(slot.id, { naturalLanguage: e.target.value })} onBlur={blurSave} spellCheck={false} />
+                </Field>
+              )}
+              <Field label="캐릭터 네거티브">
+                <input value={slot.negativePrompt ?? ''} onChange={e => updatePresetSlot(slot.id, { negativePrompt: e.target.value })} onBlur={blurSave} placeholder="이 캐릭터에만 제외할 태그" spellCheck={false} />
+              </Field>
+            </div>
+          );
+        })}
+      </section>
+    )}
+    <Toggle label="일괄 생성에 포함" checked={draft.enabled} onChange={enabled => change('enabled', enabled, true)} /><div className="protected-note"><LockKeyhole size={13} /><span>공통 화풍과 퀄리티는 설정(또는 캐릭터별 화풍 지정)에서 관리해요.</span></div><ErrorNotice message={auto.error || task.error} onDismiss={() => { auto.clearError(); task.setError(null); }} />
     {(!draft.prompt.trim() || (!draft.detachCharacterDesign && !project.characterTags.trim())) && <p className="design-notice">외형과 이 감정의 프롬프트를 먼저 작성하세요. (또는 위 ‘공통 캐릭터 디자인에서 분리’를 켜고 단독 프롬프트로 생성할 수 있어요.)</p>}<div className="button-row"><Button variant="primary" busy={task.busy} disabled={!!activeJob || !draft.prompt.trim() || (!draft.detachCharacterDesign && !project.characterTags.trim())} onClick={() => void task.run(async () => { const ok = await auto.flush(); if (!ok) return; await onRequestGenerate({ projectIds: [project.id], presetIds: [preset.id], force: true }); })}><Play size={15} />{activeJob ? '대기열에 있음' : asset ? '다시 생성' : '생성'}</Button><Button busy={task.busy} onClick={() => void (async () => { const ok = await auto.flush(); if (ok) onOpenExternalGenerate([preset.id]); })()}><Sparkles size={15} />GPT / Gemini 생성</Button>{auto.status === 'saving' && <span className="save-indicator"><LoaderCircle size={13} className="spin" />저장 중…</span>}{auto.status === 'saved' && <span className="save-indicator"><Check size={13} />자동 적용됨</span>}</div>
     <input className="visually-hidden" ref={input} type="file" accept="image/png,image/jpeg,image/webp" onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; if (file) void task.run(async () => { const form = new FormData(); form.append('file', file); form.append('kind', 'imported'); form.append('presetId', preset.id); await api(`/api/projects/${project.id}/assets`, 'POST', form); }); }} /><div className="button-row"><Button onClick={() => input.current?.click()} busy={task.busy}><Upload size={15} />이미지 직접 가져오기</Button><Button variant="ghost" onClick={() => onOpenRollback('preset')}><RotateCcw size={15} />이 프리셋 롤백</Button></div>
     {preset.suppressed && <p className="field-hint">삭제한 이미지는 자동 생성에서 제외돼요. ‘생성’을 누르면 다시 만들 수 있어요.</p>}
@@ -241,13 +488,43 @@ function PresetForm({ project, preset, state, effectiveModel, refresh, onRequest
 }
 
 function CharacterForm({ project, state, effectiveModel, refresh, onOpenReferences, onOpenRollback }: { project: Project; state: StudioState; effectiveModel: Model; refresh: () => Promise<void>; onOpenReferences: () => void; onOpenRollback: (tab: RollbackTab) => void }) {
-  const pick = () => ({ name: project.name, exportName: project.exportName, sheet: project.sheet, characterTags: project.characterTags, characterNaturalLanguage: project.characterNaturalLanguage || '', negativeTags: project.negativeTags });
+  const pick = () => ({
+    name: project.name,
+    exportName: project.exportName,
+    sheet: project.sheet,
+    characterTags: project.characterTags,
+    characterNaturalLanguage: project.characterNaturalLanguage || '',
+    negativeTags: project.negativeTags,
+    companionCharacters: (project.companionCharacters ?? []).map(c => ({ ...c })),
+  });
   const auto = useAutoSave(pick, project.revision, async payload => { await api(`/api/projects/${project.id}`, 'PATCH', payload); }, refresh);
   const { draft } = auto;
   const input = useRef<HTMLInputElement>(null); const task = useTask(refresh);
-  const change = <K extends keyof typeof draft>(key: K, value: typeof draft[K]) => auto.update(current => ({ ...current, [key]: value }));
+  const change = <K extends keyof typeof draft>(key: K, value: typeof draft[K], immediate = false) => auto.update(current => ({ ...current, [key]: value }), immediate);
   const blurSave = () => { void auto.flush(); };
   const validStyleId = project.stylePresetId && state.styles.some(s => s.id === project.stylePresetId) ? project.stylePresetId : '';
+  const folderNameMap = new Map((state.folders ?? []).map(f => [f.id, f.name]));
+  const linkableProjects = state.projects.filter(p => p.id !== project.id);
+  const addCompanion = () => {
+    if (draft.companionCharacters.length >= 5) return;
+    const nextNum = draft.companionCharacters.length + 2;
+    auto.update(c => ({
+      ...c,
+      companionCharacters: [...c.companionCharacters, { id: makeClientId(), name: `캐릭터 ${nextNum}`, linkedProjectId: null, characterTags: '', characterNaturalLanguage: '', negativeTags: '' }],
+    }), true);
+  };
+  const updateCompanion = (compId: string, patch: Partial<CompanionCharacter>, immediate = false) => {
+    auto.update(c => ({
+      ...c,
+      companionCharacters: c.companionCharacters.map(item => item.id === compId ? { ...item, ...patch } : item),
+    }), immediate);
+  };
+  const removeCompanion = (compId: string) => {
+    auto.update(c => ({
+      ...c,
+      companionCharacters: c.companionCharacters.filter(item => item.id !== compId),
+    }), true);
+  };
   return <div className="stack">
     <Field label="캐릭터 전용 화풍 프리셋" hint={state.styles.length ? '선택 즉시 이 캐릭터에 반영돼요. 미지정이면 스튜디오 기본 화풍을 써요.' : '설정 → 화풍·퀄리티에서 화풍 프리셋을 먼저 보관하면 캐릭터별로 고를 수 있어요.'}>
       <select value={validStyleId} disabled={task.busy} onChange={event => void task.run(() => api(`/api/projects/${project.id}`, 'PATCH', { stylePresetId: event.target.value || null }))}>
@@ -257,6 +534,66 @@ function CharacterForm({ project, state, effectiveModel, refresh, onOpenReferenc
     </Field>
     <div className="button-row"><Button variant="ghost" onClick={() => onOpenRollback('character')}><RotateCcw size={15} />캐릭터 롤백 · 백업</Button>{auto.status === 'saving' && <span className="save-indicator"><LoaderCircle size={13} className="spin" />저장 중…</span>}{auto.status === 'saved' && <span className="save-indicator"><Check size={13} />자동 적용됨</span>}</div>
     <Field label="캐릭터 이름"><input value={draft.name} onChange={event => change('name', event.target.value)} onBlur={blurSave} /></Field><Field label="내보내기 이름"><input value={draft.exportName} onChange={event => change('exportName', event.target.value)} onBlur={blurSave} /></Field><DesignRequestButton project={project} /><p className="field-hint">입력한 내용은 자동으로 반영돼요. 수정 후 바로 디자인 요청을 복사할 수 있어요.</p><Field label="캐릭터 시트"><textarea rows={11} value={draft.sheet} onChange={event => change('sheet', event.target.value)} onBlur={blurSave} placeholder="외형, 성격, 배경 설명" /></Field><Field label="공통 외형 태그"><textarea rows={5} value={draft.characterTags} onChange={event => change('characterTags', event.target.value)} onBlur={blurSave} placeholder="머리색, 눈, 의상 등 캐릭터 태그" spellCheck={false} /></Field><Field label="공통 외형 자연어 · V5" hint={effectiveModel.startsWith('v5') ? '의상 구조나 얼굴의 비율처럼 태그만으로 부족한 관계를 영어 문장으로 작성해요.' : 'V4.5에서는 이 자연어를 생성에 넣지 않아요.'}><textarea rows={4} value={draft.characterNaturalLanguage} onChange={event => change('characterNaturalLanguage', event.target.value)} onBlur={blurSave} spellCheck={false} /></Field><Field label="캐릭터 네거티브 태그"><textarea rows={3} value={draft.negativeTags} onChange={event => change('negativeTags', event.target.value)} onBlur={blurSave} spellCheck={false} /></Field><ErrorNotice message={auto.error || task.error} onDismiss={() => { auto.clearError(); task.setError(null); }} />
+    <section className="form-section">
+      <div className="section-heading">
+        <h3>기본 동반 캐릭터 ({draft.companionCharacters.length} / 5)</h3>
+        <Button variant="ghost" disabled={draft.companionCharacters.length >= 5} onClick={addCompanion}><UserPlus size={15} />동반 캐릭터 추가</Button>
+      </div>
+      <p className="field-hint">커플·단체 팩처럼 여러 프리셋에 계속 함께 나오는 캐릭터 2~6을 등록해 두면 모든 프리셋에 자동 연동돼요. 다른 스튜디오 캐릭터를 연결해도 외형 프롬프트만 상속되며 레퍼런스는 자동 이동하지 않아요.</p>
+      {draft.companionCharacters.length > 0 && (
+        <div className="multi-char-list">
+          {draft.companionCharacters.map((comp, idx) => {
+            const linkedProj = comp.linkedProjectId ? state.projects.find(p => p.id === comp.linkedProjectId) : null;
+            return (
+              <div key={comp.id} className="multi-char-card">
+                <div className="multi-char-card-head">
+                  <span className="multi-char-badge secondary">캐릭터 {idx + 2}</span>
+                  <IconButton label={`${comp.name} 동반 캐릭터 삭제`} onClick={() => removeCompanion(comp.id)}><Trash2 size={14} /></IconButton>
+                </div>
+                <div className="form-grid compact">
+                  <Field label="이름">
+                    <input value={comp.name} onChange={e => updateCompanion(comp.id, { name: e.target.value })} onBlur={blurSave} />
+                  </Field>
+                  <Field label="스튜디오 캐릭터 연결 (선택)">
+                    <select
+                      value={comp.linkedProjectId ?? ''}
+                      onChange={e => {
+                        const nextId = e.target.value || null;
+                        const picked = nextId ? state.projects.find(p => p.id === nextId) : null;
+                        updateCompanion(comp.id, { linkedProjectId: nextId, ...(picked && (!comp.name || /^캐릭터 \d+$/.test(comp.name)) ? { name: picked.name } : {}) }, true);
+                      }}
+                    >
+                      <option value="">직접 입력 (연결 안 함)</option>
+                      {linkableProjects.map(p => (
+                        <option key={p.id} value={p.id}>
+                          {p.folderId && folderNameMap.get(p.folderId) ? `[${folderNameMap.get(p.folderId)}] ` : ''}{p.name}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                </div>
+                {linkedProj && (
+                  <p className="field-hint" style={{ margin: 0 }}>
+                    <Link2 size={11} /> <strong>{linkedProj.name}</strong> 외형 자동 연동{linkedProj.characterTags ? ` · ${linkedProj.characterTags.slice(0, 70)}${linkedProj.characterTags.length > 70 ? '…' : ''}` : ' · 외형 태그 미작성'}
+                  </p>
+                )}
+                <Field label={linkedProj ? '추가 외형 태그 (연결 외형 뒤에 합쳐짐)' : '공통 외형 태그'}>
+                  <textarea rows={2} value={comp.characterTags ?? ''} onChange={e => updateCompanion(comp.id, { characterTags: e.target.value })} onBlur={blurSave} placeholder={linkedProj ? '예: 이 팩 전용 의상 변경 태그 등' : '예: 1boy, short black hair, blue eyes, black jacket'} spellCheck={false} />
+                </Field>
+                {effectiveModel.startsWith('v5') && (
+                  <Field label="공통 외형 자연어 · V5">
+                    <textarea rows={2} value={comp.characterNaturalLanguage ?? ''} onChange={e => updateCompanion(comp.id, { characterNaturalLanguage: e.target.value })} onBlur={blurSave} spellCheck={false} />
+                  </Field>
+                )}
+                <Field label="캐릭터 네거티브">
+                  <input value={comp.negativeTags ?? ''} onChange={e => updateCompanion(comp.id, { negativeTags: e.target.value })} onBlur={blurSave} spellCheck={false} />
+                </Field>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
     <section className="form-section"><div className="section-heading"><h3>참고 이미지 ({project.references.filter(r => r.enabled).length}장 활성)</h3><Button variant="ghost" onClick={onOpenReferences}><Images size={15} />레퍼런스 창 열기</Button></div><p className="field-hint">상단 ‘레퍼런스’ 버튼 또는 에셋 우클릭으로도 바로 추가·관리할 수 있어요(참고 1장당 5 Anlas).</p><input className="visually-hidden" ref={input} type="file" accept="image/png,image/jpeg,image/webp" onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; if (file) void task.run(async () => { const form = new FormData(); form.append('file', file); form.append('kind', 'reference'); const asset = await api<Asset>(`/api/projects/${project.id}/assets`, 'POST', form); await api(`/api/projects/${project.id}`, 'PATCH', { references: [...project.references, { assetId: asset.id, enabled: true, strength: 1, fidelity: 1, mode: 'character' }] }); }); }} />
       {project.references.length === 0 ? <button className="reference-empty" onClick={() => input.current?.click()}><ImagePlus size={22} /><span>참고 그림 추가</span></button> : project.references.map(reference => <ReferenceEditor key={reference.assetId} reference={reference} project={project} model={effectiveModel} asset={state.assets.find(asset => asset.id === reference.assetId)} refresh={refresh} />)}
     </section>{project.importWarnings && project.importWarnings.length > 0 && <details className="metadata-details"><summary>가져오기 알림</summary><ul>{project.importWarnings.map((warning, i) => <li key={i}>{warning}</li>)}</ul></details>}

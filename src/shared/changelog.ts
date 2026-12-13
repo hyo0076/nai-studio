@@ -17,6 +17,47 @@ export interface ReleaseEntry {
 
 export const RELEASE_CHANGELOG: ReleaseEntry[] = [
   {
+    version: '0.3.13',
+    date: '2026-12-13',
+    headline: 'NAI 멀티 캐릭터(캐릭터 1~6) 하이브리드 지원, AI 레퍼런스 관리, 폴더 복장별 포즈 중복 금지, 이미지 전체 삭제 & MCP 빈 프리셋 생성',
+    items: [
+      {
+        title: 'NAI 멀티 캐릭터 (캐릭터 1~6 · 하이브리드 Base + 캐릭터별 프롬프트)',
+        summary: 'NovelAI V4.5/V5의 공식 다중 캐릭터(v4_prompt.caption.char_captions) 기능을 하이브리드 방식으로 지원해요. 커플·단체 팩은 [캐릭터 시트]의 기본 동반 캐릭터로, 특정 컷 투샷은 [감정 프리셋]에서 개별 추가해 최대 6명까지 색·외형 섞임 없이 분리 생성할 수 있어요.',
+        howToUse: '기존 1인 캐릭터에 투샷 몇 장만 넣고 싶으면 해당 프리셋에서 [+ 캐릭터 추가]를, 아예 커플·단체 팩 전체를 짤 때는 [캐릭터 시트 → 기본 동반 캐릭터]에 스튜디오의 다른 캐릭터를 연결하거나 직접 추가하세요. AI 자동 배치와 통합 5×5 수동 좌표 배치 모두 지원해요.',
+        whereToFind: '오른쪽 상세 편집 → [감정 프리셋]의 [+ 캐릭터 추가 (투샷·단체)] / [캐릭터 시트]의 [기본 동반 캐릭터 (0 / 5)]',
+        aiSupport: '내장 AI 에이전트와 외부 MCP 모두 apply_character_plan의 companionCharacters, presets[].basePrompt, presets[].characters[](linkedProjectId/companionId/직접 입력)로 Base와 캐릭터 1~6 프롬프트 및 source#/target#/mutual# 상호작용 태그를 자동 분리 작성할 수 있어요.',
+        manualControl: '프리셋에서 [+ 캐릭터 추가]를 누르면 공통 장면(Base), 캐릭터 1, 캐릭터 2~6 입력칸과 [AI 자동 배치 / 수동 좌표 배치] 전환 버튼이 나타나요. 기본 동반 캐릭터는 프리셋별로 [이 프리셋에 포함] 체크를 꺼서 단독 컷으로 뺄 수도 있어요.',
+        cautions: '스튜디오의 다른 캐릭터를 연결(linkedProjectId)하면 외형 프롬프트·자연어·네거티브만 상속되며, 레퍼런스 이미지는 사용자가 명시적으로 지시하지 않는 한 자동 복사·이동되지 않아요.',
+      },
+      {
+        title: 'AI 레퍼런스 관리 도구 (manage_references)',
+        summary: '내장 AI 에이전트와 외부 MCP가 사용자 지시에 따라 다른 캐릭터의 레퍼런스를 복사하거나 프리셋 이미지·로컬 파일을 레퍼런스로 등록·설정 변경·삭제할 수 있어요.',
+        howToUse: '"A 캐릭터 레퍼런스를 이 폴더 전체에 그대로 넣어줘", "각 캐릭터 neutral 이미지를 본인 레퍼런스로 등록해 줘"처럼 자연어로 지시하면 한 번에 처리해요.',
+        whereToFind: '내장 [AI 에이전트] 대화창 및 외부 MCP(Codex·Antigravity·RisuAI)의 manage_references 도구',
+        aiSupport: '내장 AI 에이전트와 외부 MCP 모두 지원해요. 사용자가 명시적으로 요청하지 않으면 AI가 임의로 레퍼런스를 건드리지 않도록 보호되어 있어요.',
+        manualControl: '수동으로 관리할 때는 상단 [레퍼런스] 버튼에서 기존과 동일하게 추가·조절·삭제할 수 있고, AI 변경 전 자동 롤백 스냅샷도 남아요.',
+        cautions: '외부 MCP(Codex·Antigravity)에서 새로 추가된 도구가 안 보일 때는 앱 재시작 또는 MCP 새로고침 후 새 대화에서 사용해 주세요.',
+      },
+      {
+        title: '폴더 내 복장별 같은 프리셋 포즈 중복 금지 모드',
+        summary: '한 폴더 안에서 같은 캐릭터의 복장별 항목을 만들 때, 동일 프리셋 키(예: happy끼리)에 같은 포즈·손동작·구도를 반복해서 넣는 것을 브리프 공유 + 서버 강제 차단 + 자동 순차 실행으로 막아 줘요.',
+        howToUse: '복장 모음 폴더를 AI로 일괄 설계하기 전에 이 토글을 켜 두면, 각 복장마다 다른 포즈·손동작으로 다양하게 뽑혀 나와요.',
+        whereToFind: '[설정 → 생성 설정 → 폴더 내 복장별 같은 프리셋 포즈 중복 금지]',
+        aiSupport: '내장 AI 에이전트(폴더 일괄 설계 시 자동 1명씩 순차 실행)와 외부 MCP 모두 get_design_brief에 다른 복장의 기존 포즈가 공유되며, 겹치면 apply_character_plan이 400 오류로 재작성을 요구해요.',
+        manualControl: '[설정 → 생성 설정]에서 토글을 켜고 [설정 저장]을 누르세요. 미분류 캐릭터에는 적용되지 않아요.',
+      },
+      {
+        title: '이미지 전체 삭제 버튼 & MCP 캐릭터 생성 시 빈 프리셋 기본화',
+        summary: '에셋 툴바의 [프리셋 전체 삭제] 옆에 프리셋과 레퍼런스를 유지한 채 이미지만 전부 지우는 [이미지 전체 삭제] 버튼이 추가됐어요. 또한 AI(MCP)가 create_character로 새 캐릭터를 만들 때 불필요한 기본 16개 감정 슬롯이 자동 생성되지 않고 빈 목록으로 깔끔하게 생성돼요.',
+        howToUse: '프롬프트는 그대로 두고 이미지만 싹 비운 뒤 다시 뽑고 싶을 때 [이미지 전체 삭제]를 쓰세요. AI로 커스텀 프리셋 캐릭터를 만들 때도 더 이상 기본 16개를 지울 필요가 없어요.',
+        whereToFind: '에셋 보드 상단 툴바의 [이미지 전체 삭제] 버튼 (프리셋 전체 삭제 바로 오른쪽)',
+        aiSupport: 'create_character는 기본적으로 빈 프리셋 목록(presets: [])으로 생성하며, 기본 16개 감정 슬롯이 필요할 때만 includeDefaultPresets: true를 전달하면 돼요.',
+        manualControl: '[이미지 전체 삭제] 클릭 → [정말 이미지 N장 전체 삭제] 확인으로 안전하게 삭제되며, 삭제 후 바로 [작성된 프리셋 생성]으로 재생성할 수 있어요.',
+      },
+    ],
+  },
+  {
     version: '0.3.12',
     date: '2026-12-06',
     headline: 'GPT·Gemini 이미지 생성 & MCP 빈 슬롯 연결, NAI 인물 위치 위임, Vertex AI 공식 지원, 상세 설정 자동 저장, AI 채팅 Undo',

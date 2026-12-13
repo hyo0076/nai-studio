@@ -18,6 +18,25 @@ const makeCharacterPosition = () => z.object({
   x: z.number().min(0).max(1),
   y: z.number().min(0).max(1),
 }).strict();
+export const companionCharacterSchema = z.object({
+  id: makeName().optional(),
+  name: makeName(),
+  linkedProjectId: makeName().nullable().optional(),
+  characterTags: makeText().optional(),
+  characterNaturalLanguage: makeText().optional(),
+  negativeTags: makeText().optional(),
+}).strict();
+export const presetCharacterSlotSchema = z.object({
+  id: makeName().optional(),
+  companionId: makeName().nullable().optional(),
+  linkedProjectId: makeName().nullable().optional(),
+  name: makeName().optional(),
+  enabled: z.boolean().optional(),
+  prompt: makeText(),
+  naturalLanguage: makeText().optional(),
+  negativePrompt: makeText().optional(),
+  position: makeCharacterPosition().nullable().optional(),
+}).strict();
 
 export const emotionKey = makeEmotionKey();
 export const modelSchema = z.enum(['v4.5-full','v4.5-curated','v5-full','v5-curated']);
@@ -32,14 +51,14 @@ export const settingsSchema = z.object({
   githubRepo: z.string().trim().max(200).optional()
 }).strict();
 export const referenceSchema = z.object({ assetId: makeName(), enabled: z.boolean(), strength: z.number().min(0).max(5), fidelity: z.number().min(0).max(1), mode: z.enum(['character','style','character&style','outfit']), preferSameOutfit: z.boolean().optional() }).strict();
-export const projectCreateSchema = z.object({ name: makeName(), exportName: makeName().optional(), folderId: folderIdSchema.optional(), sheet: z.string().max(1000000).optional(), characterTags: makeText().optional(), characterNaturalLanguage: makeText().optional(), negativeTags: makeText().optional() }).strict();
-export const projectPatchSchema = z.object({ name: makeName().optional(), exportName: makeName().optional(), stylePresetId: makeName().nullable().optional(), sheet: z.string().max(1000000).optional(), characterTags: makeText().optional(), characterNaturalLanguage: makeText().optional(), negativeTags: makeText().optional(), references: z.array(referenceSchema).max(16).optional() }).strict();
+export const projectCreateSchema = z.object({ name: makeName(), exportName: makeName().optional(), folderId: folderIdSchema.optional(), sheet: z.string().max(1000000).optional(), characterTags: makeText().optional(), characterNaturalLanguage: makeText().optional(), negativeTags: makeText().optional(), companionCharacters: z.array(companionCharacterSchema).max(5).optional(), includeDefaultPresets: z.boolean().optional() }).strict();
+export const projectPatchSchema = z.object({ name: makeName().optional(), exportName: makeName().optional(), stylePresetId: makeName().nullable().optional(), sheet: z.string().max(1000000).optional(), characterTags: makeText().optional(), characterNaturalLanguage: makeText().optional(), negativeTags: makeText().optional(), companionCharacters: z.array(companionCharacterSchema).max(5).optional(), references: z.array(referenceSchema).max(16).optional() }).strict();
 export const folderStyleSchema = z.object({ stylePresetId: makeName().nullable(), overwriteExisting: z.boolean().optional() }).strict();
 export const readModuleSchema = z.object({ moduleId: makeName() }).strict();
 export const checkpointSchema = z.object({ label: z.string().trim().max(160).optional() }).strict();
 export const rollbackProjectSchema = z.object({ snapshotId: makeName(), presetKey: makeEmotionKey().optional(), restoreImageSelections: z.boolean().optional() }).strict();
 export const rollbackFolderSchema = z.object({ mode: z.enum(['last-ai', 'batch']), batchId: makeName().optional(), restoreImageSelections: z.boolean().optional() }).strict();
-export const presetSchema = z.object({ key: makeEmotionKey(), label: makeName(), prompt: makeText(), framing: makeText().optional(), background: makeText().optional(), width: makeDimension().nullable().optional(), height: makeDimension().nullable().optional(), seed: makeSeed().nullable().optional(), naturalLanguage: makeText().optional(), negativePrompt: makeText().optional(), enabled: z.boolean().optional(), detachCharacterDesign: z.boolean().optional(), characterPosition: makeCharacterPosition().nullable().optional(), interpretation: makeText().optional() }).strict();
+export const presetSchema = z.object({ key: makeEmotionKey(), label: makeName(), prompt: makeText(), framing: makeText().optional(), background: makeText().optional(), width: makeDimension().nullable().optional(), height: makeDimension().nullable().optional(), seed: makeSeed().nullable().optional(), naturalLanguage: makeText().optional(), negativePrompt: makeText().optional(), enabled: z.boolean().optional(), detachCharacterDesign: z.boolean().optional(), characterPosition: makeCharacterPosition().nullable().optional(), basePrompt: makeText().optional(), useCharacterCoords: z.boolean().optional(), characters: z.array(presetCharacterSlotSchema).max(5).optional(), interpretation: makeText().optional() }).strict();
 export const batchSchema = z.object({ projectIds: z.array(makeName()).max(500).optional(), presetIds: z.array(makeName()).max(10000).optional(), force: z.boolean().optional() }).strict();
 export const uiBatchSchema = z.object({ projectIds: z.array(makeName()).max(500).optional(), presetIds: z.array(makeName()).max(10000).optional(), force: z.boolean().optional(), confirmReferenceAnlas: z.boolean().optional() }).strict();
 export const addReferencesFromAssetsSchema = z.object({ assetIds: z.array(makeName()).min(1).max(16), mode: z.enum(['character','style','character&style','outfit']).optional() }).strict();
@@ -89,8 +108,8 @@ export const characterDesignInputSchema = z.object({
 export const agentPlanSchema = z.object({
   projectId: makeName(), sourceRevision: z.number().int().positive(), sourceFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
   targetModel: modelSchema, promptContextFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
-  exportName: makeName().optional(), negativeTags: makeText().optional(), design: characterDesignInputSchema.optional(),
-  presets: z.array(z.object({ presetId: makeName().optional(), previousKey: makeEmotionKey().optional(), key: makeEmotionKey(), label: makeName(), prompt: makeDesignText(), framing: makeText().optional(), background: makeText().optional(), width: makeDimension().optional(), height: makeDimension().optional(), naturalLanguage: makeText().optional(), negativePrompt: makeText().optional(), enabled: z.boolean().optional(), detachCharacterDesign: z.boolean().optional(), characterPosition: makeCharacterPosition().nullable().optional(), interpretation: makeDesignText() }).strict()).min(1).max(256),
+  exportName: makeName().optional(), negativeTags: makeText().optional(), companionCharacters: z.array(companionCharacterSchema).max(5).optional(), design: characterDesignInputSchema.optional(),
+  presets: z.array(z.object({ presetId: makeName().optional(), previousKey: makeEmotionKey().optional(), key: makeEmotionKey(), label: makeName(), prompt: makeDesignText(), basePrompt: makeText().optional(), useCharacterCoords: z.boolean().optional(), characters: z.array(presetCharacterSlotSchema).max(5).optional(), framing: makeText().optional(), background: makeText().optional(), width: makeDimension().optional(), height: makeDimension().optional(), naturalLanguage: makeText().optional(), negativePrompt: makeText().optional(), enabled: z.boolean().optional(), detachCharacterDesign: z.boolean().optional(), characterPosition: makeCharacterPosition().nullable().optional(), interpretation: makeDesignText() }).strict()).min(1).max(256),
 }).strict();
 export const renamePresetsSchema = z.object({
   projectId: makeName(),

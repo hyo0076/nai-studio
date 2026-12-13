@@ -840,6 +840,7 @@ function buildCompactBriefForAgent(studio: Studio, project: Project) {
       existingCharacterTags: brief.existingCharacterTags,
       existingCharacterNaturalLanguage: brief.existingCharacterNaturalLanguage,
       existingNegativeTags: brief.existingNegativeTags,
+      existingCompanionCharacters: brief.existingCompanionCharacters,
       existingDesign: brief.existingDesign,
       ...(brief.siblingPresetPoses ? { siblingPresetPoses: brief.siblingPresetPoses } : {}),
       requiredPresets: brief.requiredPresets,
@@ -884,7 +885,7 @@ function buildAgentTools(studio: Studio, allowQueueGeneration: boolean, mode: 'c
   const tools: ToolDef[] = [
     {
       name: 'apply_character_plan',
-      description: '캐릭터 디자인(최초 설계 시 필수, 이미 design이 있으면 생략 가능)과 요청된 프리셋(부분 수정·커스텀 프리셋 추가·불필요한 프리셋 비활성화 가능)을 저장. 기존 프리셋의 key를 이미지 유지한 채 바꾸려면 presets[].presetId 또는 presets[].previousKey를 함께 전달. 다른 의상·특수 장면 등 공통 외형과 충돌하는 프리셋은 presets[].detachCharacterDesign: true로 설정해 공통 캐릭터 디자인에서 분리 가능',
+      description: '캐릭터 디자인(최초 설계 시 필수, 이미 design이 있으면 생략 가능)과 요청된 프리셋(부분 수정·커스텀 프리셋 추가·불필요한 프리셋 비활성화 가능)을 저장. 멀티 캐릭터(NAI 캐릭터 1~6)는 companionCharacters와 presets[].basePrompt + presets[].characters[]로 분리 작성 가능(연결 캐릭터는 외형 프롬프트만 상속, 레퍼런스 자동 이동 없음). 기존 프리셋의 key를 이미지 유지한 채 바꾸려면 presets[].presetId 또는 presets[].previousKey를 함께 전달. 다른 의상·특수 장면 등 공통 외형과 충돌하는 프리셋은 presets[].detachCharacterDesign: true로 설정해 공통 캐릭터 디자인에서 분리 가능',
       parameters: inlineToolSchema(agentPlanSchema),
     },
     {
@@ -918,7 +919,7 @@ function buildAgentTools(studio: Studio, allowQueueGeneration: boolean, mode: 'c
       { name: 'list_folders', description: '폴더 목록과 캐릭터 수 조회', parameters: inlineToolSchema(empty) },
       { name: 'create_folder', description: '새 폴더 만들기', parameters: inlineToolSchema(folderSchema) },
       { name: 'move_characters', description: '지정한 캐릭터들을 폴더(또는 unfiled)로 이동', parameters: inlineToolSchema(moveProjectsSchema.extend({ folderId: mcpFolderId })) },
-      { name: 'create_character', description: '새 캐릭터 생성 (이름·시트·폴더 지정 가능)', parameters: inlineToolSchema(projectCreateSchema.extend({ folderId: mcpFolderId.optional() })) },
+      { name: 'create_character', description: '새 캐릭터 생성 (이름·시트·폴더 지정 가능. 기본은 빈 프리셋으로 생성, 기본 16개 감정이 필요하면 includeDefaultPresets: true)', parameters: inlineToolSchema(projectCreateSchema.extend({ folderId: mcpFolderId.optional() })) },
       { name: 'get_design_brief', description: '특정 캐릭터의 시트·모델 규칙·지문·활성 프리셋·ON 모듈 목록 조회 (apply_character_plan 전 필수)', parameters: inlineToolSchema(z.object({ projectId: z.string() }).strict()) },
       { name: 'delete_presets', description: '캐릭터의 불필요한 프리셋 삭제 (all: true로 전체 삭제 또는 presetIds 배열로 선택 삭제)', parameters: inlineToolSchema(z.object({ projectId: z.string().min(1), all: z.boolean().optional(), presetIds: z.array(z.string().min(1)).min(1).max(1000).optional() }).strict()) },
       { name: 'set_preset_seed', description: '사용자가 요청한 경우 특정 프리셋 시드 고정/해제', parameters: inlineToolSchema(setPresetSeedSchema) },
@@ -999,7 +1000,12 @@ async function executeAgentTool(
         validateAgentTags(spec.characterTags ?? '');
         validateAgentTags(spec.negativeTags ?? '');
         validateAgentTags(spec.characterNaturalLanguage ?? '');
-        const created = studio.createProject(spec);
+        for (const c of spec.companionCharacters ?? []) {
+          validateAgentTags(c.characterTags ?? '');
+          validateAgentTags(c.characterNaturalLanguage ?? '');
+          validateAgentTags(c.negativeTags ?? '');
+        }
+        const created = studio.createProject({ ...spec, includeDefaultPresets: spec.includeDefaultPresets ?? false });
         const settings = studio.resolveProjectSettings(created);
         const fp = designSourceFingerprint(created);
         turnCtx?.agentMutatedFingerprints.set(created.id, fp);
@@ -1034,15 +1040,19 @@ async function executeAgentTool(
             existingCharacterTags: brief.existingCharacterTags,
             existingCharacterNaturalLanguage: brief.existingCharacterNaturalLanguage,
             existingNegativeTags: brief.existingNegativeTags,
+            existingCompanionCharacters: brief.existingCompanionCharacters,
             existingDesign: brief.existingDesign,
             requiredPresets: brief.requiredPresets.map(p => ({
               id: p.id,
               key: p.key,
               label: p.label,
+              existingBasePrompt: p.existingBasePrompt,
               existingPrompt: p.existingPrompt,
               existingFraming: p.existingFraming,
               existingBackground: p.existingBackground,
               characterPosition: p.characterPosition,
+              useCharacterCoords: p.useCharacterCoords,
+              existingCharacters: p.existingCharacters,
               hasImage: p.hasImage,
             })),
             availableModules: brief.availableModules,
@@ -1137,6 +1147,7 @@ async function executeAgentTool(
             characterTags: p.characterTags,
             characterNaturalLanguage: p.characterNaturalLanguage,
             negativeTags: p.negativeTags,
+            companionCharacters: p.companionCharacters ?? [],
             design: p.design,
             references: p.references.map(r => {
               const asset = studio.store.get<Asset>('assets', r.assetId);
@@ -1152,7 +1163,7 @@ async function executeAgentTool(
                 height: asset?.height ?? null,
               };
             }),
-            presets: p.presets.map(s => ({ id: s.id, key: s.key, label: s.label, enabled: s.enabled, detachCharacterDesign: Boolean(s.detachCharacterDesign), characterPosition: s.characterPosition ?? null, hasImage: !!s.resultAssetId, resultAssetId: s.resultAssetId ?? null, framing: s.framing ?? '', background: s.background ?? '', prompt: s.prompt })),
+            presets: p.presets.map(s => ({ id: s.id, key: s.key, label: s.label, enabled: s.enabled, detachCharacterDesign: Boolean(s.detachCharacterDesign), basePrompt: s.basePrompt ?? '', characterPosition: s.characterPosition ?? null, useCharacterCoords: s.useCharacterCoords ?? null, characters: s.characters ?? [], hasImage: !!s.resultAssetId, resultAssetId: s.resultAssetId ?? null, framing: s.framing ?? '', background: s.background ?? '', prompt: s.prompt })),
           },
         };
       }

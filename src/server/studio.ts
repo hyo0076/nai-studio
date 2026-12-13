@@ -4,7 +4,7 @@ import path from 'node:path';
 import AdmZip from 'adm-zip';
 import sharp from 'sharp';
 import { Store, id, now } from './store.js';
-import { EMOTIONS, type Project, type ProjectFolder, type ProjectSnapshot, type SnapshotSource, type Preset, type Settings, type Asset, type Job, type Reference, type ExportOptions, type Account, type StylePreset, type GuideModule } from '../shared/types.js';
+import { EMOTIONS, type CharacterPosition, type CharacterPromptEntry, type CompanionCharacter, type PresetCharacterSlot, type Project, type ProjectFolder, type ProjectSnapshot, type SnapshotSource, type Preset, type Settings, type Asset, type Job, type Reference, type ExportOptions, type Account, type StylePreset, type GuideModule } from '../shared/types.js';
 import { settingsSchema, projectCreateSchema, projectPatchSchema, presetSchema, batchSchema, uiBatchSchema, addReferencesFromAssetsSchema, manageReferencesSchema, exportSchema, agentPlanSchema, renamePresetsSchema, setPresetSeedSchema, updateStylePromptsSchema, folderStyleSchema, readModuleSchema, checkpointSchema, rollbackProjectSchema, rollbackFolderSchema, validateAgentTags, folderSchema, folderIdSchema, moveProjectsSchema } from './validation.js';
 import { BUILTIN_DANBOORU_OFFLINE_MODULE_ID, BUILTIN_E621_FURRY_MODULE_ID, BUILTIN_WORKFLOW_MODULE_ID } from './design-workflow.js';
 import { fetchSubscription, generateImage, NovelAIError, isFreeEligible } from './novelai.js';
@@ -16,7 +16,13 @@ import { findSiblingPoseConflicts } from './pose-policy.js';
 
 export class StudioError extends Error { constructor(message: string, readonly status = 400) { super(message); } }
 export const joinPrompt = (...parts: string[]) => parts.filter(p => p.length > 0).join(', ');
-export function composePrompt(settings: Settings, project: Project, preset: Preset) {
+export function composePrompt(
+  settings: Settings,
+  project: Project,
+  preset: Preset,
+  resolveProject?: (projectId: string) => Project | undefined,
+) {
+  const isV5 = settings.model.startsWith('v5');
   const framing = preset.framing?.trim() ?? '';
   const background = settings.background === 'transparent'
     ? 'transparent background'
@@ -26,22 +32,124 @@ export function composePrompt(settings: Settings, project: Project, preset: Pres
         ? (preset.background?.trim() ?? '')
         : 'white background';
   const detached = Boolean(preset.detachCharacterDesign);
+
+  const presetSlots = preset.characters ?? [];
+  const slotByCompanionId = new Map<string, PresetCharacterSlot>();
+  const extraOnlySlots: PresetCharacterSlot[] = [];
+  for (const slot of presetSlots) {
+    if (slot.companionId) slotByCompanionId.set(slot.companionId, slot);
+    else if (slot.enabled !== false) extraOnlySlots.push(slot);
+  }
+
+  const resolvedExtraChars: Array<{ label: string; prompt: string; uc: string; position?: CharacterPosition | null }> = [];
+  const resolveExtra = (
+    label: string,
+    companion: CompanionCharacter | undefined,
+    slot: PresetCharacterSlot | undefined,
+  ) => {
+    const linkedId = slot?.linkedProjectId ?? companion?.linkedProjectId ?? null;
+    const linkedProj = linkedId && resolveProject ? resolveProject(linkedId) : undefined;
+    const tags = joinPrompt(
+      linkedProj?.characterTags ?? '',
+      companion?.characterTags ?? '',
+      slot?.prompt ?? '',
+    );
+    const descs = isV5
+      ? [
+          linkedProj?.characterNaturalLanguage ?? '',
+          companion?.characterNaturalLanguage ?? '',
+          slot?.naturalLanguage ?? '',
+        ].filter(part => part.trim().length > 0)
+      : [];
+    const charPrompt = descs.length ? [tags, ...descs].filter(part => part.length > 0).join('\n\n') : tags;
+    const charUc = joinPrompt(
+      linkedProj?.negativeTags ?? '',
+      companion?.negativeTags ?? '',
+      slot?.negativePrompt ?? '',
+    );
+    if (!charPrompt.trim()) return;
+    resolvedExtraChars.push({
+      label,
+      prompt: charPrompt,
+      uc: charUc,
+      position: slot?.position ?? null,
+    });
+  };
+
+  for (const comp of project.companionCharacters ?? []) {
+    const override = slotByCompanionId.get(comp.id);
+    if (override?.enabled === false) continue;
+    resolveExtra(override?.name || comp.name, comp, override);
+  }
+  for (const slot of extraOnlySlots) {
+    resolveExtra(slot.name || '캐릭터', undefined, slot);
+  }
+  const extraChars = resolvedExtraChars.slice(0, 5);
+
+  const char1Tags = joinPrompt(detached ? '' : project.characterTags, preset.prompt);
+  const char1Descriptions = isV5
+    ? [detached ? '' : (project.characterNaturalLanguage ?? ''), preset.naturalLanguage ?? ''].filter(part => part.trim().length > 0)
+    : [];
+  const char1Prompt = char1Descriptions.length
+    ? [char1Tags, ...char1Descriptions].filter(part => part.length > 0).join('\n\n')
+    : char1Tags;
+  const char1Uc = joinPrompt(detached ? '' : project.negativeTags, preset.negativePrompt);
+
+  if (extraChars.length > 0) {
+    const basePrompt = joinPrompt(
+      settings.stylePrompt,
+      settings.qualityPrompt,
+      settings.addQualityTags ? 'best quality, amazing quality, very aesthetic' : '',
+      preset.basePrompt?.trim() ?? '',
+      framing,
+      background,
+      settings.suffixPrompt,
+    );
+    const baseNegativePrompt = settings.negativePrompt;
+    const hasExplicitCoord = Boolean(preset.characterPosition || extraChars.some(c => c.position));
+    const useCoords = preset.useCharacterCoords !== undefined ? preset.useCharacterCoords : hasExplicitCoord;
+    const characterPrompts: CharacterPromptEntry[] = [
+      ...(char1Prompt.trim() ? [{
+        prompt: char1Prompt,
+        uc: char1Uc,
+        center: preset.characterPosition ? { x: preset.characterPosition.x, y: preset.characterPosition.y } : { x: 0.5, y: 0.5 },
+      }] : []),
+      ...extraChars.map(c => ({
+        prompt: c.prompt,
+        uc: c.uc,
+        center: c.position ? { x: c.position.x, y: c.position.y } : { x: 0.5, y: 0.5 },
+      })),
+    ];
+    const displayPrompt = [
+      basePrompt ? `[Base] ${basePrompt}` : '',
+      ...characterPrompts.map((entry, idx) => `[Char ${idx + 1}] ${entry.prompt}`),
+    ].filter(Boolean).join('\n');
+    const displayNegative = [
+      baseNegativePrompt ? `[Base UC] ${baseNegativePrompt}` : '',
+      ...characterPrompts.map((entry, idx) => entry.uc ? `[Char ${idx + 1} UC] ${entry.uc}` : ''),
+    ].filter(Boolean).join('\n') || baseNegativePrompt;
+    return {
+      prompt: displayPrompt,
+      negativePrompt: displayNegative,
+      basePrompt,
+      baseNegativePrompt,
+      useCoords,
+      characterPrompts,
+    };
+  }
+
   const tags = joinPrompt(settings.stylePrompt, settings.qualityPrompt, settings.addQualityTags ? 'best quality, amazing quality, very aesthetic' : '', detached ? '' : project.characterTags, preset.prompt, framing, background);
-  const descriptions = settings.model.startsWith('v5') ? [detached ? '' : (project.characterNaturalLanguage ?? ''), preset.naturalLanguage ?? ''].filter(part => part.trim().length > 0) : [];
-  const prompt = descriptions.length ? [tags, ...descriptions, settings.suffixPrompt].filter(part => part.length > 0).join('\n\n') : joinPrompt(tags, settings.suffixPrompt);
+  const prompt = char1Descriptions.length ? [tags, ...char1Descriptions, settings.suffixPrompt].filter(part => part.length > 0).join('\n\n') : joinPrompt(tags, settings.suffixPrompt);
   const negativePrompt = joinPrompt(settings.negativePrompt, detached ? '' : project.negativeTags, preset.negativePrompt);
   if (preset.characterPosition) {
-    const basePrompt = joinPrompt(settings.stylePrompt, settings.qualityPrompt, settings.addQualityTags ? 'best quality, amazing quality, very aesthetic' : '', framing, background, settings.suffixPrompt);
-    const charTags = joinPrompt(detached ? '' : project.characterTags, preset.prompt);
-    const charPrompt = descriptions.length ? [charTags, ...descriptions].filter(part => part.length > 0).join('\n\n') : charTags;
-    const charUc = joinPrompt(detached ? '' : project.negativeTags, preset.negativePrompt);
+    const basePrompt = joinPrompt(settings.stylePrompt, settings.qualityPrompt, settings.addQualityTags ? 'best quality, amazing quality, very aesthetic' : '', preset.basePrompt?.trim() ?? '', framing, background, settings.suffixPrompt);
     return {
       prompt,
       negativePrompt,
       basePrompt,
       baseNegativePrompt: settings.negativePrompt,
       useCoords: true,
-      characterPrompts: [{ prompt: charPrompt, uc: charUc, center: { x: preset.characterPosition.x, y: preset.characterPosition.y } }],
+      characterPrompts: [{ prompt: char1Prompt, uc: char1Uc, center: { x: preset.characterPosition.x, y: preset.characterPosition.y } }],
     };
   }
   return { prompt, negativePrompt };
@@ -271,6 +379,7 @@ export class Studio {
       characterNaturalLanguage: snap.project.characterNaturalLanguage ?? '',
       negativeTags: snap.project.negativeTags,
       design: snap.project.design ? structuredClone(snap.project.design) : undefined,
+      companionCharacters: snap.project.companionCharacters ? structuredClone(snap.project.companionCharacters) : undefined,
       stylePresetId,
       references,
       presets: restoredPresets,
@@ -342,11 +451,60 @@ export class Studio {
       return { ok: true as const, restored: targets.length, skipped: scoped.length - targets.length, backupBatchId };
     });
   }
+  private normalizeCompanions(list?: Array<Omit<CompanionCharacter, 'id'> & { id?: string }>): CompanionCharacter[] | undefined {
+    if (!list) return undefined;
+    return list.map(item => {
+      if (item.linkedProjectId) this.project(item.linkedProjectId);
+      return {
+        id: item.id?.trim() || id(),
+        name: item.name,
+        ...(item.linkedProjectId !== undefined ? { linkedProjectId: item.linkedProjectId } : {}),
+        ...(item.characterTags !== undefined ? { characterTags: item.characterTags } : {}),
+        ...(item.characterNaturalLanguage !== undefined ? { characterNaturalLanguage: item.characterNaturalLanguage } : {}),
+        ...(item.negativeTags !== undefined ? { negativeTags: item.negativeTags } : {}),
+      };
+    });
+  }
+  private normalizePresetCharacters(list?: Array<Omit<PresetCharacterSlot, 'id'> & { id?: string }>): PresetCharacterSlot[] | undefined {
+    if (!list) return undefined;
+    return list.map(item => {
+      if (item.linkedProjectId) this.project(item.linkedProjectId);
+      return {
+        id: item.id?.trim() || id(),
+        ...(item.companionId !== undefined ? { companionId: item.companionId } : {}),
+        ...(item.linkedProjectId !== undefined ? { linkedProjectId: item.linkedProjectId } : {}),
+        ...(item.name !== undefined ? { name: item.name } : {}),
+        ...(item.enabled !== undefined ? { enabled: item.enabled } : {}),
+        prompt: item.prompt,
+        ...(item.naturalLanguage !== undefined ? { naturalLanguage: item.naturalLanguage } : {}),
+        ...(item.negativePrompt !== undefined ? { negativePrompt: item.negativePrompt } : {}),
+        ...(item.position !== undefined ? { position: item.position } : {}),
+      };
+    });
+  }
   createProject(input: unknown): Project {
     const data = projectCreateSchema.parse(input);
     const folder = data.folderId ? this.folder(data.folderId) : null;
     const inheritedStyle = folder?.stylePresetId && this.store.get<StylePreset>('styles', folder.stylePresetId) ? folder.stylePresetId : null;
-    const p: Project = { id: id(), name: data.name, exportName: data.exportName ?? data.name, folderId: data.folderId ?? null, stylePresetId: inheritedStyle, sheet: data.sheet ?? '', characterTags: data.characterTags ?? '', characterNaturalLanguage: data.characterNaturalLanguage ?? '', negativeTags: data.negativeTags ?? '', presets: EMOTIONS.map(([key,label]) => makePreset(key,label,'')), references: [], revision: 1, createdAt: now(), updatedAt: now() };
+    const companions = this.normalizeCompanions(data.companionCharacters);
+    const includeDefaults = data.includeDefaultPresets !== false;
+    const p: Project = {
+      id: id(),
+      name: data.name,
+      exportName: data.exportName ?? data.name,
+      folderId: data.folderId ?? null,
+      stylePresetId: inheritedStyle,
+      sheet: data.sheet ?? '',
+      characterTags: data.characterTags ?? '',
+      characterNaturalLanguage: data.characterNaturalLanguage ?? '',
+      negativeTags: data.negativeTags ?? '',
+      ...(companions?.length ? { companionCharacters: companions } : {}),
+      presets: includeDefaults ? EMOTIONS.map(([key,label]) => makePreset(key,label,'')) : [],
+      references: [],
+      revision: 1,
+      createdAt: now(),
+      updatedAt: now(),
+    };
     return this.store.put('projects', p);
   }
   updateProject(projectId: string, input: unknown) {
@@ -356,8 +514,9 @@ export class Studio {
       if (!style) throw new StudioError('선택한 화풍 프리셋을 찾을 수 없습니다.', 404);
     }
     if (data.references) for (const ref of data.references) { const a = this.store.get<Asset>('assets', ref.assetId); if (!a || a.projectId !== projectId) throw new StudioError('이 캐릭터에 등록한 이미지로 레퍼런스를 선택하세요.'); }
+    const companionCharacters = data.companionCharacters !== undefined ? this.normalizeCompanions(data.companionCharacters) : undefined;
     this.recordSnapshot(p, 'manual', '캐릭터 수정 전');
-    return this.store.put('projects', { ...p, ...data, revision: p.revision + 1, updatedAt: now() });
+    return this.store.put('projects', { ...p, ...data, ...(companionCharacters !== undefined ? { companionCharacters } : {}), revision: p.revision + 1, updatedAt: now() });
   }
   async addReferencesFromAssets(projectId: string, input: unknown) {
     const data = addReferencesFromAssetsSchema.parse(input);
@@ -623,16 +782,18 @@ export class Studio {
     this.store.deleteProjectSnapshots(projectId);
   }
   addPreset(projectId: string, input: unknown) {
-    const data = presetSchema.parse(input), p = this.project(projectId);
+    const { characters: rawChars, ...data } = presetSchema.parse(input), p = this.project(projectId);
     if (p.presets.some(x => x.key === data.key)) throw new StudioError('이미 존재하는 감정 키입니다.');
-    const preset = { ...makePreset(data.key,data.label,data.prompt), ...data };
+    const characters = rawChars !== undefined ? this.normalizePresetCharacters(rawChars) : undefined;
+    const preset: Preset = { ...makePreset(data.key,data.label,data.prompt), ...data, ...(characters !== undefined ? { characters } : {}) };
     p.presets.push(preset); p.updatedAt = now(); this.store.put('projects', p); return preset;
   }
   updatePreset(projectId: string, presetId: string, input: unknown) {
-    const data = presetSchema.partial().parse(input), p = this.project(projectId), preset = this.preset(p, presetId);
+    const { characters: rawChars, ...data } = presetSchema.partial().parse(input), p = this.project(projectId), preset = this.preset(p, presetId);
     if (data.key && p.presets.some(x => x.id !== presetId && x.key === data.key)) throw new StudioError('이미 존재하는 감정 키입니다.');
+    const characters = rawChars !== undefined ? this.normalizePresetCharacters(rawChars) : undefined;
     this.recordSnapshot(p, 'manual', `프리셋 ‘${preset.label}’ 수정 전`);
-    Object.assign(preset, data, { revision: preset.revision + 1 }); p.updatedAt = now(); this.store.put('projects', p); return preset;
+    Object.assign(preset, data, ...(characters !== undefined ? [{ characters }] : []), { revision: preset.revision + 1 }); p.updatedAt = now(); this.store.put('projects', p); return preset;
   }
   deletePreset(projectId: string, presetId: string) {
     const p = this.project(projectId), preset = this.preset(p,presetId);
@@ -682,16 +843,33 @@ export class Studio {
     const keys = new Set<string>();
     const allowBackground = settings.background === 'ai';
     const allowPosition = Boolean(settings.allowAiCharacterPosition);
+    const normalizedCompanions = plan.companionCharacters !== undefined ? this.normalizeCompanions(plan.companionCharacters) : undefined;
+    if (plan.companionCharacters) {
+      for (const comp of plan.companionCharacters) {
+        validateAgentTags(comp.characterTags ?? '');
+        validateAgentTags(comp.characterNaturalLanguage ?? '');
+        validateAgentTags(comp.negativeTags ?? '');
+      }
+    }
     for (const preset of plan.presets) {
       if (keys.has(preset.key)) throw new StudioError('계획에 감정 키가 중복되어 있습니다.');
       keys.add(preset.key);
       if (!allowBackground && preset.background?.trim()) throw new StudioError(`${preset.key}: 현재 배경 설정이 ‘AI 지정’이 아니므로 프리셋별 배경 태그를 작성할 수 없습니다.`);
       if (!allowPosition && preset.characterPosition !== undefined && preset.characterPosition !== null) throw new StudioError(`${preset.key}: 현재 설정에서 ‘AI에게 인물 위치 조절 위임’이 꺼져 있으므로 characterPosition을 지정할 수 없습니다.`);
+      if (!allowPosition && (preset.useCharacterCoords === true || (preset.characters ?? []).some(c => c.position !== undefined && c.position !== null))) {
+        throw new StudioError(`${preset.key}: 현재 설정에서 ‘AI에게 인물 위치 조절 위임’이 꺼져 있으므로 캐릭터 위치 좌표(position / useCharacterCoords)를 지정할 수 없습니다.`);
+      }
+      validateAgentTags(preset.basePrompt ?? '', { allowBackground });
       validateAgentTags(preset.prompt, { allowBackground });
       validateAgentTags(preset.framing ?? '', { allowBackground });
       validateAgentTags(preset.background ?? '', { allowBackground });
       validateAgentTags(preset.negativePrompt ?? '', { allowBackground });
       validateAgentTags(preset.naturalLanguage ?? '', { allowBackground });
+      for (const slot of preset.characters ?? []) {
+        validateAgentTags(slot.prompt, { allowBackground });
+        validateAgentTags(slot.naturalLanguage ?? '', { allowBackground });
+        validateAgentTags(slot.negativePrompt ?? '', { allowBackground });
+      }
       if (preset.width !== undefined || preset.height !== undefined) {
         const w = preset.width ?? settings.width, h = preset.height ?? settings.height;
         if (w * h > 4194304) throw new StudioError(`${preset.key}: 이미지 크기는 최대 4 메가픽셀입니다.`);
@@ -724,6 +902,7 @@ export class Studio {
       }
       if (plan.negativeTags !== undefined) project.negativeTags = plan.negativeTags;
       if (plan.exportName !== undefined) project.exportName = plan.exportName;
+      if (normalizedCompanions !== undefined) project.companionCharacters = normalizedCompanions;
       const matchedExistingIds = new Set<string>();
       const plannedTargets = plan.presets.map(spec => {
         let existing: Preset | undefined;
@@ -743,9 +922,10 @@ export class Studio {
         return { spec, existing };
       });
       for (const { spec, existing } of plannedTargets) {
-        const { presetId: _presetId, previousKey: _previousKey, ...patch } = spec;
-        if (existing) Object.assign(existing, patch, { seed: existing.seed ?? null, naturalLanguage: patch.naturalLanguage ?? '', revision: existing.revision + 1 });
-        else project.presets.push({ ...makePreset(patch.key, patch.label, patch.prompt), ...patch, naturalLanguage: patch.naturalLanguage ?? '' });
+        const { presetId: _presetId, previousKey: _previousKey, characters: rawChars, ...patch } = spec;
+        const normalizedChars = rawChars !== undefined ? this.normalizePresetCharacters(rawChars) : undefined;
+        if (existing) Object.assign(existing, patch, ...(normalizedChars !== undefined ? [{ characters: normalizedChars }] : []), { seed: existing.seed ?? null, naturalLanguage: patch.naturalLanguage ?? '', revision: existing.revision + 1 });
+        else project.presets.push({ ...makePreset(patch.key, patch.label, patch.prompt), ...patch, ...(normalizedChars !== undefined ? { characters: normalizedChars } : {}), naturalLanguage: patch.naturalLanguage ?? '' });
       }
       const finalKeys = new Set<string>();
       for (const preset of project.presets) {
@@ -879,7 +1059,7 @@ export class Studio {
     this.store.transaction(() => { for (const { p,preset,refs,projectSettings } of candidates) {
       if (data.force && preset.suppressed) { preset.suppressed = false; this.store.put('projects',p); }
       const jobSettings: Settings = { ...resolveSettings(projectSettings, preset), ...(refs.length > 0 && data.confirmReferenceAnlas ? { allowAnlas: true } : {}) };
-      this.store.put<Job>('jobs',{ id: id(), batchId, projectId:p.id,presetId:preset.id,projectName:p.name,presetLabel:preset.label,status:'queued',createdAt:now(),projectRevision:p.revision,presetRevision:preset.revision,settings:jobSettings,...composePrompt(jobSettings,p,preset),references:refs.map(r=>({...r})),seed:preset.seed ?? projectSettings.seed ?? randomInt(0,4294967296) });
+      this.store.put<Job>('jobs',{ id: id(), batchId, projectId:p.id,presetId:preset.id,projectName:p.name,presetLabel:preset.label,status:'queued',createdAt:now(),projectRevision:p.revision,presetRevision:preset.revision,settings:jobSettings,...composePrompt(jobSettings,p,preset,pid=>this.store.get<Project>('projects',pid)),references:refs.map(r=>({...r})),seed:preset.seed ?? projectSettings.seed ?? randomInt(0,4294967296) });
     } this.store.paused = false; });
     return { batchId, queued: candidates.length };
   }
@@ -1073,7 +1253,7 @@ export class Studio {
       for(const s of result.styles)styles.push(this.store.put('styles',{...s,id:id()}));
       return prepared.map(({spec,data,keyMap,presets})=>{
         const p=this.createProject(data);
-        if(presets?.length)p.presets=presets.map(item=>({...makePreset(item.key,item.label,item.prompt),...item}));
+        if(presets?.length)p.presets=presets.map(({characters:rawChars,...item})=>({...makePreset(item.key,item.label,item.prompt),...item,...(rawChars!==undefined?{characters:this.normalizePresetCharacters(rawChars)}:{})}));
         p.source=spec.source??filename;p.importWarnings=result.warnings;this.store.put('projects',p);
         return {p,spec,keyMap};
       });

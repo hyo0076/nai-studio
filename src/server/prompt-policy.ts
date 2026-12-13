@@ -5,7 +5,17 @@ type PromptPlan = {
   targetModel: Model;
   design?: CharacterDesignInput;
   negativeTags?: string;
-  presets: { key: string; prompt: string; framing?: string; background?: string; naturalLanguage?: string; negativePrompt?: string }[];
+  companionCharacters?: { name: string; characterTags?: string; characterNaturalLanguage?: string; negativeTags?: string }[];
+  presets: {
+    key: string;
+    prompt: string;
+    basePrompt?: string;
+    framing?: string;
+    background?: string;
+    naturalLanguage?: string;
+    negativePrompt?: string;
+    characters?: { prompt: string; naturalLanguage?: string; negativePrompt?: string }[];
+  }[];
 };
 export interface PromptIssue { field: string; severity: 'error' | 'review'; message: string }
 
@@ -55,18 +65,33 @@ export function inspectPromptPlan(plan: PromptPlan, settings: Settings): PromptI
     issues.push(...naturalLanguageIssues(plan.design.naturalLanguage ?? '', 'design.naturalLanguage'));
   }
   issues.push(...tagIssues(plan.negativeTags ?? '', 'negativeTags'));
+  for (const [idx, comp] of (plan.companionCharacters ?? []).entries()) {
+    issues.push(
+      ...tagIssues(comp.characterTags ?? '', `companionCharacters[${idx}].characterTags`),
+      ...naturalLanguageIssues(comp.characterNaturalLanguage ?? '', `companionCharacters[${idx}].characterNaturalLanguage`),
+      ...tagIssues(comp.negativeTags ?? '', `companionCharacters[${idx}].negativeTags`),
+    );
+  }
   for (const preset of plan.presets) {
     const field = `presets.${preset.key}`;
     if (!allowBackground && preset.background?.trim()) {
       issues.push({ field: `${field}.background`, severity: 'error', message: '현재 배경 설정이 ‘AI 지정’이 아니므로 프리셋별 배경 태그를 작성할 수 없습니다.' });
     }
     issues.push(
+      ...tagIssues(preset.basePrompt ?? '', `${field}.basePrompt`, allowBackground),
       ...tagIssues(preset.prompt, `${field}.prompt`, allowBackground),
       ...tagIssues(preset.framing ?? '', `${field}.framing`, allowBackground),
       ...tagIssues(preset.background ?? '', `${field}.background`, allowBackground),
       ...tagIssues(preset.negativePrompt ?? '', `${field}.negativePrompt`, allowBackground),
       ...naturalLanguageIssues(preset.naturalLanguage ?? '', `${field}.naturalLanguage`, allowBackground),
     );
+    for (const [cIdx, slot] of (preset.characters ?? []).entries()) {
+      issues.push(
+        ...tagIssues(slot.prompt, `${field}.characters[${cIdx}].prompt`, allowBackground),
+        ...naturalLanguageIssues(slot.naturalLanguage ?? '', `${field}.characters[${cIdx}].naturalLanguage`, allowBackground),
+        ...tagIssues(slot.negativePrompt ?? '', `${field}.characters[${cIdx}].negativePrompt`, allowBackground),
+      );
+    }
     const positive = bareTags(`${commonTags}, ${preset.prompt}`);
     const negative = bareTags(`${plan.negativeTags ?? ''}, ${preset.negativePrompt ?? ''}`);
     for (const tag of positive) if (negative.has(tag)) issues.push({ field, severity: 'review', message: `“${tag}”가 캐릭터의 긍정·부정 지시에 동시에 있어요. 의도한 표현인지 확인하세요.` });

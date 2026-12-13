@@ -170,7 +170,7 @@ test('HTTP MCP creates scoped characters, saves complete plans, and preserves us
   f.studio.saveSettings({ model: 'v5-full', stylePrompt: '  locked artist  ', qualityPrompt: '{{quality}}', framing: 'cowboy_shot' });
   const locked = structuredClone(f.store.settings);
   const folder = await f.tool<ProjectFolder>('create_folder', { name: 'HTTP 테스트 폴더' });
-  const project = await f.tool<Project>('create_character', { name: '테스트 인물', exportName: 'Test Character', sheet: '분홍 단발머리의 차분한 성인 여성.', folderId: folder.id });
+  const project = await f.tool<Project>('create_character', { name: '테스트 인물', exportName: 'Test Character', sheet: '분홍 단발머리의 차분한 성인 여성.', folderId: folder.id, includeDefaultPresets: true });
   const listed = await f.tool<Array<{ id: string }>>('list_characters', { folderId: folder.id });
   assert.deepEqual(listed.map(p => p.id), [project.id]);
   assert.deepEqual(await f.tool('list_characters', { folderId: null }), []);
