@@ -9,6 +9,7 @@ import { inlineToolSchema, mcpFolderId } from './mcp-schema.js';
 import { agentPlanSchema, batchSchema, exportSchema, folderListSchema, folderSchema, manageReferencesSchema, moveProjectsSchema, projectCreateSchema, readModuleSchema, renamePresetsSchema, setPresetSeedSchema, updateStylePromptsSchema, validateAgentTags } from './validation.js';
 import { lookupPromptTags, tagLookupSchema } from './tag-lookup.js';
 import { inspectPromptPlan } from './prompt-policy.js';
+import { resolveFolderPoseGuardMode } from './pose-policy.js';
 import { renderRisuPresetMessages, type RisuStructuredMessage } from './risup.js';
 
 const serviceTierSchema = z.enum(['auto', 'flex']);
@@ -834,7 +835,8 @@ function buildCompactBriefForAgent(studio: Studio, project: Project) {
         allowAnlas: settings.allowAnlas,
         allowAiStyleEdit: settings.allowAiStyleEdit,
         allowAiCharacterPosition: Boolean(settings.allowAiCharacterPosition),
-        preventDuplicateFolderPresetPoses: Boolean(settings.preventDuplicateFolderPresetPoses),
+        preventDuplicateFolderPresetPoses: resolveFolderPoseGuardMode(settings) !== 'off',
+        folderPoseGuardMode: resolveFolderPoseGuardMode(settings),
       },
       sheet: brief.sheet,
       existingCharacterTags: brief.existingCharacterTags,
@@ -870,7 +872,7 @@ ${DESIGN_WORKFLOW}
 - Background mode: ${settings.background}${settings.background === 'custom' ? ` (${settings.backgroundPrompt ?? ''})` : ''}
 - Recommended size: ${settings.width}x${settings.height} · Allow Anlas: ${settings.allowAnlas}
 - AI Style Edit Allowed: ${settings.allowAiStyleEdit}
-- Folder Outfit Pose-Uniqueness Mode: ${settings.preventDuplicateFolderPresetPoses ? 'ON (same-folder same-preset duplicate poses are strictly forbidden and rejected by server)' : 'OFF'}
+- Folder Outfit Pose-Uniqueness Mode: ${resolveFolderPoseGuardMode(settings) === 'strict' ? 'TIER 2 STRICT (same-folder same-preset duplicate pose tags are strictly rejected by server)' : resolveFolderPoseGuardMode(settings) === 'moderate' ? 'TIER 1 MODERATE (same-folder same-preset >= 60% instruction overlap is rejected by server)' : 'OFF'}
 - Currently open folder: ${activeFolder ? `${activeFolder.name} (folderId: ${activeFolder.id})` : '미분류 (unfiled)'}
 - Currently selected character: ${activeProjectSummary}
 - Enabled (ON) guide modules: ${enabledModules.length ? enabledModules.map(m => `${m.name} (${m.id}): ${m.description}`).join(' | ') : '없음'}
@@ -1034,7 +1036,8 @@ async function executeAgentTool(
             height: settings.height,
             allowAnlas: settings.allowAnlas,
             allowAiCharacterPosition: Boolean(settings.allowAiCharacterPosition),
-            preventDuplicateFolderPresetPoses: Boolean(settings.preventDuplicateFolderPresetPoses),
+            preventDuplicateFolderPresetPoses: resolveFolderPoseGuardMode(settings) !== 'off',
+            folderPoseGuardMode: resolveFolderPoseGuardMode(settings),
             ...(brief.siblingPresetPoses ? { siblingPresetPoses: brief.siblingPresetPoses } : {}),
             sheet: brief.sheet,
             existingCharacterTags: brief.existingCharacterTags,
@@ -1358,11 +1361,12 @@ export class LlmAgentManager {
     const uniqueIds = [...new Set(targetIds)];
     const targets = uniqueIds.map(pid => studio.project(pid));
 
-    const forceSequential = input.mode === 'folder' && Boolean(studio.store.settings.preventDuplicateFolderPresetPoses);
+    const poseGuardMode = resolveFolderPoseGuardMode(studio.store.settings);
+    const forceSequential = input.mode === 'folder' && poseGuardMode !== 'off';
     const concurrency = forceSequential ? 1 : (input.mode === 'folder' ? Math.min(input.concurrency ?? 2, 4) : 1);
     const initialSteps: LlmRunStep[] = [
       { at: now(), kind: 'info', summary: `${profile.name} (${profile.model})로 ${targets.length}명 작업을 시작했어요.` },
-      ...(forceSequential && targets.length > 1 ? [{ at: now(), kind: 'info' as const, summary: '폴더 내 복장별 포즈 중복 금지 모드가 켜져 있어 앞 복장의 포즈를 확인하며 1개씩 순차 설계해요.' }] : []),
+      ...(forceSequential && targets.length > 1 ? [{ at: now(), kind: 'info' as const, summary: `폴더 내 복장별 포즈 중복 금지(${poseGuardMode === 'moderate' ? '1단계 · 60% 제한' : '2단계 · 강력'}) 모드가 켜져 있어 앞 복장의 포즈를 확인하며 1개씩 순차 설계해요.` }] : []),
     ];
     const state: LlmRunState = {
       id: runId,
@@ -1649,7 +1653,7 @@ export class LlmAgentManager {
     const apiKey = studio.store.llmApiKey(profile.id);
 
     const abort = new AbortController();
-    const forceSequential = existing.mode === 'folder' && Boolean(studio.store.settings.preventDuplicateFolderPresetPoses);
+    const forceSequential = existing.mode === 'folder' && resolveFolderPoseGuardMode(studio.store.settings) !== 'off';
     const state: LlmRunState = {
       ...existing,
       concurrency: forceSequential ? 1 : existing.concurrency,

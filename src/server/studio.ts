@@ -12,7 +12,7 @@ import { parseImport } from './imports.js';
 import { createExport } from './exports.js';
 import { compileCharacterTags, designSourceFingerprint, designStatus, IDENTITY_PARTS, promptContextFingerprint, sourceSheetHash } from './design.js';
 import { validatePromptPlan } from './prompt-policy.js';
-import { findSiblingPoseConflicts } from './pose-policy.js';
+import { findSiblingPoseConflicts, resolveFolderPoseGuardMode } from './pose-policy.js';
 
 export class StudioError extends Error { constructor(message: string, readonly status = 400) { super(message); } }
 export const joinPrompt = (...parts: string[]) => parts.filter(p => p.length > 0).join(', ');
@@ -230,6 +230,7 @@ export class Studio {
       allowAiStyleEdit: base.allowAiStyleEdit,
       allowAiCharacterPosition: base.allowAiCharacterPosition,
       preventDuplicateFolderPresetPoses: base.preventDuplicateFolderPresetPoses,
+      folderPoseGuardMode: base.folderPoseGuardMode,
       allowMcpAgentCall: base.allowMcpAgentCall,
       stylePrompt: style.stylePrompt,
       qualityPrompt: style.qualityPrompt,
@@ -820,8 +821,23 @@ export class Studio {
       return { ok: true as const, deleted: targets.length };
     });
   }
-  saveSettings(input: unknown) { const settings = settingsSchema.parse({ ...this.store.settings, ...settingsSchema.partial().parse(input) }); if (settings.width * settings.height > 4194304) throw new StudioError('이미지 크기는 최대 4 메가픽셀입니다.'); this.store.setMeta('settings', settings); return settings; }
-  applyStyle(styleId: string) { const s = this.store.get<StylePreset>('styles',styleId); if (!s) throw new StudioError('그림체 프리셋을 찾을 수 없습니다.',404); const cur = this.store.settings; return this.saveSettings({ ...(s.generation ?? {}), allowAiStyleEdit: cur.allowAiStyleEdit, allowAiCharacterPosition: cur.allowAiCharacterPosition, preventDuplicateFolderPresetPoses: cur.preventDuplicateFolderPresetPoses, allowMcpAgentCall: cur.allowMcpAgentCall, stylePrompt: s.stylePrompt, qualityPrompt: s.qualityPrompt, suffixPrompt: s.suffixPrompt, negativePrompt: s.negativePrompt }); }
+  saveSettings(input: unknown) {
+    const patch = settingsSchema.partial().parse(input);
+    const merged = { ...this.store.settings, ...patch };
+    if (patch.folderPoseGuardMode !== undefined) {
+      merged.preventDuplicateFolderPresetPoses = patch.folderPoseGuardMode !== 'off';
+    } else if (patch.preventDuplicateFolderPresetPoses !== undefined) {
+      merged.folderPoseGuardMode = patch.preventDuplicateFolderPresetPoses ? 'strict' : 'off';
+    } else {
+      merged.folderPoseGuardMode = resolveFolderPoseGuardMode(merged);
+      merged.preventDuplicateFolderPresetPoses = merged.folderPoseGuardMode !== 'off';
+    }
+    const settings = settingsSchema.parse(merged);
+    if (settings.width * settings.height > 4194304) throw new StudioError('이미지 크기는 최대 4 메가픽셀입니다.');
+    this.store.setMeta('settings', settings);
+    return settings;
+  }
+  applyStyle(styleId: string) { const s = this.store.get<StylePreset>('styles',styleId); if (!s) throw new StudioError('그림체 프리셋을 찾을 수 없습니다.',404); const cur = this.store.settings; return this.saveSettings({ ...(s.generation ?? {}), allowAiStyleEdit: cur.allowAiStyleEdit, allowAiCharacterPosition: cur.allowAiCharacterPosition, preventDuplicateFolderPresetPoses: cur.preventDuplicateFolderPresetPoses, folderPoseGuardMode: resolveFolderPoseGuardMode(cur), allowMcpAgentCall: cur.allowMcpAgentCall, stylePrompt: s.stylePrompt, qualityPrompt: s.qualityPrompt, suffixPrompt: s.suffixPrompt, negativePrompt: s.negativePrompt }); }
   saveAgentPlan(input: unknown) {
     const plan = agentPlanSchema.parse(input);
     const initialProject = this.project(plan.projectId);
@@ -882,11 +898,12 @@ export class Studio {
       if (project.revision !== plan.sourceRevision || currentSourceFp !== plan.sourceFingerprint) {
         throw new StudioError(`설계 중 시트나 프리셋이 수정되었습니다. 최신 캐릭터 설계 자료를 다시 읽고 반영하세요. (현재 sourceRevision=${project.revision}, sourceFingerprint=${currentSourceFp})`, 409);
       }
-      if (settings.preventDuplicateFolderPresetPoses && project.folderId) {
-        const poseConflicts = findSiblingPoseConflicts(project, plan.presets, this.folderSiblings(project));
+      const poseGuardMode = resolveFolderPoseGuardMode(settings);
+      if (poseGuardMode !== 'off' && project.folderId) {
+        const poseConflicts = findSiblingPoseConflicts(project, plan.presets, this.folderSiblings(project), poseGuardMode);
         if (poseConflicts.length) {
           throw new StudioError(
-            `같은 폴더 내 다른 복장과 동일한 프리셋 포즈가 감지되어 저장이 차단되었습니다. 아래 프리셋의 포즈·손동작·몸 각도를 다른 복장과 겹치지 않게 수정해 다시 제출하세요:\n${poseConflicts.map(c => `- ${c.message}`).join('\n')}`,
+            `같은 폴더 내 다른 복장과 동일한 프리셋 포즈가 감지되어 저장이 차단되었습니다 (${poseGuardMode === 'moderate' ? '1단계 · 60% 일치 제한' : '2단계 · 강력'}). 아래 프리셋의 포즈·손동작·구도를 다른 복장과 겹치지 않게 수정해 다시 제출하세요:\n${poseConflicts.map(c => `- ${c.message}`).join('\n')}`,
             400,
           );
         }

@@ -257,3 +257,63 @@ test('folder batch AI run forces sequential concurrency=1 and shares previous ou
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });
+
+test('folderPoseGuardMode moderate (Tier 1: 60% overlap) allows 1 shared pose tag when overall prompt differs, but rejects >=60% overlap', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-pose-tier1-'));
+  const store = new Store(dir, randomBytes(32));
+  const studio = new Studio(store, { startWorker: false });
+  try {
+    studio.saveSettings({ folderPoseGuardMode: 'moderate' });
+    assert.equal(store.settings.folderPoseGuardMode, 'moderate');
+    assert.equal(store.settings.preventDuplicateFolderPresetPoses, true);
+
+    const folder = studio.createFolder({ name: '1단계 테스트 폴더' });
+    const o1 = studio.createProject({ name: '교복', folderId: folder.id, sheet: '소녀.' });
+    const o2 = studio.createProject({ name: '사복', folderId: folder.id, sheet: '소녀.' });
+
+    const plan1 = makePresetOverrides(o1, studio.resolveProjectSettings(o1), {
+      happy: { prompt: 'smile, head tilt, hand on cheek, open mouth, blush', framing: 'upper body' },
+    });
+    studio.saveAgentPlan(plan1);
+
+    const brief = await runAutomation(studio, 'get_design_brief', { projectId: o2.id }) as { instructions: string };
+    assert.ok(brief.instructions.includes('TIER 1 MODERATE'));
+
+    // 1. Overlapping >= 60% of tags (5 of 7 union = 71%) -> rejected in Tier 1
+    const highOverlapConflicts = findSiblingPoseConflicts(o2, [
+      { key: 'happy', prompt: 'smile, head tilt, hand on cheek, open mouth, wink', framing: 'upper body', enabled: true },
+    ], [studio.project(o1.id)], 'moderate');
+    assert.equal(highOverlapConflicts.length, 1);
+    assert.equal(highOverlapConflicts[0]!.reason, 'prompt_similarity');
+
+    // 2. Sharing ONLY 1 pose tag ('head tilt') while overall prompt differs (<60%) -> allowed in Tier 1, blocked in Tier 2!
+    const lightOverlapInput = [
+      { key: 'happy', prompt: 'grin, head tilt, peace sign, leaning forward, wink', framing: 'cowboy shot', enabled: true },
+    ];
+    assert.equal(findSiblingPoseConflicts(o2, lightOverlapInput, [studio.project(o1.id)], 'moderate').length, 0);
+    assert.equal(findSiblingPoseConflicts(o2, lightOverlapInput, [studio.project(o1.id)], 'strict').length, 1);
+
+    // 3. V5 natural language >= 60% overlap -> rejected in Tier 1
+    const v5Sib = {
+      ...studio.project(o1.id),
+      presets: [{
+        ...studio.project(o1.id).presets[0]!,
+        key: 'happy',
+        prompt: 'smile, hand on cheek',
+        naturalLanguage: 'Tilting chin upward cheerfully resting elbow upon wooden cafe railing',
+      }],
+    };
+    const v5Dup = findSiblingPoseConflicts(o2, [{
+      key: 'happy',
+      prompt: 'grin, peace sign, leaning forward',
+      framing: 'full body',
+      naturalLanguage: 'Tilting chin upward happily resting elbow upon wooden cafe railing',
+      enabled: true,
+    }], [v5Sib], 'moderate');
+    assert.equal(v5Dup.length, 1);
+    assert.equal(v5Dup[0]!.reason, 'natural_language');
+  } finally {
+    store.close();
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});

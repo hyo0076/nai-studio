@@ -1,4 +1,11 @@
-import type { Preset, Project } from '../shared/types.js';
+import type { FolderPoseGuardMode, Preset, Project, Settings } from '../shared/types.js';
+
+export function resolveFolderPoseGuardMode(settings: Pick<Settings, 'folderPoseGuardMode' | 'preventDuplicateFolderPresetPoses'>): FolderPoseGuardMode {
+  if (settings.folderPoseGuardMode === 'off' || settings.folderPoseGuardMode === 'moderate' || settings.folderPoseGuardMode === 'strict') {
+    return settings.folderPoseGuardMode;
+  }
+  return settings.preventDuplicateFolderPresetPoses ? 'strict' : 'off';
+}
 
 export interface PresetPoseInput {
   key: string;
@@ -218,6 +225,7 @@ export function findSiblingPoseConflicts(
   project: Project,
   planPresets: PresetPoseInput[],
   siblings: Project[],
+  mode: Exclude<FolderPoseGuardMode, 'off'> = 'strict',
 ): SiblingPoseConflict[] {
   if (!project.folderId || !siblings.length) return [];
 
@@ -242,6 +250,39 @@ export function findSiblingPoseConflicts(
     const nlWords = naturalLanguageWords(submitted.naturalLanguage);
 
     for (const { sibling, preset: sibPreset, sig: sibSig } of peers) {
+      if (mode === 'moderate') {
+        // Tier 1 (Moderate): reject when prompt+framing tag instruction or V5 natural language is >= 60% identical
+        const promptJaccard = jaccardSimilarity(sig.allContentTags, sibSig.allContentTags);
+        if (sig.allContentTags.size > 0 && (sig.normalizedPrompt === sibSig.normalizedPrompt || promptJaccard >= 0.6)) {
+          conflicts.push({
+            presetKey: submitted.key,
+            siblingProjectId: sibling.id,
+            siblingName: sibling.name,
+            reason: 'prompt_similarity',
+            overlappingTags: setIntersection(sig.allContentTags, sibSig.allContentTags),
+            message: `프리셋 ‘${submitted.key}’: 같은 폴더의 ‘${sibling.name}’과 프리셋 지침이 ${Math.round(promptJaccard * 100)}% 일치합니다 (1단계 기준 60% 이상 반려). 포즈·구도·연출을 더 다르게 작성하세요.`,
+          });
+          break;
+        }
+        if (nlWords.size >= 5) {
+          const sibNlWords = naturalLanguageWords(sibPreset.naturalLanguage);
+          const nlJaccard = sibNlWords.size >= 5 ? jaccardSimilarity(nlWords, sibNlWords) : 0;
+          if (nlJaccard >= 0.6) {
+            conflicts.push({
+              presetKey: submitted.key,
+              siblingProjectId: sibling.id,
+              siblingName: sibling.name,
+              reason: 'natural_language',
+              overlappingTags: [],
+              message: `프리셋 ‘${submitted.key}’: 같은 폴더의 ‘${sibling.name}’과 V5 자연어 지침이 ${Math.round(nlJaccard * 100)}% 일치합니다 (1단계 기준 60% 이상 반려). 다른 동작과 구도로 새로 작성하세요.`,
+            });
+            break;
+          }
+        }
+        continue;
+      }
+
+      // Tier 2 (Strict): reject on any shared distinctive pose tag, bare unvaried stance, high prompt overlap, or V5 copy
       // 1. Overlapping distinctive pose / gesture / camera-angle tags
       const sharedPoses = setIntersection(sig.distinctivePoseTags, sibSig.distinctivePoseTags);
       if (sharedPoses.length > 0) {
