@@ -23,7 +23,7 @@ export const RELEASE_CHANGELOG: ReleaseEntry[] = [
     items: [
       {
         title: '내장 AI 에이전트 SSE 스트리밍 응답 (ON / OFF 토글)',
-        summary: 'OpenRouter·OpenAI·Google Gemini·Vertex AI·Anthropic Claude 전 프로바이더에서 SSE 스트리밍으로 응답을 받을 수 있어요. 긴 추론 모델이나 Flex 모드, 대용량 프리셋 설계 중 keep-alive 신호로 연결이 유지되어 5분 타임아웃(aborted due to timeout)이 뜨지 않아요.',
+        summary: 'OpenRouter·OpenAI·Google Gemini·Vertex AI·Anthropic Claude 전 프로바이더에서 SSE 스트리밍으로 응답을 받을 수 있어요. 긴 추론 모델·Flex 모드에서도 keep-alive로 연결을 유지하고, OpenRouter reasoning_details 멀티턴 보존·실시간 진행 상태 표시(추론 중/도구 작성 중 글자 수)·대량 프리셋 20~25개 자동 분할 저장 지침으로 타임아웃을 방지해요.',
         howToUse: '기본으로 ON 상태예요. 평소처럼 AI 에이전트를 쓰시면 되고, 스트리밍을 지원하지 않는 특수 프록시나 구형 로컬 서버를 쓸 때만 OFF(일반)로 전환하세요.',
         whereToFind: '프로필 기본값: [설정 → 내장 AI API → 프로필 추가/수정 → 스트리밍 응답 사용] / 즉시 전환: [AI 에이전트 → 세부 설정 → 스트리밍 ON/OFF]',
         aiSupport: '내장 AI 에이전트(자유 대화·폴더 일괄 실행)에서 OpenAI 호환·Gemini·Vertex·Anthropic 모두 자동 지원하며, 응답이 일반 JSON으로 와도 자동으로 호환 처리해요.',

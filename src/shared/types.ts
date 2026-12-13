@@ -167,6 +167,7 @@ export interface LlmRunState {
   usage: { inputTokens: number; outputTokens: number; totalTokens: number };
   messages?: LlmChatMessage[];
   steps: LlmRunStep[];
+  liveStatus?: string;
   reply: string;
   error?: string;
 }

@@ -1349,6 +1349,8 @@ test('Built-in AI agent supports toggleable SSE streaming across OpenAI/OpenRout
 
     let openRouterCalls = 0;
     let sawStreamOptionsFallback = false;
+    let sawReasoningDetailsEcho = false;
+    let sawBatchingRuleInSystem = false;
     let sawNonStreamingCall = false;
     let geminiCalls = 0;
     let claudeCalls = 0;
@@ -1376,9 +1378,15 @@ test('Built-in AI agent supports toggleable SSE streaming across OpenAI/OpenRout
         if (openRouterCalls === 2) {
           assert.equal('stream_options' in body, false, 'Retry after 400 must omit stream_options');
           sawStreamOptionsFallback = true;
+          const msgs = (body.messages ?? []) as Array<{ role?: string; content?: string }>;
+          if (msgs[0]?.role === 'system' && String(msgs[0].content ?? '').includes('LARGE PRESET BATCHING')) {
+            sawBatchingRuleInSystem = true;
+          }
           return makeSseResponse([
             ': OPENROUTER PROCESSING\n\n',
-            'data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_stream_1","type":"function","function":{"name":"create_folder","arguments":""}}]}}]}\n\n',
+            'data: {"choices":[{"index":0,"delta":{"role":"assistant","reasoning_details":[{"type":"reasoning.text","index":0,"text":"폴더를 "}]}}]}\n\n',
+            'data: {"choices":[{"index":0,"delta":{"reasoning_details":[{"type":"reasoning.text","index":0,"text":"만들자"},{"type":"reasoning.encrypted","id":"rs_1","data":"enc_sig_xyz"}]}}]}\n\n',
+            'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_stream_1","type":"function","function":{"name":"create_folder","arguments":""}}]}}]}\n\n',
             ': OPENROUTER PROCESSING\n\n',
             'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\\"name\\":\\"스트림"}}]}}]}\n\n',
             'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":" 폴더\\"}"}}]},"finish_reason":"tool_calls"}]}\n\n',
@@ -1386,7 +1394,16 @@ test('Built-in AI agent supports toggleable SSE streaming across OpenAI/OpenRout
             'data: [DONE]\n\n',
           ]);
         }
-        // Final streamed text answer
+        // Final streamed text answer: verify OpenRouter reasoning_details were merged & preserved on assistant turn!
+        const turn2Msgs = (body.messages ?? []) as Array<{ role?: string; reasoning_details?: Array<Record<string, unknown>> }>;
+        const prevAssistant = turn2Msgs.find(m => m.role === 'assistant');
+        if (
+          Array.isArray(prevAssistant?.reasoning_details) &&
+          prevAssistant.reasoning_details.some(r => r.type === 'reasoning.text' && r.text === '폴더를 만들자') &&
+          prevAssistant.reasoning_details.some(r => r.type === 'reasoning.encrypted' && r.data === 'enc_sig_xyz')
+        ) {
+          sawReasoningDetailsEcho = true;
+        }
         return makeSseResponse([
           ': OPENROUTER PROCESSING\n\n',
           'data: {"choices":[{"index":0,"delta":{"content":"스트리밍으로 "}}]}\n\n',
@@ -1448,6 +1465,9 @@ test('Built-in AI agent supports toggleable SSE streaming across OpenAI/OpenRout
     const orDone = await waitForRunDone(baseUrl, orRun.id);
     assert.equal(orDone.status, 'completed');
     assert.equal(sawStreamOptionsFallback, true);
+    assert.equal(sawBatchingRuleInSystem, true, 'System prompt must include LARGE PRESET BATCHING rule');
+    assert.equal(sawReasoningDetailsEcho, true, 'OpenRouter reasoning_details must be merged and preserved across tool turns');
+    assert.equal(orDone.liveStatus, undefined, 'liveStatus must be cleared when run finishes');
     assert.ok(studio.listFolders().some(f => f.name === '스트림 폴더'));
     assert.equal(orDone.reply, '스트리밍으로 폴더를 만들었어요!');
     assert.equal(orDone.usage.totalTokens, 355);

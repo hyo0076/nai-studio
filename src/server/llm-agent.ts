@@ -444,6 +444,61 @@ function isEventStreamResponse(res: Response): boolean {
   return ct.includes('text/event-stream');
 }
 
+function formatElapsedShort(startedAtMs: number): string {
+  const sec = Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000));
+  if (sec < 60) return `${sec}초`;
+  const min = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return `${min}분 ${String(rem).padStart(2, '0')}초`;
+}
+
+function mergeOpenRouterReasoningDetails(
+  target: Array<Record<string, unknown>>,
+  incoming: Array<Record<string, unknown>>,
+): number {
+  let addedChars = 0;
+  for (const raw of incoming) {
+    if (!raw || typeof raw !== 'object') continue;
+    const item = raw;
+    const type = typeof item.type === 'string' ? item.type : '';
+    const idx = typeof item.index === 'number' ? item.index : undefined;
+    const itemId = typeof item.id === 'string' && item.id ? item.id : undefined;
+
+    let match: Record<string, unknown> | undefined;
+    if (idx !== undefined) {
+      match = target.find(t => t.index === idx && (!type || t.type === type) && (!itemId || !t.id || t.id === itemId));
+    } else if (itemId) {
+      match = target.find(t => t.id === itemId && (!type || t.type === type));
+    } else if (type && type !== 'reasoning.encrypted') {
+      const last = target[target.length - 1];
+      if (last && last.type === type && last.index === undefined && !last.id) match = last;
+    }
+
+    if (match) {
+      if (typeof item.text === 'string') {
+        match.text = `${typeof match.text === 'string' ? match.text : ''}${item.text}`;
+        addedChars += item.text.length;
+      }
+      if (typeof item.summary === 'string') {
+        match.summary = `${typeof match.summary === 'string' ? match.summary : ''}${item.summary}`;
+        addedChars += item.summary.length;
+      }
+      if (typeof item.data === 'string') {
+        match.data = `${typeof match.data === 'string' ? match.data : ''}${item.data}`;
+      }
+      for (const [k, v] of Object.entries(item)) {
+        if (k === 'text' || k === 'summary' || k === 'data' || v === undefined) continue;
+        match[k] = v;
+      }
+    } else {
+      if (typeof item.text === 'string') addedChars += item.text.length;
+      if (typeof item.summary === 'string') addedChars += item.summary.length;
+      target.push({ ...item });
+    }
+  }
+  return addedChars;
+}
+
 /**
  * Reads an SSE response stream while resetting an idle timeout on EVERY received network chunk
  * (including keep-alive comments like `: OPENROUTER PROCESSING`), so long reasoning/outputs never
@@ -454,6 +509,7 @@ async function readSseStream(
   signal: AbortSignal,
   idleTimeoutMs: number,
   onEvent: (data: string, eventName: string) => void,
+  onComment?: (comment: string) => void,
 ): Promise<void> {
   if (!res.body) throw new Error('스트리밍 응답 본문이 비어 있습니다.');
   const reader = res.body.getReader();
@@ -465,7 +521,11 @@ async function readSseStream(
     let eventName = 'message';
     const dataLines: string[] = [];
     for (const line of lines) {
-      if (!line || line.startsWith(':')) continue;
+      if (!line) continue;
+      if (line.startsWith(':')) {
+        onComment?.(line.slice(1).trim());
+        continue;
+      }
       if (line.startsWith('event:')) {
         eventName = line.slice(6).trim() || 'message';
       } else if (line.startsWith('data:')) {
@@ -550,10 +610,21 @@ async function callProviderTurn(
   tools: ToolDef[],
   signal: AbortSignal,
   tuning: TurnTuningOptions = {},
+  onProgress?: (status: string) => void,
 ): Promise<ProviderTurnResult> {
   const useStreaming = tuning.streaming === true;
   const headerTimeoutMs = (useStreaming || tuning.serviceTier === 'flex') ? 300_000 : 240_000;
   const streamIdleTimeoutMs = 300_000;
+  const turnStartedAt = Date.now();
+  let lastProgressAt = 0;
+  const reportProgress = (status: string, force = false) => {
+    if (!onProgress) return;
+    const nowMs = Date.now();
+    if (!force && nowMs - lastProgressAt < 350) return;
+    lastProgressAt = nowMs;
+    onProgress(status);
+  };
+  reportProgress(useStreaming ? '서버 응답 대기 중… (스트리밍 연결)' : '서버 응답 대기 중… (일반 모드)', true);
   // For streaming, apply timeout ONLY to initial headers (so active streams aren't killed after 5 min);
   // for non-streaming, keep timeout across full response body.
   const fetchSignal = useStreaming
@@ -658,76 +729,143 @@ async function callProviderTurn(
 
     if (useStreaming && isEventStreamResponse(res)) {
       const textParts: string[] = [];
+      const reasoningParts: string[] = [];
+      const reasoningContentParts: string[] = [];
+      const reasoningDetails: Array<Record<string, unknown>> = [];
       let finishReason: string | undefined;
       let inputTokens = 0;
       let outputTokens = 0;
       let totalTokens = 0;
+      let textChars = 0;
+      let reasoningChars = 0;
+      let toolArgChars = 0;
+      let lastToolName = '';
       const toolMap = new Map<number, { id: string; type: 'function'; function: { name: string; arguments: string } }>();
       let sawChunk = false;
 
-      await readSseStream(res, signal, streamIdleTimeoutMs, rawData => {
-        const trimmed = rawData.trim();
-        if (!trimmed || trimmed === '[DONE]') return;
-        let chunk: {
-          error?: { message?: string; code?: number };
-          choices?: Array<{
-            finish_reason?: string | null;
-            delta?: {
-              content?: string | Array<{ text?: string }> | null;
-              tool_calls?: Array<{
-                index?: number;
-                id?: string;
-                type?: string;
-                function?: { name?: string; arguments?: string };
-              }>;
-            };
-          }>;
-          usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
-        };
-        try {
-          chunk = JSON.parse(trimmed) as typeof chunk;
-        } catch {
-          return;
-        }
-        sawChunk = true;
-        if (chunk.error?.message) {
-          throw new ProviderHttpError(typeof chunk.error.code === 'number' ? chunk.error.code : 500, `API 오류: ${sanitizeMessage(chunk.error.message, apiKey)}`);
-        }
-        if (chunk.usage) {
-          if (typeof chunk.usage.prompt_tokens === 'number') inputTokens = chunk.usage.prompt_tokens;
-          if (typeof chunk.usage.completion_tokens === 'number') outputTokens = chunk.usage.completion_tokens;
-          totalTokens = typeof chunk.usage.total_tokens === 'number' ? chunk.usage.total_tokens : (inputTokens + outputTokens);
-        }
-        const choice = chunk.choices?.[0];
-        if (!choice) return;
-        if (choice.finish_reason) finishReason = choice.finish_reason;
-        const delta = choice.delta;
-        if (!delta) return;
-        if (typeof delta.content === 'string') {
-          textParts.push(delta.content);
-        } else if (Array.isArray(delta.content)) {
-          for (const part of delta.content) if (part?.text) textParts.push(part.text);
-        }
-        if (Array.isArray(delta.tool_calls)) {
-          for (const tc of delta.tool_calls) {
-            const idx = typeof tc.index === 'number'
-              ? tc.index
-              : (tc.id ? toolMap.size : Math.max(0, toolMap.size - 1));
-            const existing = toolMap.get(idx) ?? {
-              id: tc.id || `call_${idx}_${Date.now()}`,
-              type: 'function' as const,
-              function: { name: '', arguments: '' },
-            };
-            if (tc.id) existing.id = tc.id;
-            if (tc.function?.name) existing.function.name += tc.function.name;
-            if (tc.function?.arguments) existing.function.arguments += tc.function.arguments;
-            toolMap.set(idx, existing);
+      reportProgress(`스트리밍 수신 시작… (${formatElapsedShort(turnStartedAt)})`, true);
+
+      await readSseStream(
+        res,
+        signal,
+        streamIdleTimeoutMs,
+        rawData => {
+          const trimmed = rawData.trim();
+          if (!trimmed || trimmed === '[DONE]') return;
+          let chunk: {
+            error?: { message?: string; code?: number };
+            choices?: Array<{
+              finish_reason?: string | null;
+              delta?: {
+                content?: string | Array<{ text?: string }> | null;
+                reasoning?: string | null;
+                reasoning_content?: string | null;
+                reasoning_details?: Array<Record<string, unknown>>;
+                tool_calls?: Array<{
+                  index?: number;
+                  id?: string;
+                  type?: string;
+                  function?: { name?: string; arguments?: string };
+                }>;
+              };
+            }>;
+            usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+          };
+          try {
+            chunk = JSON.parse(trimmed) as typeof chunk;
+          } catch {
+            return;
           }
-        }
-      });
+          sawChunk = true;
+          if (chunk.error?.message) {
+            throw new ProviderHttpError(typeof chunk.error.code === 'number' ? chunk.error.code : 500, `API 오류: ${sanitizeMessage(chunk.error.message, apiKey)}`);
+          }
+          if (chunk.usage) {
+            if (typeof chunk.usage.prompt_tokens === 'number') inputTokens = chunk.usage.prompt_tokens;
+            if (typeof chunk.usage.completion_tokens === 'number') outputTokens = chunk.usage.completion_tokens;
+            totalTokens = typeof chunk.usage.total_tokens === 'number' ? chunk.usage.total_tokens : (inputTokens + outputTokens);
+          }
+          const choice = chunk.choices?.[0];
+          if (!choice) return;
+          if (choice.finish_reason) finishReason = choice.finish_reason;
+          const delta = choice.delta;
+          if (!delta) return;
+
+          if (Array.isArray(delta.reasoning_details) && delta.reasoning_details.length > 0) {
+            reasoningChars += mergeOpenRouterReasoningDetails(reasoningDetails, delta.reasoning_details);
+          }
+          if (typeof delta.reasoning === 'string' && delta.reasoning) {
+            reasoningParts.push(delta.reasoning);
+            reasoningChars += delta.reasoning.length;
+          }
+          if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
+            reasoningContentParts.push(delta.reasoning_content);
+            reasoningChars += delta.reasoning_content.length;
+          }
+
+          if (typeof delta.content === 'string' && delta.content) {
+            textParts.push(delta.content);
+            textChars += delta.content.length;
+          } else if (Array.isArray(delta.content)) {
+            for (const part of delta.content) {
+              if (part?.text) {
+                textParts.push(part.text);
+                textChars += part.text.length;
+              }
+            }
+          }
+          if (Array.isArray(delta.tool_calls)) {
+            for (const tc of delta.tool_calls) {
+              const idx = typeof tc.index === 'number'
+                ? tc.index
+                : (tc.id ? toolMap.size : Math.max(0, toolMap.size - 1));
+              const existing = toolMap.get(idx) ?? {
+                id: tc.id || `call_${idx}_${Date.now()}`,
+                type: 'function' as const,
+                function: { name: '', arguments: '' },
+              };
+              if (tc.id) existing.id = tc.id;
+              if (tc.function?.name) {
+                existing.function.name += tc.function.name;
+                lastToolName = existing.function.name;
+              }
+              if (tc.function?.arguments) {
+                existing.function.arguments += tc.function.arguments;
+                toolArgChars += tc.function.arguments.length;
+              }
+              toolMap.set(idx, existing);
+            }
+          }
+
+          const elapsed = formatElapsedShort(turnStartedAt);
+          if (toolMap.size > 0) {
+            const extra = toolMap.size > 1 ? ` 외 ${toolMap.size - 1}건` : '';
+            reportProgress(`도구 작성 중: ${lastToolName || '호출 준비'}${extra} (${toolArgChars.toLocaleString()}자 · ${elapsed})`);
+          } else if (textChars > 0) {
+            reportProgress(`답변 작성 중… (${textChars.toLocaleString()}자 · ${elapsed})`);
+          } else if (reasoningChars > 0 || reasoningDetails.length > 0) {
+            reportProgress(`모델 추론 중… (${reasoningChars > 0 ? `${reasoningChars.toLocaleString()}자 · ` : ''}${elapsed})`);
+          }
+        },
+        () => {
+          const elapsed = formatElapsedShort(turnStartedAt);
+          if (toolMap.size > 0) {
+            const extra = toolMap.size > 1 ? ` 외 ${toolMap.size - 1}건` : '';
+            reportProgress(`도구 작성 중: ${lastToolName || '호출 준비'}${extra} (${toolArgChars.toLocaleString()}자 · ${elapsed})`);
+          } else if (textChars > 0) {
+            reportProgress(`답변 작성 중… (${textChars.toLocaleString()}자 · ${elapsed})`);
+          } else if (reasoningChars > 0) {
+            reportProgress(`모델 추론 중… (${reasoningChars.toLocaleString()}자 · ${elapsed})`);
+          } else {
+            reportProgress(`모델 추론·처리 중… (연결 유지 · ${elapsed})`);
+          }
+        },
+      );
 
       if (!sawChunk) throw new Error('API 스트리밍 응답이 비어 있습니다.');
       const text = textParts.join('');
+      const reasoning = reasoningParts.join('');
+      const reasoningContent = reasoningContentParts.join('');
       const assembledRawToolCalls = [...toolMap.entries()]
         .sort((a, b) => a[0] - b[0])
         .map(([, v]) => v)
@@ -742,12 +880,29 @@ async function callProviderTurn(
         toolCalls,
         finishReason,
         usage: { inputTokens, outputTokens, totalTokens: totalTokens || (inputTokens + outputTokens) },
-        rawAssistantMessage: { role: 'assistant', content: text || null, ...(assembledRawToolCalls.length ? { tool_calls: assembledRawToolCalls } : {}) },
+        rawAssistantMessage: {
+          role: 'assistant',
+          content: text || null,
+          ...(assembledRawToolCalls.length ? { tool_calls: assembledRawToolCalls } : {}),
+          ...(reasoningDetails.length ? { reasoning_details: reasoningDetails } : {}),
+          ...(reasoning ? { reasoning } : {}),
+          ...(reasoningContent ? { reasoning_content: reasoningContent } : {}),
+        },
       };
     }
 
     const json = await res.json() as {
-      choices?: Array<{ finish_reason?: string; message?: { role?: string; content?: string | Array<{ text?: string }>; tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }> } }>;
+      choices?: Array<{
+        finish_reason?: string;
+        message?: {
+          role?: string;
+          content?: string | Array<{ text?: string }>;
+          reasoning?: string | null;
+          reasoning_content?: string | null;
+          reasoning_details?: Array<Record<string, unknown>>;
+          tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }>;
+        };
+      }>;
       usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
     };
     const choice = json.choices?.[0];
@@ -769,7 +924,14 @@ async function callProviderTurn(
       toolCalls,
       finishReason: choice?.finish_reason,
       usage: { inputTokens, outputTokens, totalTokens },
-      rawAssistantMessage: { role: 'assistant', content: text || null, ...(msg.tool_calls?.length ? { tool_calls: msg.tool_calls } : {}) },
+      rawAssistantMessage: {
+        role: 'assistant',
+        content: text || null,
+        ...(msg.tool_calls?.length ? { tool_calls: msg.tool_calls } : {}),
+        ...(Array.isArray(msg.reasoning_details) && msg.reasoning_details.length ? { reasoning_details: msg.reasoning_details } : {}),
+        ...(typeof msg.reasoning === 'string' && msg.reasoning ? { reasoning: msg.reasoning } : {}),
+        ...(typeof msg.reasoning_content === 'string' && msg.reasoning_content ? { reasoning_content: msg.reasoning_content } : {}),
+      },
     };
   }
 
@@ -891,38 +1053,67 @@ async function callProviderTurn(
       let inputTokens = 0;
       let outputTokens = 0;
       let totalTokens = 0;
+      let thoughtChars = 0;
+      let textChars = 0;
+      let fnCount = 0;
+      let lastFnName = '';
 
-      await readSseStream(res, signal, streamIdleTimeoutMs, rawData => {
-        const trimmed = rawData.trim();
-        if (!trimmed || trimmed === '[DONE]') return;
-        let chunk: GeminiPayload;
-        try { chunk = JSON.parse(trimmed) as GeminiPayload; } catch { return; }
-        if (chunk.usageMetadata) {
-          if (typeof chunk.usageMetadata.promptTokenCount === 'number') inputTokens = chunk.usageMetadata.promptTokenCount;
-          if (typeof chunk.usageMetadata.candidatesTokenCount === 'number') outputTokens = chunk.usageMetadata.candidatesTokenCount;
-          totalTokens = typeof chunk.usageMetadata.totalTokenCount === 'number' ? chunk.usageMetadata.totalTokenCount : (inputTokens + outputTokens);
-        }
-        const cand = chunk.candidates?.[0];
-        if (!cand) return;
-        if (cand.finishReason) finishReason = cand.finishReason;
-        for (const part of cand.content?.parts ?? []) {
-          const prev = parts[parts.length - 1];
-          if (
-            prev &&
-            typeof part.text === 'string' &&
-            typeof prev.text === 'string' &&
-            !part.functionCall &&
-            !prev.functionCall &&
-            Boolean(part.thought) === Boolean(prev.thought) &&
-            !part.thoughtSignature &&
-            !prev.thoughtSignature
-          ) {
-            prev.text += part.text;
-          } else {
-            parts.push({ ...part });
+      reportProgress(`스트리밍 수신 시작… (${formatElapsedShort(turnStartedAt)})`, true);
+
+      await readSseStream(
+        res,
+        signal,
+        streamIdleTimeoutMs,
+        rawData => {
+          const trimmed = rawData.trim();
+          if (!trimmed || trimmed === '[DONE]') return;
+          let chunk: GeminiPayload;
+          try { chunk = JSON.parse(trimmed) as GeminiPayload; } catch { return; }
+          if (chunk.usageMetadata) {
+            if (typeof chunk.usageMetadata.promptTokenCount === 'number') inputTokens = chunk.usageMetadata.promptTokenCount;
+            if (typeof chunk.usageMetadata.candidatesTokenCount === 'number') outputTokens = chunk.usageMetadata.candidatesTokenCount;
+            totalTokens = typeof chunk.usageMetadata.totalTokenCount === 'number' ? chunk.usageMetadata.totalTokenCount : (inputTokens + outputTokens);
           }
-        }
-      });
+          const cand = chunk.candidates?.[0];
+          if (!cand) return;
+          if (cand.finishReason) finishReason = cand.finishReason;
+          for (const part of cand.content?.parts ?? []) {
+            if (part.functionCall?.name) {
+              fnCount++;
+              lastFnName = part.functionCall.name;
+            } else if (typeof part.text === 'string') {
+              if (part.thought) thoughtChars += part.text.length;
+              else textChars += part.text.length;
+            }
+            const prev = parts[parts.length - 1];
+            if (
+              prev &&
+              typeof part.text === 'string' &&
+              typeof prev.text === 'string' &&
+              !part.functionCall &&
+              !prev.functionCall &&
+              Boolean(part.thought) === Boolean(prev.thought) &&
+              !part.thoughtSignature &&
+              !prev.thoughtSignature
+            ) {
+              prev.text += part.text;
+            } else {
+              parts.push({ ...part });
+            }
+          }
+          const elapsed = formatElapsedShort(turnStartedAt);
+          if (fnCount > 0) {
+            reportProgress(`도구 준비 완료: ${lastFnName}${fnCount > 1 ? ` 외 ${fnCount - 1}건` : ''} (${elapsed})`);
+          } else if (textChars > 0) {
+            reportProgress(`답변 작성 중… (${textChars.toLocaleString()}자 · ${elapsed})`);
+          } else if (thoughtChars > 0) {
+            reportProgress(`모델 추론 중… (${thoughtChars.toLocaleString()}자 · ${elapsed})`);
+          }
+        },
+        () => {
+          reportProgress(`모델 처리 중… (연결 유지 · ${formatElapsedShort(turnStartedAt)})`);
+        },
+      );
 
       if (!parts.length) {
         if (finishReason) throw new Error(`${isVertex ? 'Vertex AI' : 'Gemini'} API가 응답을 중단했습니다 (사유: ${finishReason}).`);
@@ -1033,49 +1224,80 @@ async function callProviderTurn(
     let stopReason: string | undefined;
     let inputTokens = 0;
     let outputTokens = 0;
+    let thinkingChars = 0;
+    let textChars = 0;
+    let toolArgChars = 0;
+    let lastToolName = '';
 
-    await readSseStream(res, signal, streamIdleTimeoutMs, rawData => {
-      const trimmed = rawData.trim();
-      if (!trimmed || trimmed === '[DONE]') return;
-      let ev: {
-        type?: string;
-        index?: number;
-        message?: { usage?: { input_tokens?: number; output_tokens?: number } };
-        content_block?: { type?: string; text?: string; thinking?: string; signature?: string; id?: string; name?: string; input?: Record<string, unknown> };
-        delta?: { type?: string; text?: string; thinking?: string; signature?: string; partial_json?: string; stop_reason?: string };
-        usage?: { output_tokens?: number };
-        error?: { message?: string };
-      };
-      try { ev = JSON.parse(trimmed) as typeof ev; } catch { return; }
-      if (ev.type === 'error' && ev.error?.message) {
-        throw new ProviderHttpError(500, `Anthropic API 오류: ${sanitizeMessage(ev.error.message, apiKey)}`);
-      }
-      if (ev.type === 'message_start' && ev.message?.usage) {
-        if (typeof ev.message.usage.input_tokens === 'number') inputTokens = ev.message.usage.input_tokens;
-        if (typeof ev.message.usage.output_tokens === 'number') outputTokens = ev.message.usage.output_tokens;
-      } else if (ev.type === 'content_block_start' && typeof ev.index === 'number' && ev.content_block?.type) {
-        blockMap.set(ev.index, {
-          type: ev.content_block.type,
-          ...(ev.content_block.text !== undefined ? { text: ev.content_block.text } : {}),
-          ...(ev.content_block.thinking !== undefined ? { thinking: ev.content_block.thinking } : {}),
-          ...(ev.content_block.signature !== undefined ? { signature: ev.content_block.signature } : {}),
-          ...(ev.content_block.id ? { id: ev.content_block.id } : {}),
-          ...(ev.content_block.name ? { name: ev.content_block.name } : {}),
-          ...(ev.content_block.type === 'tool_use' ? { inputJson: '' } : {}),
-          ...(ev.content_block.input ? { input: ev.content_block.input } : {}),
-        });
-      } else if (ev.type === 'content_block_delta' && typeof ev.index === 'number' && ev.delta) {
-        const blk = blockMap.get(ev.index);
-        if (!blk) return;
-        if (ev.delta.type === 'text_delta' && ev.delta.text) blk.text = (blk.text ?? '') + ev.delta.text;
-        else if (ev.delta.type === 'thinking_delta' && ev.delta.thinking) blk.thinking = (blk.thinking ?? '') + ev.delta.thinking;
-        else if (ev.delta.type === 'signature_delta' && ev.delta.signature) blk.signature = (blk.signature ?? '') + ev.delta.signature;
-        else if (ev.delta.type === 'input_json_delta' && ev.delta.partial_json) blk.inputJson = (blk.inputJson ?? '') + ev.delta.partial_json;
-      } else if (ev.type === 'message_delta') {
-        if (ev.delta?.stop_reason) stopReason = ev.delta.stop_reason;
-        if (typeof ev.usage?.output_tokens === 'number') outputTokens = ev.usage.output_tokens;
-      }
-    });
+    reportProgress(`스트리밍 수신 시작… (${formatElapsedShort(turnStartedAt)})`, true);
+
+    await readSseStream(
+      res,
+      signal,
+      streamIdleTimeoutMs,
+      rawData => {
+        const trimmed = rawData.trim();
+        if (!trimmed || trimmed === '[DONE]') return;
+        let ev: {
+          type?: string;
+          index?: number;
+          message?: { usage?: { input_tokens?: number; output_tokens?: number } };
+          content_block?: { type?: string; text?: string; thinking?: string; signature?: string; id?: string; name?: string; input?: Record<string, unknown> };
+          delta?: { type?: string; text?: string; thinking?: string; signature?: string; partial_json?: string; stop_reason?: string };
+          usage?: { output_tokens?: number };
+          error?: { message?: string };
+        };
+        try { ev = JSON.parse(trimmed) as typeof ev; } catch { return; }
+        if (ev.type === 'error' && ev.error?.message) {
+          throw new ProviderHttpError(500, `Anthropic API 오류: ${sanitizeMessage(ev.error.message, apiKey)}`);
+        }
+        if (ev.type === 'message_start' && ev.message?.usage) {
+          if (typeof ev.message.usage.input_tokens === 'number') inputTokens = ev.message.usage.input_tokens;
+          if (typeof ev.message.usage.output_tokens === 'number') outputTokens = ev.message.usage.output_tokens;
+        } else if (ev.type === 'content_block_start' && typeof ev.index === 'number' && ev.content_block?.type) {
+          if (ev.content_block.type === 'tool_use' && ev.content_block.name) lastToolName = ev.content_block.name;
+          blockMap.set(ev.index, {
+            type: ev.content_block.type,
+            ...(ev.content_block.text !== undefined ? { text: ev.content_block.text } : {}),
+            ...(ev.content_block.thinking !== undefined ? { thinking: ev.content_block.thinking } : {}),
+            ...(ev.content_block.signature !== undefined ? { signature: ev.content_block.signature } : {}),
+            ...(ev.content_block.id ? { id: ev.content_block.id } : {}),
+            ...(ev.content_block.name ? { name: ev.content_block.name } : {}),
+            ...(ev.content_block.type === 'tool_use' ? { inputJson: '' } : {}),
+            ...(ev.content_block.input ? { input: ev.content_block.input } : {}),
+          });
+        } else if (ev.type === 'content_block_delta' && typeof ev.index === 'number' && ev.delta) {
+          const blk = blockMap.get(ev.index);
+          if (!blk) return;
+          if (ev.delta.type === 'text_delta' && ev.delta.text) {
+            blk.text = (blk.text ?? '') + ev.delta.text;
+            textChars += ev.delta.text.length;
+          } else if (ev.delta.type === 'thinking_delta' && ev.delta.thinking) {
+            blk.thinking = (blk.thinking ?? '') + ev.delta.thinking;
+            thinkingChars += ev.delta.thinking.length;
+          } else if (ev.delta.type === 'signature_delta' && ev.delta.signature) {
+            blk.signature = (blk.signature ?? '') + ev.delta.signature;
+          } else if (ev.delta.type === 'input_json_delta' && ev.delta.partial_json) {
+            blk.inputJson = (blk.inputJson ?? '') + ev.delta.partial_json;
+            toolArgChars += ev.delta.partial_json.length;
+          }
+        } else if (ev.type === 'message_delta') {
+          if (ev.delta?.stop_reason) stopReason = ev.delta.stop_reason;
+          if (typeof ev.usage?.output_tokens === 'number') outputTokens = ev.usage.output_tokens;
+        }
+        const elapsed = formatElapsedShort(turnStartedAt);
+        if (lastToolName) {
+          reportProgress(`도구 작성 중: ${lastToolName} (${toolArgChars.toLocaleString()}자 · ${elapsed})`);
+        } else if (textChars > 0) {
+          reportProgress(`답변 작성 중… (${textChars.toLocaleString()}자 · ${elapsed})`);
+        } else if (thinkingChars > 0) {
+          reportProgress(`모델 추론 중… (${thinkingChars.toLocaleString()}자 · ${elapsed})`);
+        }
+      },
+      () => {
+        reportProgress(`모델 처리 중… (연결 유지 · ${formatElapsedShort(turnStartedAt)})`);
+      },
+    );
 
     type AssembledAnthropicBlock = {
       type: string;
@@ -1269,7 +1491,7 @@ function buildCompactBriefForAgent(studio: Studio, project: Project) {
   return {
     systemPrompt: prependTopSystemPrompt(
       studio,
-      `${brief.instructions}\n\n[Model Prompt Rules (${brief.targetModel})]\n- Mode: ${brief.promptPolicy.mode}\n- Tag rules: ${brief.promptPolicy.tagRules.join(' ')}\n- Natural language: ${JSON.stringify(brief.promptPolicy.naturalLanguage)}\n- Eyes: ${brief.promptPolicy.eyes.join(' ')}\n\nYou are running inside Nyoru Studio's fast built-in agent. The target character's complete brief is ALREADY provided in the user message — do NOT waste turns calling list_characters/get_design_brief unless the user asks about a different character. Call read_module only when requested or relevant, lookup_prompt_tags only for uncertain tags, and submit the full design in one apply_character_plan call. Reply concisely in Korean when done.`,
+      `${brief.instructions}\n\n[Model Prompt Rules (${brief.targetModel})]\n- Mode: ${brief.promptPolicy.mode}\n- Tag rules: ${brief.promptPolicy.tagRules.join(' ')}\n- Natural language: ${JSON.stringify(brief.promptPolicy.naturalLanguage)}\n- Eyes: ${brief.promptPolicy.eyes.join(' ')}\n\nYou are running inside Nyoru Studio's fast built-in agent. The target character's complete brief is ALREADY provided in the user message — do NOT waste turns calling list_characters/get_design_brief unless the user asks about a different character. Call read_module only when requested or relevant, lookup_prompt_tags only for uncertain tags. If there are 30 or fewer presets, submit the full design in one apply_character_plan call. LARGE PRESET BATCHING (CRITICAL): If creating/updating more than ~25–30 presets, NEVER cram all of them into one apply_character_plan call (huge single-turn JSON triggers upstream ~8 min API timeouts) — split them into sequential batches of 20–25 presets per apply_character_plan call (Batch 1: design + presets 1–25; Batch 2+: omit design and pass next 20–25 presets using the returned sourceRevision/sourceFingerprint). Reply concisely in Korean when done.`,
     ),
     compactBrief: {
       projectId: brief.projectId,
@@ -1332,7 +1554,12 @@ ${DESIGN_WORKFLOW}
 - Enabled (ON) guide modules: ${enabledModules.length ? enabledModules.map(m => `${m.name} (${m.id}): ${m.description}`).join(' | ') : '없음'}
 
 Always read get_design_brief before calling apply_character_plan for any character so sourceRevision/sourceFingerprint/promptContextFingerprint are fresh.
-IMPORTANT TOKEN EFFICIENCY: When designing multiple characters, process ONE character at a time (get_design_brief -> apply_character_plan) — NEVER call get_design_brief for many characters in a row before saving plans, or context tokens will snowball! For bulk folder design, the user can also use the "폴더 일괄 설계" tab where each character runs in an isolated minimal-token context. Reply clearly and concisely in Korean.`;
+IMPORTANT TOKEN EFFICIENCY & TIMEOUT PREVENTION:
+- When designing multiple characters, process ONE character at a time (get_design_brief -> apply_character_plan) — NEVER call get_design_brief for many characters in a row before saving plans, or context tokens will snowball! For bulk folder design, the user can also use the "폴더 일괄 설계" tab where each character runs in an isolated minimal-token context.
+- LARGE PRESET BATCHING (CRITICAL): NEVER generate more than ~25 presets in a single apply_character_plan call! Trying to output 50–250 presets in one tool call causes upstream API/OpenRouter timeouts (~8 min limit). Whenever creating or updating 30+ presets, ALWAYS split them into sequential batches of 20–25 presets per apply_character_plan call:
+  1) Batch 1: save character design + first 20–25 presets.
+  2) Batch 2+: omit design (already saved) and pass the next 20–25 presets directly using the sourceRevision/sourceFingerprint returned by the previous apply_character_plan call (no need to re-call get_design_brief between batches).
+  3) Continue 20–25 presets per call until every requested preset is saved, then give the final summary in Korean.`;
   return prependTopSystemPrompt(studio, body);
 }
 
@@ -1341,7 +1568,7 @@ function buildAgentTools(studio: Studio, allowQueueGeneration: boolean, mode: 'c
   const tools: ToolDef[] = [
     {
       name: 'apply_character_plan',
-      description: '캐릭터 디자인(최초 설계 시 필수, 이미 design이 있으면 생략 가능)과 요청된 프리셋(부분 수정·커스텀 프리셋 추가·불필요한 프리셋 비활성화 가능)을 저장. 멀티 캐릭터(NAI 캐릭터 1~6)는 companionCharacters와 presets[].basePrompt + presets[].characters[]로 분리 작성 가능(연결 캐릭터는 외형 프롬프트만 상속, 레퍼런스 자동 이동 없음). 기존 프리셋의 key를 이미지 유지한 채 바꾸려면 presets[].presetId 또는 presets[].previousKey를 함께 전달. 다른 의상·특수 장면 등 공통 외형과 충돌하는 프리셋은 presets[].detachCharacterDesign: true로 설정해 공통 캐릭터 디자인에서 분리 가능',
+      description: '캐릭터 디자인(최초 설계 시 필수, 이미 design이 있으면 생략 가능)과 요청된 프리셋(부분 수정·커스텀 프리셋 추가·불필요한 프리셋 비활성화 가능)을 저장. ★30개 이상 대량 프리셋을 만들 때는 타임아웃 방지를 위해 반드시 20~25개씩 나눠 여러 번 호출하세요(2회차부터는 design 생략 가능, 직전 반환된 sourceRevision/sourceFingerprint 그대로 사용). 멀티 캐릭터(NAI 캐릭터 1~6)는 companionCharacters와 presets[].basePrompt + presets[].characters[]로 분리 작성 가능(연결 캐릭터는 외형 프롬프트만 상속, 레퍼런스 자동 이동 없음). 기존 프리셋의 key를 이미지 유지한 채 바꾸려면 presets[].presetId 또는 presets[].previousKey를 함께 전달. 다른 의상·특수 장면 등 공통 외형과 충돌하는 프리셋은 presets[].detachCharacterDesign: true로 설정해 공통 캐릭터 디자인에서 분리 가능',
       parameters: inlineToolSchema(agentPlanSchema),
     },
     {
@@ -1715,6 +1942,7 @@ export class LlmAgentManager {
     entry.abort.abort();
     if (entry.state.status === 'running') {
       entry.state.status = 'cancelled';
+      entry.state.liveStatus = undefined;
       entry.state.completedAt = now();
       this.pushStep(entry.state, {
         kind: 'info',
@@ -2056,6 +2284,7 @@ export class LlmAgentManager {
         const anthropicResponses: unknown[] = [];
         for (const tc of res.toolCalls) {
           if (signal.aborted) throw new Error('작업이 중단되었습니다.');
+          state.liveStatus = `도구 실행 중: ${tc.name}`;
           this.pushStep(state, { kind: 'tool_call', tool: tc.name, summary: `${tc.name} 호출` });
           this.persist(studio, state);
           const result = await executeAgentTool(studio, tc.name, tc.args, state.allowQueueGeneration, turnCtx);
@@ -2099,6 +2328,7 @@ export class LlmAgentManager {
         this.pushStep(state, { kind: 'error', summary: state.error });
       }
     } finally {
+      state.liveStatus = undefined;
       state.completedAt = now();
       this.persist(studio, state);
     }
@@ -2185,9 +2415,11 @@ export class LlmAgentManager {
       }, 1000);
       heartbeat.unref?.();
       try {
+        const prefix = project ? `[${project.name}] ` : '';
         return await callProviderTurn(
           profile.provider, profile.baseUrl, profile.model, apiKey, systemPrompt, messages, tools, signal,
           extractTuning(profile),
+          live => { state.liveStatus = `${prefix}${live}`; },
         );
       } catch (error) {
         if (signal.aborted) throw error;
@@ -2213,10 +2445,12 @@ export class LlmAgentManager {
         if (retryIndex >= this.retryDelaysMs.length) throw error;
         delayMs = this.retryDelaysMs[retryIndex]!;
         retryIndex++;
+        const waitSec = Math.max(1, Math.round(delayMs / 1000));
+        state.liveStatus = `일시 오류 재시도 대기 중 (${retryIndex}/${this.retryDelaysMs.length} · ${waitSec}초 후)…`;
         this.pushStep(state, {
           kind: 'info',
           ...(project ? { projectId: project.id, projectName: project.name } : {}),
-          summary: `일시 오류·연결 복구 중 (${retryIndex}/${this.retryDelaysMs.length} · ${Math.max(1, Math.round(delayMs / 1000))}초 후 재시도): ${reason.slice(0, 140)}`,
+          summary: `일시 오류·연결 복구 중 (${retryIndex}/${this.retryDelaysMs.length} · ${waitSec}초 후 재시도): ${reason.slice(0, 140)}`,
         });
         this.persist(studio, state);
         await sleepAbortable(delayMs, signal);
@@ -2272,6 +2506,7 @@ export class LlmAgentManager {
       const anthropicResponses: unknown[] = [];
       for (const tc of res.toolCalls) {
         if (signal.aborted) throw new Error('작업이 중단되었습니다.');
+        state.liveStatus = `[${project.name}] 도구 실행 중: ${tc.name}`;
         this.pushStep(state, { kind: 'tool_call', projectId: project.id, projectName: project.name, tool: tc.name, summary: `${tc.name} 호출` });
         const result = await executeAgentTool(studio, tc.name, tc.args, allowQueueGeneration, turnCtx);
         const resultJson = JSON.stringify(result.body);
@@ -2341,6 +2576,7 @@ export class LlmAgentManager {
       state.status = signal.aborted ? 'cancelled' : 'failed';
       state.error = sanitizeMessage(error instanceof Error ? error.message : '에이전트 실행 실패', apiKey);
     } finally {
+      state.liveStatus = undefined;
       state.completedAt = now();
       this.persist(studio, state);
     }

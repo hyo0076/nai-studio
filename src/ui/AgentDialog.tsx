@@ -569,7 +569,15 @@ export function AgentDialog({
                     <div className="agent-run-status">
                       {activeRun.status === 'running' ? <LoaderCircle size={15} className="spin" /> : activeRun.status === 'completed' ? <CheckCircle2 size={15} /> : <XCircle size={15} />}
                       <strong>
-                        {activeRun.status === 'running' ? '도구 실행 및 응답 생성 중…' : activeRun.status === 'completed' ? '응답 완료' : activeRun.status === 'cancelled' ? '중단됨 (아래에서 이어서 말하거나 삭제할 수 있어요)' : activeRun.status === 'interrupted' ? '절전·재시작으로 중단됨' : '오류 발생'}
+                        {activeRun.status === 'running'
+                          ? (activeRun.liveStatus || '도구 실행 및 응답 생성 중…')
+                          : activeRun.status === 'completed'
+                            ? '응답 완료'
+                            : activeRun.status === 'cancelled'
+                              ? '중단됨 (아래에서 이어서 말하거나 삭제할 수 있어요)'
+                              : activeRun.status === 'interrupted'
+                                ? '절전·재시작으로 중단됨'
+                                : '오류 발생'}
                       </strong>
                     </div>
                     <div className="agent-usage">
@@ -661,7 +669,15 @@ export function AgentDialog({
                   <div className="agent-run-status">
                     {activeRun.status === 'running' ? <LoaderCircle size={16} className="spin" /> : activeRun.status === 'completed' ? <CheckCircle2 size={16} /> : <XCircle size={16} />}
                     <strong>
-                      {activeRun.status === 'running' ? '작업 진행 중…' : activeRun.status === 'completed' ? '설계 완료' : activeRun.status === 'interrupted' ? '절전·재시작으로 중단됨 (이어서 진행 가능)' : activeRun.status === 'cancelled' ? '중단됨 (이어서 진행하거나 삭제할 수 있어요)' : '작업 실패'}
+                      {activeRun.status === 'running'
+                        ? (activeRun.liveStatus || '작업 진행 중…')
+                        : activeRun.status === 'completed'
+                          ? '설계 완료'
+                          : activeRun.status === 'interrupted'
+                            ? '절전·재시작으로 중단됨 (이어서 진행 가능)'
+                            : activeRun.status === 'cancelled'
+                              ? '중단됨 (이어서 진행하거나 삭제할 수 있어요)'
+                              : '작업 실패'}
                     </strong>
                     <span>({activeRun.completedProjects} / {activeRun.totalProjects}명 완료{activeRun.failedProjects > 0 ? ` · 실패 ${activeRun.failedProjects}명` : ''})</span>
                   </div>
