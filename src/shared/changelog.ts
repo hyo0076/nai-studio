@@ -28,7 +28,7 @@ export const RELEASE_CHANGELOG: ReleaseEntry[] = [
         whereToFind: '프로필 기본값: [설정 → 내장 AI API → 프로필 추가/수정 → 스트리밍 응답 사용] / 즉시 전환: [AI 에이전트 → 세부 설정 → 스트리밍 ON/OFF]',
         aiSupport: '내장 AI 에이전트(자유 대화·폴더 일괄 실행)에서 OpenAI 호환·Gemini·Vertex·Anthropic 모두 자동 지원하며, 응답이 일반 JSON으로 와도 자동으로 호환 처리해요.',
         manualControl: '채팅 중에도 [세부 설정] 바에서 [ON (추천)] / [OFF (일반)] 버튼으로 턴마다 즉시 바꿀 수 있고, 프로필별 기본값도 저장할 수 있어요.',
-        cautions: '스트리밍이 켜져 있어도 서버에서 3분(180초) 동안 아무 데이터·keep-alive도 오지 않으면 안전하게 중단 후 자동 재시도해요.',
+        cautions: '스트리밍이 켜져 있어도 서버에서 5분(300초) 동안 아무 데이터·keep-alive도 오지 않으면 안전하게 중단 후 자동 재시도해요.',
       },
       {
         title: 'NAI 멀티 캐릭터 (캐릭터 1~6 · 하이브리드 Base + 캐릭터별 프롬프트)',

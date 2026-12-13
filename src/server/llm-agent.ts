@@ -552,8 +552,8 @@ async function callProviderTurn(
   tuning: TurnTuningOptions = {},
 ): Promise<ProviderTurnResult> {
   const useStreaming = tuning.streaming === true;
-  const headerTimeoutMs = tuning.serviceTier === 'flex' ? 300_000 : 240_000;
-  const streamIdleTimeoutMs = 180_000;
+  const headerTimeoutMs = (useStreaming || tuning.serviceTier === 'flex') ? 300_000 : 240_000;
+  const streamIdleTimeoutMs = 300_000;
   // For streaming, apply timeout ONLY to initial headers (so active streams aren't killed after 5 min);
   // for non-streaming, keep timeout across full response body.
   const fetchSignal = useStreaming
