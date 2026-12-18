@@ -1,10 +1,30 @@
 import type { FolderPoseGuardMode, Preset, Project, Settings } from '../shared/types.js';
 
+export const POSE_SIMILARITY_THRESHOLD = 0.3;
+export const POSE_RESET_CYCLE = 3;
+
 export function resolveFolderPoseGuardMode(settings: Pick<Settings, 'folderPoseGuardMode' | 'preventDuplicateFolderPresetPoses'>): FolderPoseGuardMode {
-  if (settings.folderPoseGuardMode === 'off' || settings.folderPoseGuardMode === 'moderate' || settings.folderPoseGuardMode === 'strict') {
-    return settings.folderPoseGuardMode;
+  if (settings.folderPoseGuardMode === 'off') return 'off';
+  if (settings.folderPoseGuardMode === 'moderate' || settings.folderPoseGuardMode === 'strict') {
+    return 'moderate';
   }
-  return settings.preventDuplicateFolderPresetPoses ? 'strict' : 'off';
+  return settings.preventDuplicateFolderPresetPoses ? 'moderate' : 'off';
+}
+
+/**
+ * Keeps only siblings in the current 3-outfit cycle (resets after every 3 siblings:
+ * 0 -> [], 1 -> [last 1], 2 -> [last 2], 3 -> [] reset, 4 -> [last 1], 5 -> [last 2], 6 -> [] reset).
+ */
+function selectActiveCyclePeers<T extends { sibling: Project }>(peers: T[]): T[] {
+  if (peers.length === 0) return [];
+  const ordered = [...peers].sort((a, b) => {
+    const ta = a.sibling.updatedAt || a.sibling.createdAt || '';
+    const tb = b.sibling.updatedAt || b.sibling.createdAt || '';
+    if (!ta || !tb || ta === tb) return 0;
+    return ta < tb ? -1 : 1;
+  });
+  const activeCount = ordered.length % POSE_RESET_CYCLE;
+  return activeCount === 0 ? [] : ordered.slice(-activeCount);
 }
 
 export interface PresetPoseInput {
@@ -188,8 +208,8 @@ function naturalLanguageWords(text?: string): Set<string> {
 }
 
 /**
- * Compact per-preset-key summary of poses already used by sibling outfits in the same folder.
- * Injected into get_design_brief / built-in agent brief so AI plans distinct poses up-front.
+ * Compact per-preset-key summary of poses already used by sibling outfits in the active 3-outfit cycle.
+ * Resets after every 3 sibling outfits so large outfit folders never exhaust pose options.
  */
 export function buildSiblingPresetPoseSummary(
   project: Project,
@@ -197,35 +217,43 @@ export function buildSiblingPresetPoseSummary(
 ): Record<string, SiblingPresetPoseEntry[]> {
   if (!project.folderId || !siblings.length) return {};
   const enabledKeys = new Set(project.presets.filter(p => p.enabled).map(p => p.key));
-  const summary: Record<string, SiblingPresetPoseEntry[]> = {};
+  const rawByKey = new Map<string, Array<{ sibling: Project; preset: Preset }>>();
   for (const sibling of siblings) {
     if (sibling.id === project.id || sibling.folderId !== project.folderId) continue;
     for (const preset of sibling.presets) {
       if (!preset.enabled || !preset.prompt.trim()) continue;
       if (enabledKeys.size > 0 && !enabledKeys.has(preset.key)) continue;
+      const list = rawByKey.get(preset.key) ?? [];
+      list.push({ sibling, preset });
+      rawByKey.set(preset.key, list);
+    }
+  }
+  const summary: Record<string, SiblingPresetPoseEntry[]> = {};
+  for (const [key, peers] of rawByKey.entries()) {
+    const active = selectActiveCyclePeers(peers);
+    if (!active.length) continue;
+    summary[key] = active.map(({ sibling, preset }) => {
       const sig = extractPresetPoseSignature(preset);
-      const poseTags = [...sig.distinctivePoseTags, ...sig.baseStanceTags];
-      const list = summary[preset.key] ?? (summary[preset.key] = []);
-      list.push({
+      return {
         characterName: sibling.name,
         framing: (preset.framing ?? '').trim(),
-        poseTags,
+        poseTags: [...sig.distinctivePoseTags, ...sig.baseStanceTags],
         promptExcerpt: preset.prompt.trim().slice(0, 140),
-      });
-    }
+      };
+    });
   }
   return summary;
 }
 
 /**
- * Strictly checks each enabled preset in a submitted plan against same-folder sibling presets
- * sharing the same preset key. Rejects duplicate poses, unvaried bare stances, or near-copy prompts.
+ * Checks each enabled preset in a submitted plan against same-folder sibling presets in the active
+ * 3-outfit cycle. Rejects when prompt+framing tag instruction or V5 natural language overlaps >= 30%.
  */
 export function findSiblingPoseConflicts(
   project: Project,
   planPresets: PresetPoseInput[],
   siblings: Project[],
-  mode: Exclude<FolderPoseGuardMode, 'off'> = 'strict',
+  _mode: Exclude<FolderPoseGuardMode, 'off'> = 'moderate',
 ): SiblingPoseConflict[] {
   if (!project.folderId || !siblings.length) return [];
 
@@ -243,106 +271,38 @@ export function findSiblingPoseConflicts(
   const conflicts: SiblingPoseConflict[] = [];
   for (const submitted of planPresets) {
     if (submitted.enabled === false || !submitted.prompt.trim()) continue;
-    const peers = siblingByKey.get(submitted.key);
-    if (!peers?.length) continue;
+    const allPeers = siblingByKey.get(submitted.key);
+    if (!allPeers?.length) continue;
+    const peers = selectActiveCyclePeers(allPeers);
+    if (!peers.length) continue;
 
     const sig = extractPresetPoseSignature(submitted);
     const nlWords = naturalLanguageWords(submitted.naturalLanguage);
 
     for (const { sibling, preset: sibPreset, sig: sibSig } of peers) {
-      if (mode === 'moderate') {
-        // Tier 1 (Moderate): reject when prompt+framing tag instruction or V5 natural language is >= 60% identical
-        const promptJaccard = jaccardSimilarity(sig.allContentTags, sibSig.allContentTags);
-        if (sig.allContentTags.size > 0 && (sig.normalizedPrompt === sibSig.normalizedPrompt || promptJaccard >= 0.6)) {
-          conflicts.push({
-            presetKey: submitted.key,
-            siblingProjectId: sibling.id,
-            siblingName: sibling.name,
-            reason: 'prompt_similarity',
-            overlappingTags: setIntersection(sig.allContentTags, sibSig.allContentTags),
-            message: `프리셋 ‘${submitted.key}’: 같은 폴더의 ‘${sibling.name}’과 프리셋 지침이 ${Math.round(promptJaccard * 100)}% 일치합니다 (1단계 기준 60% 이상 반려). 포즈·구도·연출을 더 다르게 작성하세요.`,
-          });
-          break;
-        }
-        if (nlWords.size >= 5) {
-          const sibNlWords = naturalLanguageWords(sibPreset.naturalLanguage);
-          const nlJaccard = sibNlWords.size >= 5 ? jaccardSimilarity(nlWords, sibNlWords) : 0;
-          if (nlJaccard >= 0.6) {
-            conflicts.push({
-              presetKey: submitted.key,
-              siblingProjectId: sibling.id,
-              siblingName: sibling.name,
-              reason: 'natural_language',
-              overlappingTags: [],
-              message: `프리셋 ‘${submitted.key}’: 같은 폴더의 ‘${sibling.name}’과 V5 자연어 지침이 ${Math.round(nlJaccard * 100)}% 일치합니다 (1단계 기준 60% 이상 반려). 다른 동작과 구도로 새로 작성하세요.`,
-            });
-            break;
-          }
-        }
-        continue;
-      }
-
-      // Tier 2 (Strict): reject on any shared distinctive pose tag, bare unvaried stance, high prompt overlap, or V5 copy
-      // 1. Overlapping distinctive pose / gesture / camera-angle tags
-      const sharedPoses = setIntersection(sig.distinctivePoseTags, sibSig.distinctivePoseTags);
-      if (sharedPoses.length > 0) {
-        conflicts.push({
-          presetKey: submitted.key,
-          siblingProjectId: sibling.id,
-          siblingName: sibling.name,
-          reason: 'distinctive_pose',
-          overlappingTags: sharedPoses,
-          message: `프리셋 ‘${submitted.key}’: 같은 폴더의 ‘${sibling.name}’과 동일한 포즈·동작(${sharedPoses.join(', ')})이 겹칩니다. 이 복장만의 다른 포즈·손동작·몸 각도로 변경하세요.`,
-        });
-        break;
-      }
-
-      // 2. Neither specifies a distinctive pose and both repeat the exact same base stance + framing
-      if (sig.distinctivePoseTags.size === 0 && sibSig.distinctivePoseTags.size === 0) {
-        const sameFraming = [...sig.framingTags].sort().join(',') === [...sibSig.framingTags].sort().join(',');
-        const sameStance = [...sig.baseStanceTags].sort().join(',') === [...sibSig.baseStanceTags].sort().join(',');
-        if (sameFraming && sameStance) {
-          conflicts.push({
-            presetKey: submitted.key,
-            siblingProjectId: sibling.id,
-            siblingName: sibling.name,
-            reason: 'bare_stance',
-            overlappingTags: [...sig.framingTags, ...sig.baseStanceTags],
-            message: `프리셋 ‘${submitted.key}’: 같은 폴더의 ‘${sibling.name}’과 차별화된 포즈 없이 동일한 구도·기본 자세가 반복됩니다. 다른 손동작·자세·카메라 각도를 명시해 주세요.`,
-          });
-          break;
-        }
-      }
-
-      // 3. Near-identical overall prompt + framing copy (only when both sides don't already have distinct non-overlapping poses)
-      const bothHaveDistinctPoses = sig.distinctivePoseTags.size > 0 && sibSig.distinctivePoseTags.size > 0;
       const promptJaccard = jaccardSimilarity(sig.allContentTags, sibSig.allContentTags);
-      if (
-        sig.allContentTags.size > 0 &&
-        (sig.normalizedPrompt === sibSig.normalizedPrompt || (!bothHaveDistinctPoses && promptJaccard >= 0.65))
-      ) {
+      if (sig.allContentTags.size > 0 && (sig.normalizedPrompt === sibSig.normalizedPrompt || promptJaccard >= POSE_SIMILARITY_THRESHOLD)) {
         conflicts.push({
           presetKey: submitted.key,
           siblingProjectId: sibling.id,
           siblingName: sibling.name,
           reason: 'prompt_similarity',
           overlappingTags: setIntersection(sig.allContentTags, sibSig.allContentTags),
-          message: `프리셋 ‘${submitted.key}’: 같은 폴더의 ‘${sibling.name}’과 프롬프트 구성이 거의 동일합니다(${Math.round(promptJaccard * 100)}% 일치). 포즈·구도·연출을 다르게 작성하세요.`,
+          message: `프리셋 ‘${submitted.key}’: 같은 폴더의 ‘${sibling.name}’과 프리셋 지침이 ${Math.round(promptJaccard * 100)}% 일치합니다 (기준 30% 이상 반려 · 3개마다 리셋). 포즈·구도·연출을 더 다르게 작성하세요.`,
         });
         break;
       }
-
-      // 4. V5 natural-language near-duplicate pose description
       if (nlWords.size >= 5) {
         const sibNlWords = naturalLanguageWords(sibPreset.naturalLanguage);
-        if (sibNlWords.size >= 5 && jaccardSimilarity(nlWords, sibNlWords) >= 0.75) {
+        const nlJaccard = sibNlWords.size >= 5 ? jaccardSimilarity(nlWords, sibNlWords) : 0;
+        if (nlJaccard >= POSE_SIMILARITY_THRESHOLD) {
           conflicts.push({
             presetKey: submitted.key,
             siblingProjectId: sibling.id,
             siblingName: sibling.name,
             reason: 'natural_language',
             overlappingTags: [],
-            message: `프리셋 ‘${submitted.key}’: 같은 폴더의 ‘${sibling.name}’과 V5 자연어 포즈 설명이 거의 동일합니다. 다른 동작과 구도로 새로 작성하세요.`,
+            message: `프리셋 ‘${submitted.key}’: 같은 폴더의 ‘${sibling.name}’과 V5 자연어 지침이 ${Math.round(nlJaccard * 100)}% 일치합니다 (기준 30% 이상 반려 · 3개마다 리셋). 다른 동작과 구도로 새로 작성하세요.`,
           });
           break;
         }

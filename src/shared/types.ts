@@ -194,13 +194,34 @@ export interface Account {
 export type StyleGenerationSettings = Omit<Settings, 'stylePrompt' | 'qualityPrompt' | 'suffixPrompt' | 'negativePrompt'>;
 export interface StylePreset { id: string; name: string; stylePrompt: string; qualityPrompt: string; suffixPrompt: string; negativePrompt: string; generation?: Partial<StyleGenerationSettings>; source?: string; raw?: unknown }
 export interface GuideModule { id: string; name: string; description: string; content: string; enabled: boolean; builtin?: boolean; createdAt: string; updatedAt: string }
-export interface StudioState { settings: Settings; projects: Project[]; folders: ProjectFolder[]; assets: Asset[]; jobs: Job[]; accounts: Account[]; styles: StylePreset[]; modules: GuideModule[]; paused: boolean; activeAccountId: string | null }
+export interface StudioState { settings: Settings; projects: Project[]; folders: ProjectFolder[]; assets: Asset[]; jobs: Job[]; accounts: Account[]; styles: StylePreset[]; modules: GuideModule[]; paused: boolean; activeAccountId: string | null; seenAssetIds?: string[] | null }
 export interface ExportOptions { projectIds?: string[]; presetIds?: string[]; presetKeys?: string[]; assetIds?: string[]; quality?: number; maxSide?: number; folders?: boolean }
 export interface ExportFile { name: string; size: number; assetId: string }
 export interface ExportResult { id: string; files: ExportFile[]; totalBytes: number; downloadUrl: string; folderPath?: string }
 export interface UpdateCheckResult {
   configured: boolean; repo: string; currentVersion: string; latestVersion: string | null;
   updateAvailable: boolean; releaseUrl: string | null; releaseNotes: string | null; publishedAt: string | null; error?: string;
+}
+export interface StorageBucketInfo {
+  count: number;
+  bytes: number;
+}
+export interface StorageSummary {
+  totalBytes: number;
+  selectedAssets: StorageBucketInfo;
+  referenceAssets: StorageBucketInfo;
+  historyAssets: StorageBucketInfo;
+  exportsCache: StorageBucketInfo;
+  orphanAssets: StorageBucketInfo;
+  backups: StorageBucketInfo;
+  databaseBytes: number;
+}
+export type StorageCleanupTarget = 'history' | 'exports' | 'orphans' | 'backups' | 'vacuum';
+export interface StorageCleanupResult {
+  deletedCount: number;
+  freedBytes: number;
+  targets: StorageCleanupTarget[];
+  summary: StorageSummary;
 }
 export const DEFAULT_SETTINGS: Settings = {
   stylePrompt: '', qualityPrompt: '', suffixPrompt: '', negativePrompt: '', addQualityTags: false, allowAiStyleEdit: false, allowAiCharacterPosition: false, preventDuplicateFolderPresetPoses: false, folderPoseGuardMode: 'off', allowMcpAgentCall: false,

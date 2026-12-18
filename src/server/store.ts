@@ -108,6 +108,8 @@ export class Store {
         if (dirty) {
           this.put<GuideModule>('modules', { ...existing, description: nextDesc, content: nextContent, updatedAt: now() });
         }
+      } else if (def.id === 'builtin-preset-catalog' && existing.content.startsWith('# 프리셋 묶음 카탈로그·구도 가이드')) {
+        this.put<GuideModule>('modules', { ...existing, description: def.description, content: def.content, updatedAt: now() });
       }
     }
     if (!this.getRisuPreset(BUILTIN_RISU_PRESET_ID)) {
@@ -174,7 +176,61 @@ export class Store {
   token(accountId: string) { const a = this.get<StoredAccount>('accounts', accountId); if (!a) throw new Error('계정을 찾을 수 없습니다.'); return this.decrypt(a.encryptedToken); }
   updateAccount(accountId: string, patch: Partial<Account>) { const old = this.get<StoredAccount>('accounts', accountId); if (!old) throw new Error('계정을 찾을 수 없습니다.'); this.put('accounts', { ...old, ...patch, id: old.id, encryptedToken: old.encryptedToken }); }
   accounts(): Account[] { return this.list<StoredAccount>('accounts').map(({ encryptedToken: _, ...a }) => a); }
-  state(): StudioState { return { settings: this.settings, projects: this.list<Project>('projects'), folders: this.list<ProjectFolder>('folders'), assets: this.list<Asset>('assets'), jobs: this.list<Job>('jobs'), accounts: this.accounts(), styles: this.list<StylePreset>('styles').map(({ raw: _, ...s }) => s), modules: this.list<GuideModule>('modules'), paused: this.paused, activeAccountId: this.meta<string>('activeAccountId') ?? null }; }
+  seenAssetIds(): string[] | null {
+    const raw = this.meta<unknown>('seenAssetIds');
+    return Array.isArray(raw) ? raw.filter((v): v is string => typeof v === 'string') : null;
+  }
+  updateSeenAssetIds(assetIds: string[], replace = false): string[] {
+    const validIds = new Set(this.list<Asset>('assets').map(a => a.id));
+    const base = replace ? [] : (this.seenAssetIds() ?? []);
+    const merged = new Set<string>();
+    for (const item of base) if (validIds.has(item)) merged.add(item);
+    for (const item of assetIds) if (typeof item === 'string' && validIds.has(item)) merged.add(item);
+    const next = [...merged];
+    this.setMeta('seenAssetIds', next);
+    return next;
+  }
+  unseenAssetIdSet(assetIdSet?: Set<string>): Set<string> {
+    const seen = this.seenAssetIds();
+    if (seen === null) return new Set();
+    const seenSet = new Set(seen);
+    const validAssets = assetIdSet ?? new Set(this.list<Asset>('assets').map(a => a.id));
+    const unseen = new Set<string>();
+    for (const p of this.list<Project>('projects')) {
+      for (const s of p.presets) {
+        if (s.resultAssetId && validAssets.has(s.resultAssetId) && !seenSet.has(s.resultAssetId)) {
+          unseen.add(s.resultAssetId);
+        }
+      }
+    }
+    return unseen;
+  }
+  presetStatusSummary(project: Project, assetIdSet?: Set<string>, unseenSet?: Set<string>) {
+    const validAssets = assetIdSet ?? new Set(this.list<Asset>('assets').map(a => a.id));
+    const unseen = unseenSet ?? this.unseenAssetIdSet(validAssets);
+    const completedKeys: string[] = [];
+    const uncreatedKeys: string[] = [];
+    const alertKeys: string[] = [];
+    for (const s of project.presets) {
+      const completed = Boolean(s.resultAssetId && validAssets.has(s.resultAssetId));
+      if (completed) {
+        completedKeys.push(s.key);
+        if (s.resultAssetId && unseen.has(s.resultAssetId)) alertKeys.push(s.key);
+      } else {
+        uncreatedKeys.push(s.key);
+      }
+    }
+    return {
+      total: project.presets.length,
+      completed: completedKeys.length,
+      uncreated: uncreatedKeys.length,
+      alert: alertKeys.length,
+      completedKeys,
+      uncreatedKeys,
+      alertKeys,
+    };
+  }
+  state(): StudioState { return { settings: this.settings, projects: this.list<Project>('projects'), folders: this.list<ProjectFolder>('folders'), assets: this.list<Asset>('assets'), jobs: this.list<Job>('jobs'), accounts: this.accounts(), styles: this.list<StylePreset>('styles').map(({ raw: _, ...s }) => s), modules: this.list<GuideModule>('modules'), paused: this.paused, activeAccountId: this.meta<string>('activeAccountId') ?? null, seenAssetIds: this.seenAssetIds() }; }
   serializedState(): string { if (!this.cachedStateJson) this.cachedStateJson = JSON.stringify(this.state()); return this.cachedStateJson; }
   addSnapshot(snap: ProjectSnapshot, maxPerProject = 25) {
     this.db.prepare('INSERT INTO snapshots(id,project_id,folder_id,batch_id,source,created_at,value) VALUES(?,?,?,?,?,?,?)')

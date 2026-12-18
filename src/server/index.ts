@@ -21,6 +21,7 @@ import { createHttpMcp } from './http-mcp.js';
 import { checkGithubUpdate, applyGithubUpdate } from './updater.js';
 import { LlmAgentManager, llmProfileCreateSchema, llmProfilePatchSchema } from './llm-agent.js';
 import { parseRisuPresetFile, renderRisuPresetPrompt } from './risup.js';
+import { inspectStudioStorage, cleanupStudioStorage } from './storage-cleanup.js';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 export const PORT = Number(process.env.NAI_STUDIO_PORT ?? 3210);
@@ -83,7 +84,7 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.delete('/api/folders/:id',(req,res)=>res.json(studio.deleteFolder(String(req.params.id),req.query.deleteProjects==='1')));
   app.post('/api/projects/move',(req,res)=>res.json(studio.moveProjects(req.body)));
   app.get('/api/projects/:id',(req,res)=>res.json(studio.project(String(req.params.id))));
-  app.get('/api/projects/:id/design-brief',(req,res)=>{const proj=studio.project(String(req.params.id));const st=studio.resolveProjectStyle(proj);res.json(buildDesignBrief(proj,studio.resolveProjectSettings(proj),studio.store.list<GuideModule>('modules'),st?{id:st.id,name:st.name}:null,studio.folderSiblings(proj)));});
+  app.get('/api/projects/:id/design-brief',(req,res)=>{const proj=studio.project(String(req.params.id));const st=studio.resolveProjectStyle(proj);const assetIds=new Set(studio.store.list<Asset>('assets').map(a=>a.id));const unseenAssetIds=studio.store.unseenAssetIdSet(assetIds);res.json(buildDesignBrief(proj,studio.resolveProjectSettings(proj),studio.store.list<GuideModule>('modules'),st?{id:st.id,name:st.name}:null,studio.folderSiblings(proj),{assetIds,unseenAssetIds}));});
   app.get('/api/projects/:id/snapshots',(req,res)=>res.json(studio.listProjectSnapshots(String(req.params.id))));
   app.post('/api/projects/:id/snapshots',(req,res)=>res.status(201).json(studio.createProjectCheckpoint(String(req.params.id),req.body)));
   app.post('/api/projects/:id/rollback',(req,res)=>res.json(studio.rollbackProject(String(req.params.id),req.body)));
@@ -212,6 +213,9 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.post('/api/projects/:id/assets/clear',async(req,res)=>res.json(await studio.clearProjectImages(String(req.params.id))));
   app.post('/api/assets/:id/select',(req,res)=>res.json(studio.selectAsset(String(req.params.id))));
   app.post('/api/export',async(req,res)=>res.json(await studio.export(req.body)));
+  app.get('/api/storage/summary',(_req,res)=>res.json(inspectStudioStorage(studio)));
+  app.post('/api/storage/cleanup',(req,res)=>{const input=z.object({targets:z.array(z.enum(['history','exports','orphans','backups','vacuum'])).min(1).max(10)}).strict().parse(req.body);res.json(cleanupStudioStorage(studio,input.targets));});
+  app.post('/api/seen-assets',(req,res)=>{const input=z.object({assetIds:z.array(z.string().min(1).max(120)).max(50000),replace:z.boolean().optional()}).strict().parse(req.body);res.json({seenAssetIds:studio.store.updateSeenAssetIds(input.assetIds,Boolean(input.replace))});});
   app.get('/api/exports/:id/download',(req,res)=>{const eid=String(req.params.id);if(!uuid.test(eid))throw new StudioError('잘못된 내보내기 ID입니다.');res.download(path.join(studio.store.exportsDir,eid,'assets.zip'),'NAI-Studio-assets.zip');});
   app.use('/assets-store',express.static(studio.store.assetsDir,{dotfiles:'deny',maxAge:86400000,immutable:true}));
   app.post('/automation/:tool',async(req,res)=>{
@@ -250,20 +254,44 @@ export async function runAutomation(studio:Studio,tool:string,args:unknown,llmAg
       const folderNames=new Map(studio.listFolders().map(folder=>[folder.id,folder.name]));
       const matching=studio.store.list<Project>('projects').filter(p=>input.folderId===undefined||(p.folderId??null)===input.folderId);
       const offset=input.offset??0;
-      const result=matching.slice(offset,input.limit===undefined?undefined:offset+input.limit).map(p=>({
-        id:p.id,name:p.name,exportName:p.exportName,folderId:p.folderId??null,folderName:p.folderId?folderNames.get(p.folderId)??null:null,
-        stylePresetName:studio.resolveProjectStyle(p)?.name??null,
-        hasSheet:!!p.sheet,hasCharacterTags:!!p.characterTags,designStatus:designStatus(p,studio.resolveProjectSettings(p).model),
-        presetCount:p.presets.length,enabledPresetCount:p.presets.filter(s=>s.enabled).length,
-        promptedPresetCount:p.presets.filter(s=>s.enabled&&s.prompt.trim()).length,imageCount:p.presets.filter(s=>s.resultAssetId).length,
-        referenceCount:p.references.length,activeReferenceCount:p.references.filter(r=>r.enabled).length,
-      }));
+      const assetIdSet=new Set(studio.store.list<Asset>('assets').map(a=>a.id));
+      const unseenSet=studio.store.unseenAssetIdSet(assetIdSet);
+      const result=matching.slice(offset,input.limit===undefined?undefined:offset+input.limit).map(p=>{
+        const summary=studio.store.presetStatusSummary(p,assetIdSet,unseenSet);
+        return {
+          id:p.id,name:p.name,exportName:p.exportName,folderId:p.folderId??null,folderName:p.folderId?folderNames.get(p.folderId)??null:null,
+          stylePresetName:studio.resolveProjectStyle(p)?.name??null,
+          hasSheet:!!p.sheet,hasCharacterTags:!!p.characterTags,designStatus:designStatus(p,studio.resolveProjectSettings(p).model),
+          presetCount:p.presets.length,enabledPresetCount:p.presets.filter(s=>s.enabled).length,
+          promptedPresetCount:p.presets.filter(s=>s.enabled&&s.prompt.trim()).length,imageCount:summary.completed,
+          completedPresetCount:summary.completed,uncreatedPresetCount:summary.uncreated,alertPresetCount:summary.alert,
+          ...(summary.alertKeys.length?{alertPresetKeys:summary.alertKeys}:{}),
+          referenceCount:p.references.length,activeReferenceCount:p.references.filter(r=>r.enabled).length,
+        };
+      });
       // Fail with actionable pagination instead of sending a list that a host truncates halfway through a character.
       if(Buffer.byteLength(JSON.stringify(result),'utf8')>40_000)throw new StudioError(`목록이 응답 크기 제한을 넘습니다(대상 ${matching.length}명). 같은 folderId 필터를 유지하고 limit:10, offset:${offset}으로 다시 조회한 뒤 offset을 10씩 늘려 빈 배열까지 읽으세요.`,413);
       return result;
     }
-    case 'read_character':{const p=studio.project(z.object({projectId:name}).strict().parse(args).projectId);const s=studio.resolveProjectSettings(p);return {...p,sourceRevision:p.revision,sourceFingerprint:designSourceFingerprint(p),targetModel:s.model,promptContextFingerprint:promptContextFingerprint(s)};}
-    case 'get_design_brief':{const proj=studio.project(z.object({projectId:name}).strict().parse(args).projectId);const st=studio.resolveProjectStyle(proj);return buildDesignBrief(proj,studio.resolveProjectSettings(proj),studio.store.list<GuideModule>('modules'),st?{id:st.id,name:st.name}:null,studio.folderSiblings(proj));}
+    case 'read_character':{
+      const p=studio.project(z.object({projectId:name}).strict().parse(args).projectId);
+      const s=studio.resolveProjectSettings(p);
+      const assetIdSet=new Set(studio.store.list<Asset>('assets').map(a=>a.id));
+      const unseenSet=studio.store.unseenAssetIdSet(assetIdSet);
+      const presetStatusSummary=studio.store.presetStatusSummary(p,assetIdSet,unseenSet);
+      const presets=p.presets.map(slot=>{
+        const completed=Boolean(slot.resultAssetId&&assetIdSet.has(slot.resultAssetId));
+        return {...slot,hasImage:completed,assetStatus:completed?('completed' as const):('uncreated' as const),hasAlert:Boolean(completed&&slot.resultAssetId&&unseenSet.has(slot.resultAssetId))};
+      });
+      return {...p,presets,presetStatusSummary,sourceRevision:p.revision,sourceFingerprint:designSourceFingerprint(p),targetModel:s.model,promptContextFingerprint:promptContextFingerprint(s)};
+    }
+    case 'get_design_brief':{
+      const proj=studio.project(z.object({projectId:name}).strict().parse(args).projectId);
+      const st=studio.resolveProjectStyle(proj);
+      const assetIds=new Set(studio.store.list<Asset>('assets').map(a=>a.id));
+      const unseenAssetIds=studio.store.unseenAssetIdSet(assetIds);
+      return buildDesignBrief(proj,studio.resolveProjectSettings(proj),studio.store.list<GuideModule>('modules'),st?{id:st.id,name:st.name}:null,studio.folderSiblings(proj),{assetIds,unseenAssetIds});
+    }
     case 'create_character':{const spec=projectCreateSchema.parse(args);validateAgentTags(spec.characterTags??'');validateAgentTags(spec.negativeTags??'');validateAgentTags(spec.characterNaturalLanguage??'');for(const c of spec.companionCharacters??[]){validateAgentTags(c.characterTags??'');validateAgentTags(c.characterNaturalLanguage??'');validateAgentTags(c.negativeTags??'');}const created=studio.createProject({...spec,includeDefaultPresets:spec.includeDefaultPresets??false});const s=studio.resolveProjectSettings(created);return {...created,sourceRevision:created.revision,sourceFingerprint:designSourceFingerprint(created),targetModel:s.model,promptContextFingerprint:promptContextFingerprint(s)};}
     case 'apply_character_plan':{const plan=agentPlanSchema.parse(args);const project=studio.saveAgentPlan(plan);return {...project,sourceRevision:project.revision,sourceFingerprint:designSourceFingerprint(project),promptReview:inspectPromptPlan(plan,studio.resolveProjectSettings(project)),tagVerificationNote:'형식 검사 결과이며 태그의 학습 여부·그림 품질을 보증하지 않습니다. 불확실한 태그는 lookup_prompt_tags로 확인하세요.'};}
     case 'rename_presets':{const res=studio.renamePresets(args);return {...res,sourceRevision:res.project.revision,sourceFingerprint:designSourceFingerprint(res.project)};}
@@ -273,6 +301,7 @@ export async function runAutomation(studio:Studio,tool:string,args:unknown,llmAg
     case 'update_style_prompts':return studio.updateStylePromptsByAgent(args);
     case 'list_modules':z.object({}).strict().parse(args);return {modules:studio.listEnabledModules(),note:'현재 ON(활성) 상태인 모듈 목록입니다. 필요한 모듈의 본문은 read_module(moduleId)로 읽어 참고하세요. OFF 모듈은 숨겨져 있으며 읽을 수 없습니다.'};
     case 'read_module':return studio.readEnabledModule(args);
+    case 'add_preset_pack':return studio.addPresetPack(args);
     case 'lookup_prompt_tags':return lookupPromptTags(tagLookupSchema.parse(args), fetch, studio.tagLookupOptions());
     case 'get_generation_settings':z.object({}).strict().parse(args);return {settings:studio.store.settings,emotions:EMOTIONS.map(([key,label])=>({key,label})),note:studio.store.settings.allowAiStyleEdit?'사용자가 AI 화풍·퀄리티 수정을 허용했습니다. 사용자가 그림체·화풍·퀄리티 작성을 요청하면 update_style_prompts 도구로 공통 화풍·퀄리티를 변경할 수 있습니다.':'사용자 전용 설정입니다. AI 화풍 수정이 잠겨 있으므로 변경하거나 캐릭터 태그에 화풍을 덮어쓰면 안 됩니다.'};
     case 'queue_generation':return studio.enqueueAgent(batchSchema.parse(args));

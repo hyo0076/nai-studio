@@ -6,6 +6,7 @@ import { DESIGN_WORKFLOW } from './design-workflow.js';
 import { tagLookupSchema } from './tag-lookup.js';
 import { CODEX_REPAIR_WORKFLOW, getAssetForEditSchema, importEditedAssetSchema, importPresetImageSchema } from './codex-repair.js';
 import { inlineToolSchema, mcpFolderId } from './mcp-schema.js';
+import { addPresetPackSchema } from './validation.js';
 
 export type StudioMcpHandler = (tool: string, args: unknown) => Promise<CallToolResult>;
 
@@ -23,6 +24,7 @@ export function createStudioMcpServer(call: StudioMcpHandler, transport: 'stdio'
 
   const empty=z.object({}).strict();
   const descriptions:Record<string,string>={
+    add_preset_pack:'사용자가 ON으로 켠 프리셋 카탈로그의 빈 슬롯 묶음 추가. 먼저 read_module로 packId를 확인하고 최신 projectId/sourceRevision을 전달. 기존 같은 키·프롬프트·이미지를 보존하며 빠진 슬롯만 추가. 프롬프트 작성·이미지 생성 없음. 모듈 OFF 시 차단',
     list_folders:'봇별 상위 폴더와 캐릭터 수 조회. 폴더 이름을 ID로 확인한 뒤 해당 범위만 작업',
     create_folder:'캐릭터를 묶는 상위 폴더 만들기. 기존 캐릭터를 자동 이동하지 않음',
     move_characters:'지정한 projectIds만 폴더로 이동. folderId는 폴더 UUID 또는 미분류를 뜻하는 문자열 unfiled. 시트·프리셋·이미지·생성 설정을 바꾸지 않음',
@@ -30,8 +32,8 @@ export function createStudioMcpServer(call: StudioMcpHandler, transport: 'stdio'
     import_edited_asset:'Codex 내장 이미지 편집 결과를 같은 감정 프리셋에 저장. 원본 보존. sourceAssetId와 읽을 때의 contextToken 필수. imagePath 또는 imageBase64 하나만 사용. 최신 사용자 변경이 있으면 이력에만 보관. 외부 이미지 API 호출 기능 없음',
     import_preset_image:'Codex(GPT 이미지 생성)나 Antigravity(Gemini 이미지 생성) 등 호스트 이미지 도구로 생성한 로컬 파일(imagePath) 또는 base64(imageBase64) 이미지를 빈 프리셋이나 지정 프리셋(presetId 또는 presetKey)에 바로 연결. fitTargetSize: true로 설정하면 원본을 이력에 보관하고 프리셋 목표 해상도에 맞춘 적용본을 자동 생성해 연결',
     lookup_prompt_tags:'NAI 공식 명칭과 Danbooru 태그·별칭·뜻 조회. 확인 불가/폐기/0건과 모델에서 무효라는 주장은 다름. 시트·문장 대신 단일 태그 1~30개만 보내세요',
-    list_characters:'캐릭터 ID·이름·폴더·설계 상태·프리셋 개수만 요약 조회. folderId는 폴더 UUID, 미분류는 문자열 unfiled, 생략은 전체. 감정별 ID·키·프롬프트는 read_character/get_design_brief로 조회. 큰 목록은 limit:10, offset:0부터 10씩 늘려 빈 배열까지 읽기. 필터를 유지하고 일부 페이지만으로 전체 생성/내보내기하지 말 것',
-    read_character:'캐릭터 원문 시트와 외형 태그·프리셋·레퍼런스 읽기',
+    list_characters:'캐릭터 ID·이름·폴더·설계 상태·완성(completedPresetCount)/미생성(uncreatedPresetCount)/알림(alertPresetCount·alertPresetKeys) 프리셋 개수 요약 조회. folderId는 폴더 UUID, 미분류는 문자열 unfiled, 생략은 전체. 감정별 ID·키·프롬프트는 read_character/get_design_brief로 조회. 큰 목록은 limit:10, offset:0부터 10씩 늘려 빈 배열까지 읽기. 필터를 유지하고 일부 페이지만으로 전체 생성/내보내기하지 말 것',
+    read_character:'캐릭터 원문 시트와 외형 태그·프리셋·레퍼런스 및 완성(completed)/미생성(uncreated)/알림(hasAlert·presetStatusSummary.alertKeys) 상태 읽기. 사용자가 "알림 부분/미생성 부분/완성 부분 수정해줘"라고 요청하면 이 필드로 대상 프리셋을 정확히 필터링',
     create_character:'시트로 새 캐릭터 작업 공간 만들기. folderId로 소속 폴더 지정 가능. 기본적으로 빈 프리셋 목록(presets: [])으로 생성되므로 필요한 프리셋은 apply_character_plan으로 직접 추가하세요. 기본 16개 감정 슬롯이 필요할 때만 includeDefaultPresets: true를 전달하세요.',
     get_design_brief:'현재 캐릭터에 적용된 모델·화풍·태그/자연어 작성 규칙, 지문, 시트 전체·필수 감정과 읽을 수 있는 ON 모듈 목록(availableModules) 읽기',
     apply_character_plan:'캐릭터 디자인(최초 설계 시 필수, 이미 design이 저장된 캐릭터는 생략 가능)과 요청된 프리셋(부분 수정·커스텀 프리셋 추가·비활성화 가능)을 저장. 멀티 캐릭터(NAI 캐릭터 1~6) 지원: 반복 등장하는 동반 캐릭터는 최상위 companionCharacters로, 프리셋별 공통 장면은 presets[].basePrompt, 캐릭터 1은 presets[].prompt, 캐릭터 2~6은 presets[].characters[](linkedProjectId/companionId 또는 직접 입력)로 분리 작성 가능(연결 캐릭터는 외형 프롬프트만 상속하며 레퍼런스는 자동 이동 안 함). 기존 프리셋의 key를 이미지 유지한 채 변경할 때는 presets[].presetId 또는 presets[].previousKey를 지정. 다른 의상·특수 장면·독립 프롬프트가 필요한 프리셋은 presets[].detachCharacterDesign: true로 설정해 공통 캐릭터 디자인에서 분리 가능. allowAiCharacterPosition이 true일 때 presets[].characterPosition 및 characters[].position({x,y}: 0~1)으로 NAI 인물 위치 지정 가능. 프리셋별 구도(framing)·배경(background)·해상도(width/height) 개별 지정 가능. 시드는 포함되지 않음',
@@ -54,7 +56,7 @@ export function createStudioMcpServer(call: StudioMcpHandler, transport: 'stdio'
   const deletePresetsSchema=z.object({projectId:z.string().min(1),all:z.boolean().optional(),presetIds:z.array(z.string().min(1)).min(1).max(1000).optional()}).strict();
   const definitions=[['list_folders',empty],['create_folder',folderSchema],['move_characters',moveProjectsSchema.extend({folderId:mcpFolderId})],['get_asset_for_edit',getAssetForEditSchema],['import_edited_asset',importEditedAssetSchema],['import_preset_image',importPresetImageSchema],['lookup_prompt_tags',tagLookupSchema],['list_characters',folderListSchema.extend({folderId:mcpFolderId.optional()})],['read_character',z.object({projectId:z.string()}).strict()],['get_design_brief',z.object({projectId:z.string()}).strict()],['create_character',projectCreateSchema.extend({folderId:mcpFolderId.optional()})],['apply_character_plan',agentPlanSchema],['rename_presets',renamePresetsSchema],['manage_references',manageReferencesSchema.extend({folderId:mcpFolderId.optional()})],['delete_presets',deletePresetsSchema],['set_preset_seed',setPresetSeedSchema],['update_style_prompts',updateStylePromptsSchema],['list_modules',empty],['read_module',readModuleSchema],['run_studio_agent',mcpRunAgentSchema],['get_generation_settings',empty],['queue_generation',batchSchema],['get_queue_status',empty],['pause_generation',empty],['resume_generation',empty],['export_assets',exportSchema],['import_character_files',importCharacterFilesSchema.extend({folderId:mcpFolderId.optional()})]] as const;
   const toolDeclarations: Tool[] = [];
-  for(const [tool,schema] of definitions) {
+  for(const [tool,schema] of [...definitions, ['add_preset_pack', addPresetPackSchema] as const]) {
     const description=descriptions[tool];
     const annotations={readOnlyHint:['list_folders','get_asset_for_edit','lookup_prompt_tags','list_characters','read_character','get_design_brief','list_modules','read_module','get_generation_settings','get_queue_status'].includes(tool),destructiveHint:false,openWorldHint:tool==='lookup_prompt_tags'||tool==='queue_generation'||tool==='resume_generation'||tool==='run_studio_agent'};
     server.registerTool(tool,{description,inputSchema:schema,annotations},async(args:unknown)=>call(tool,args));

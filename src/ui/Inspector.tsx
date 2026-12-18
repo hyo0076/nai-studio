@@ -7,12 +7,50 @@ import type { RollbackTab } from './RollbackDialog';
 import { Button, EmptyState, ErrorNotice, Field, IconButton, Toggle, useTask } from './components';
 import { CharacterDesignPanel, DesignRequestButton } from './DesignPanel';
 
-export function Inspector({ designFocus, project, preset, state, refresh, onRequestGenerate, onOpenExternalGenerate, onOpenReferences, onOpenRollback, onEdit, onPresetDeleted, onClose }: { designFocus?: number; project: Project; preset?: Preset; state: StudioState; refresh: () => Promise<void>; onRequestGenerate: RequestGenerateFn; onOpenExternalGenerate: (presetIds: string[]) => void; onOpenReferences: () => void; onOpenRollback: (tab: RollbackTab) => void; onEdit: (asset: Asset) => void; onPresetDeleted: () => void; onClose: () => void }) {
+export function Inspector({ designFocus, project, preset, state, refresh, onResizeWidth, onResetWidth, onRequestGenerate, onOpenExternalGenerate, onOpenReferences, onOpenRollback, onEdit, onPresetDeleted, onClose }: { designFocus?: number; project: Project; preset?: Preset; state: StudioState; refresh: () => Promise<void>; onResizeWidth?: (width: number) => void; onResetWidth?: () => void; onRequestGenerate: RequestGenerateFn; onOpenExternalGenerate: (presetIds: string[]) => void; onOpenReferences: () => void; onOpenRollback: (tab: RollbackTab) => void; onEdit: (asset: Asset) => void; onPresetDeleted: () => void; onClose: () => void }) {
   const [tab, setTab] = useState<'preset' | 'character' | 'design'>('preset');
+  const [resizing, setResizing] = useState(false);
   useEffect(() => { if (preset) setTab('preset'); }, [preset?.id]);
-  useEffect(() => { setTab(designFocus ? 'design' : 'preset'); }, [designFocus]);
+  useEffect(() => { if (designFocus) setTab('design'); }, [designFocus]);
   const effectiveModel: Model = (project.stylePresetId ? state.styles.find(s => s.id === project.stylePresetId)?.generation?.model : undefined) ?? state.settings.model;
-  return <aside className="inspector"><div className="inspector-tabs" role="tablist" aria-label="편집 대상"><button role="tab" aria-selected={tab === 'preset'} className={tab === 'preset' ? 'active' : ''} onClick={() => setTab('preset')}>감정 프리셋</button><button role="tab" aria-selected={tab === 'design'} className={tab === 'design' ? 'active' : ''} onClick={() => setTab('design')}>캐릭터 디자인</button><button role="tab" aria-selected={tab === 'character'} className={tab === 'character' ? 'active' : ''} onClick={() => setTab('character')}>캐릭터 시트</button><IconButton className="inspector-close-btn" label="편집 패널 닫기" onClick={onClose}><X size={16} /></IconButton></div><div className="inspector-body">{tab === 'preset' ? preset ? <PresetForm key={preset.id} project={project} preset={preset} state={state} effectiveModel={effectiveModel} refresh={refresh} onRequestGenerate={onRequestGenerate} onOpenExternalGenerate={onOpenExternalGenerate} onOpenRollback={onOpenRollback} onEdit={onEdit} onDeleted={onPresetDeleted} /> : <EmptyState icon={<ImagePlus size={25} />} title="프리셋을 선택하세요">에셋 타일을 누르면 감정 태그와 이미지를 편집할 수 있어요.</EmptyState> : tab === 'design' ? <CharacterDesignPanel key={project.id} project={project} model={effectiveModel} /> : <CharacterForm key={project.id} project={project} state={state} effectiveModel={effectiveModel} refresh={refresh} onOpenReferences={onOpenReferences} onOpenRollback={onOpenRollback} />}</div></aside>;
+
+  const startResize = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!onResizeWidth) return;
+    event.preventDefault();
+    setResizing(true);
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
+    const onMove = (moveEvent: PointerEvent) => {
+      const maxWidth = Math.max(360, Math.min(960, Math.floor(window.innerWidth * 0.68)));
+      const next = Math.round(Math.max(300, Math.min(maxWidth, window.innerWidth - moveEvent.clientX)));
+      onResizeWidth(next);
+    };
+    const onUp = () => {
+      setResizing(false);
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
+  return <aside className={`inspector ${resizing ? 'resizing' : ''}`}>
+    {onResizeWidth && (
+      <div
+        className="inspector-resizer"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="편집 패널 너비 조절 (드래그하여 크기 조절, 더블클릭 시 기본 크기)"
+        title="좌우로 드래그해서 너비 조절 · 더블클릭하면 기본 크기로 돌아가요"
+        onPointerDown={startResize}
+        onDoubleClick={() => onResetWidth?.()}
+      />
+    )}
+    <div className="inspector-tabs" role="tablist" aria-label="편집 대상"><button role="tab" aria-selected={tab === 'preset'} className={tab === 'preset' ? 'active' : ''} onClick={() => setTab('preset')}>감정 프리셋</button><button role="tab" aria-selected={tab === 'design'} className={tab === 'design' ? 'active' : ''} onClick={() => setTab('design')}>캐릭터 디자인</button><button role="tab" aria-selected={tab === 'character'} className={tab === 'character' ? 'active' : ''} onClick={() => setTab('character')}>캐릭터 시트</button><IconButton className="inspector-close-btn" label="편집 패널 닫기" onClick={onClose}><X size={16} /></IconButton></div><div className="inspector-body">{tab === 'preset' ? preset ? <PresetForm key={preset.id} project={project} preset={preset} state={state} effectiveModel={effectiveModel} refresh={refresh} onRequestGenerate={onRequestGenerate} onOpenExternalGenerate={onOpenExternalGenerate} onOpenRollback={onOpenRollback} onEdit={onEdit} onDeleted={onPresetDeleted} /> : <EmptyState icon={<ImagePlus size={25} />} title="프리셋을 선택하세요">에셋 타일을 누르면 감정 태그와 이미지를 편집할 수 있어요.</EmptyState> : tab === 'design' ? <CharacterDesignPanel key={project.id} project={project} model={effectiveModel} /> : <CharacterForm key={project.id} project={project} state={state} effectiveModel={effectiveModel} refresh={refresh} onOpenReferences={onOpenReferences} onOpenRollback={onOpenRollback} />}</div></aside>;
 }
 
 const QUICK_FRAMINGS = ['upper body', 'cowboy shot', 'full body', 'portrait', 'close-up', 'from above', 'pov'] as const;

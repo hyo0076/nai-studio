@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { BookOpen, Bot, Cable, Check, Copy, KeyRound, LockKeyhole, Palette, Plus, RefreshCw, ShieldCheck, SlidersHorizontal, Sparkles, Trash2 } from 'lucide-react';
-import type { Account, Settings, StudioState, UpdateCheckResult } from '../shared/types';
+import { BookOpen, Bot, Cable, Check, Copy, HardDrive, KeyRound, LockKeyhole, Palette, Plus, RefreshCw, ShieldCheck, SlidersHorizontal, Sparkles, Trash2 } from 'lucide-react';
+import type { Account, Settings, StorageCleanupResult, StorageCleanupTarget, StorageSummary, StudioState, UpdateCheckResult } from '../shared/types';
 import { api } from './api';
 import { Button, CopyButton, Dialog, EmptyState, ErrorNotice, Field, IconButton, Toggle, useTask } from './components';
 import { LlmSettingsPanel } from './LlmSettingsPanel';
@@ -8,7 +8,7 @@ import { ModulesPanel } from './ModulesPanel';
 import { isSkipReferenceAnlasConfirm, setSkipReferenceAnlasConfirm } from './ReferenceDialog';
 import { ThemePickerPanel, type ThemeId } from './ThemePicker';
 
-type Tab = 'prompts' | 'generation' | 'theme' | 'modules' | 'llm' | 'accounts' | 'integration';
+type Tab = 'prompts' | 'generation' | 'theme' | 'modules' | 'llm' | 'accounts' | 'storage' | 'integration';
 const models = [['v4.5-full', 'V4.5 Full'], ['v4.5-curated', 'V4.5 Curated'], ['v5-full', 'V5 Full'], ['v5-curated', 'V5 Curated']];
 
 export function SettingsDialog({ state, theme, onSelectTheme, onOpenChangelog, onClose, refresh, initialTab = 'prompts' }: { state: StudioState; theme: ThemeId; onSelectTheme: (theme: ThemeId) => void; onOpenChangelog?: () => void; onClose: () => void; refresh: () => Promise<void>; initialTab?: Tab }) {
@@ -24,7 +24,7 @@ export function SettingsDialog({ state, theme, onSelectTheme, onOpenChangelog, o
   const number = (key: keyof Settings, label: string, min: number, max?: number, step = 1, hint?: string) => <Field label={label} hint={hint}><input type="number" min={min} max={max} step={step} value={draft[key] as number} onChange={event => change(key, Number(event.target.value) as never)} /></Field>;
   return <Dialog className="settings-dialog" title="스튜디오 설정" onClose={onClose} footer={tab === 'prompts' || tab === 'generation' ? <><span className="save-indicator">{saved && <><Check size={15} /> 저장됨</>}</span><Button onClick={onClose}>닫기</Button><Button variant="primary" busy={task.busy} onClick={() => void task.run(async () => { await api('/api/settings', 'POST', draft); setSaved(true); })}>설정 저장</Button></> : tab === 'theme' ? <Button variant="primary" onClick={onClose}>닫기</Button> : undefined}>
     <div className="settings-tabs" role="tablist" aria-label="설정 분류">{([
-      ['prompts', '화풍·퀄리티', LockKeyhole], ['generation', '생성 설정', SlidersHorizontal], ['theme', '테마', Palette], ['modules', '모듈·가이드북', BookOpen], ['llm', '내장 AI API', Bot], ['accounts', 'NAI 계정', KeyRound], ['integration', 'AI 연동', Cable],
+      ['prompts', '화풍·퀄리티', LockKeyhole], ['generation', '생성 설정', SlidersHorizontal], ['theme', '테마', Palette], ['modules', '모듈·가이드북', BookOpen], ['llm', '내장 AI API', Bot], ['accounts', 'NAI 계정', KeyRound], ['storage', '저장공간', HardDrive], ['integration', 'AI 연동', Cable],
     ] as const).map(([key, label, Icon]) => <button key={key} role="tab" aria-selected={tab === key} className={tab === key ? 'active' : ''} onClick={() => setTab(key)}><Icon size={16} />{label}</button>)}</div>
     <ErrorNotice message={task.error} onDismiss={() => task.setError(null)} />
     {tab === 'prompts' && <div className="settings-content">
@@ -58,29 +58,15 @@ export function SettingsDialog({ state, theme, onSelectTheme, onOpenChangelog, o
         checked={Boolean(draft.allowAiCharacterPosition)}
         onChange={value => change('allowAiCharacterPosition', value)}
       />
-      <Field
-        label="폴더 내 복장별 같은 프리셋 포즈 중복 금지"
-        hint={
-          (draft.folderPoseGuardMode ?? (draft.preventDuplicateFolderPresetPoses ? 'strict' : 'off')) === 'strict'
-            ? '2단계(강력): 같은 폴더의 다른 복장과 동일 프리셋 키에 포즈·손동작·각도 태그가 1개만 겹쳐도 저장을 반려하고, 폴더 일괄 설계는 자동으로 1명씩 순차 실행돼요.'
-            : (draft.folderPoseGuardMode ?? (draft.preventDuplicateFolderPresetPoses ? 'strict' : 'off')) === 'moderate'
-              ? '1단계(보통): 같은 폴더의 다른 복장과 동일 프리셋 키의 프롬프트·자연어 지침이 60% 이상 일치할 때만 저장을 반려하고, 폴더 일괄 설계는 자동으로 1명씩 순차 실행돼요.'
-              : '꺼짐: 같은 폴더 내 캐릭터끼리 포즈 중복 검사를 하지 않아요.'
-        }
-      >
-        <select
-          value={draft.folderPoseGuardMode ?? (draft.preventDuplicateFolderPresetPoses ? 'strict' : 'off')}
-          onChange={event => {
-            const mode = event.target.value as 'off' | 'moderate' | 'strict';
-            setSaved(false);
-            setDraft(current => ({ ...current, folderPoseGuardMode: mode, preventDuplicateFolderPresetPoses: mode !== 'off' }));
-          }}
-        >
-          <option value="off">꺼짐 (제한 없음)</option>
-          <option value="moderate">1단계 · 보통 (지침 60% 이상 일치 시 반려)</option>
-          <option value="strict">2단계 · 강력 (포즈·손동작·각도 1개라도 겹치면 반려)</option>
-        </select>
-      </Field>
+      <Toggle
+        label="폴더 내 복장별 같은 프리셋 포즈 중복 금지 (30% 제한 · 3개마다 리셋)"
+        hint="켜면 같은 폴더의 다른 복장과 동일 프리셋 키의 프롬프트·자연어 지침이 30% 이상 일치할 때 저장을 반려하고, 3개 복장이 지나면 4번째부터 비교 기록을 리셋해 새로 시작해요. 폴더 일괄 설계는 자동으로 1명씩 순차 실행돼요."
+        checked={(draft.folderPoseGuardMode ?? (draft.preventDuplicateFolderPresetPoses ? 'moderate' : 'off')) !== 'off'}
+        onChange={enabled => {
+          setSaved(false);
+          setDraft(current => ({ ...current, folderPoseGuardMode: enabled ? 'moderate' : 'off', preventDuplicateFolderPresetPoses: enabled }));
+        }}
+      />
       <div className="form-grid">{number('steps', 'Steps', 1, 50)}{number('guidance', 'Prompt Guidance (CFG)', 0, draft.model.startsWith('v5') ? 10 : 20, 0.1, draft.model.startsWith('v5') ? 'V5: 최대 10' : undefined)}{number('cfgRescale', 'CFG 스케일링 (Guidance Rescale)', 0, 1, 0.05, '0 ~ 1 · 색감 타는 현상 완화 (기본 0)')}</div>
       <div className="form-grid"><Field label="Sampler" hint={draft.model.startsWith('v5') && draft.sampler === 'ddim_v3' ? 'V5에서는 DDIM 이외의 sampler를 선택해 주세요.' : undefined}><select value={draft.sampler} onChange={event => change('sampler', event.target.value)}>{['k_euler_ancestral', 'k_euler', 'k_dpmpp_2s_ancestral', 'k_dpmpp_2m', 'k_dpmpp_sde', 'k_dpmpp_2m_sde', 'ddim_v3'].map(value => <option value={value} key={value} disabled={value === 'ddim_v3' && draft.model.startsWith('v5')}>{value}</option>)}</select></Field><Field label="전체 기본 Seed" hint="프리셋별 고정 Seed가 없을 때만 사용돼요. 비워 두면 무작위예요."><input type="number" min={0} max={4294967295} value={draft.seed ?? ''} placeholder="무작위" onChange={event => change('seed', event.target.value === '' ? null : Number(event.target.value))} /></Field></div>
       <section className="form-section"><h3>대량 생성 및 Anlas 허용</h3>{number('delayMs', '요청 사이 대기 시간 (ms)', 0, 120000, 100)}<Toggle label="사용 가능한 계정으로 자동 전환" checked={draft.autoSwitchAccounts} onChange={value => change('autoSwitchAccounts', value)} />{number('minQuotaPercent', '계정 전환 기준 (%)', 0, 100, 1, '남은 무료 생성량이 이 기준 이하면 다음 계정을 확인해요.')}<Toggle label="무료 범위 초과 생성 허용 (Anlas 사용)" hint="켜면 Opus 무료 범위(1,048,576px · 28 Steps)보다 큰 고해상도(예: 1024×1536)나 AI 자동 레퍼런스 생성을 허용해요." checked={draft.allowAnlas} onChange={value => change('allowAnlas', value)} /><Toggle label="레퍼런스 생성 시 Anlas 사용 확인창 띄우기" hint="끄면 ‘더 이상 묻지 않기’ 상태가 되어 레퍼런스가 켜져 있어도 바로 생성해요." checked={askRefAnlas} onChange={value => { setAskRefAnlas(value); setSkipReferenceAnlasConfirm(!value); }} /></section>
@@ -101,6 +87,7 @@ export function SettingsDialog({ state, theme, onSelectTheme, onOpenChangelog, o
     {tab === 'modules' && <ModulesPanel state={state} refresh={refresh} />}
     {tab === 'llm' && <LlmSettingsPanel state={state} refresh={refresh} />}
     {tab === 'accounts' && <AccountsPanel state={state} refresh={refresh} />}
+    {tab === 'storage' && <StoragePanel refresh={refresh} />}
     {tab === 'integration' && <IntegrationPanel />}
   </Dialog>;
 }
@@ -159,6 +146,163 @@ function RisuIntegrationPanel() {
       {copyStatus !== 'idle' && <p className="field-hint" role="status">{copyStatus === 'copied' ? '연결 주소를 복사했어요.' : '자동 복사를 사용할 수 없어요. 선택된 주소를 Ctrl+C로 직접 복사해 주세요.'}</p>}
     </> : <Button busy={task.busy} onClick={() => void load()}><RefreshCw size={16} />{task.error ? '툴 연결 주소 다시 불러오기' : '툴 연결 주소 불러오기'}</Button>}
   </section>;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(1)} KB`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb.toFixed(1)} MB`;
+  return `${(mb / 1024).toFixed(2)} GB`;
+}
+
+function StoragePanel({ refresh }: { refresh: () => Promise<void> }) {
+  const [summary, setSummary] = useState<StorageSummary | null>(null);
+  const [confirmKey, setConfirmKey] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const task = useTask();
+
+  const load = () => task.run(async () => {
+    setSummary(await api<StorageSummary>('/api/storage/summary'));
+  });
+
+  useEffect(() => { void load(); }, []);
+
+  const runCleanup = (label: string, targets: StorageCleanupTarget[]) => {
+    setConfirmKey(null);
+    setNotice(null);
+    void task.run(async () => {
+      const res = await api<StorageCleanupResult>('/api/storage/cleanup', 'POST', { targets });
+      setSummary(res.summary);
+      setNotice(`${label} 완료: ${res.deletedCount.toLocaleString()}개 항목 정리 · ${formatBytes(res.freedBytes)} 용량을 확보했어요.`);
+      await refresh();
+    });
+  };
+
+  const renderConfirmButton = (
+    key: string,
+    label: string,
+    confirmLabel: string,
+    targets: StorageCleanupTarget[],
+    disabled: boolean,
+    variant: 'default' | 'danger' = 'default',
+  ) => {
+    if (confirmKey === key) {
+      return <div className="button-row">
+        <Button variant="danger" busy={task.busy} onClick={() => runCleanup(label, targets)}>
+          <Trash2 size={15} />{confirmLabel}
+        </Button>
+        <Button variant="ghost" disabled={task.busy} onClick={() => setConfirmKey(null)}>취소</Button>
+      </div>;
+    }
+    return <Button variant={variant} disabled={disabled || task.busy} onClick={() => { setNotice(null); setConfirmKey(key); }}>
+      <Trash2 size={15} />{label}
+    </Button>;
+  };
+
+  const protectedCount = summary ? summary.selectedAssets.count + summary.referenceAssets.count : 0;
+  const protectedBytes = summary ? summary.selectedAssets.bytes + summary.referenceAssets.bytes : 0;
+  const residualCount = summary ? summary.orphanAssets.count + summary.backups.count : 0;
+  const residualBytes = summary ? summary.orphanAssets.bytes + summary.backups.bytes : 0;
+  const safeCleanBytes = summary ? summary.exportsCache.bytes + residualBytes : 0;
+
+  return <div className="settings-content">
+    <div className="inline-note">
+      <ShieldCheck size={20} />
+      <p><strong>현재 채택된 프리셋 이미지와 레퍼런스는 절대 삭제되지 않아요.</strong> 아래에서 쌓인 이전 이미지 기록, 과거 내보내기 캐시, 잔여 에셋·백업만 골라 안전하게 비울 수 있어요.</p>
+    </div>
+    <ErrorNotice message={task.error} onDismiss={() => task.setError(null)} />
+    {notice && <p className="llm-test-ok" role="status">{notice}</p>}
+
+    <div className="section-heading">
+      <h3>데이터 폴더 용량 현황 {summary ? `(${formatBytes(summary.totalBytes)})` : ''}</h3>
+      <Button variant="ghost" busy={task.busy} onClick={() => { setConfirmKey(null); void load(); }}>
+        <RefreshCw size={15} />용량 다시 계산
+      </Button>
+    </div>
+
+    {!summary ? (
+      <p className="muted">{task.busy ? '저장공간을 분석하는 중…' : '저장공간 정보를 불러오지 못했어요.'}</p>
+    ) : (
+      <div className="accounts-list">
+        <div className="account-row">
+          <div className="account-heading">
+            <div><strong>보호 중인 현재 에셋 (삭제 제외)</strong><span className="tag accent">자동 보호</span></div>
+            <span className="llm-model-badge">{formatBytes(protectedBytes)}</span>
+          </div>
+          <div className="account-summary">
+            <span>채택된 프리셋 이미지: {summary.selectedAssets.count.toLocaleString()}장 ({formatBytes(summary.selectedAssets.bytes)})</span>
+            <span>레퍼런스 이미지: {summary.referenceAssets.count.toLocaleString()}장 ({formatBytes(summary.referenceAssets.bytes)})</span>
+            <span>총 {protectedCount.toLocaleString()}장 보호됨</span>
+          </div>
+        </div>
+
+        <div className="account-row">
+          <div className="account-heading">
+            <div><strong>이전 이미지 기록 (히스토리)</strong><span className="tag">{summary.historyAssets.count.toLocaleString()}장</span></div>
+            <span className="llm-model-badge">{formatBytes(summary.historyAssets.bytes)}</span>
+          </div>
+          <p className="field-hint">재생성하면서 밀려난 미채택 구버전 이미지들이에요. 삭제해도 현재 채택된 이미지·레퍼런스는 유지되지만, 더블클릭 ‘이전 기록으로 되돌리기’ 목록은 비워져요.</p>
+          {renderConfirmButton(
+            'history',
+            '이전 이미지 기록 삭제',
+            `정말 이전 기록 ${summary.historyAssets.count.toLocaleString()}장 (${formatBytes(summary.historyAssets.bytes)}) 삭제`,
+            ['history', 'vacuum'],
+            summary.historyAssets.count === 0,
+            'danger',
+          )}
+        </div>
+
+        <div className="account-row">
+          <div className="account-heading">
+            <div><strong>과거 내보내기 폴더 (data/exports)</strong><span className="tag">{summary.exportsCache.count.toLocaleString()}개</span></div>
+            <span className="llm-model-badge">{formatBytes(summary.exportsCache.bytes)}</span>
+          </div>
+          <p className="field-hint">예전에 WebP 내보내기·ZIP 다운로드를 할 때 생긴 임시 복사본이에요. 삭제해도 캐릭터·에셋 원본에는 전혀 영향이 없어요.</p>
+          {renderConfirmButton(
+            'exports',
+            '과거 내보내기 폴더 삭제',
+            `정말 내보내기 캐시 ${summary.exportsCache.count.toLocaleString()}개 (${formatBytes(summary.exportsCache.bytes)}) 삭제`,
+            ['exports'],
+            summary.exportsCache.count === 0,
+          )}
+        </div>
+
+        <div className="account-row">
+          <div className="account-heading">
+            <div><strong>잔여 에셋 · 백업 (찌꺼기 정리 + DB 최적화)</strong><span className="tag">{residualCount.toLocaleString()}개</span></div>
+            <span className="llm-model-badge">{formatBytes(residualBytes)}</span>
+          </div>
+          <div className="account-summary">
+            <span>잔여 에셋·고아 파일: {summary.orphanAssets.count.toLocaleString()}개 ({formatBytes(summary.orphanAssets.bytes)})</span>
+            <span>과거 백업(backups): {summary.backups.count.toLocaleString()}개 ({formatBytes(summary.backups.bytes)})</span>
+            <span>SQLite DB: {formatBytes(summary.databaseBytes)}</span>
+          </div>
+          <p className="field-hint">삭제된 캐릭터에 남은 잔여 에셋·고아 파일과 과거 백업을 정리하고 SQLite 데이터베이스 용량도 최적화(VACUUM)해요.</p>
+          {renderConfirmButton(
+            'residual',
+            '잔여 에셋 · 백업 삭제',
+            `정말 잔여 에셋·백업 ${residualCount.toLocaleString()}개 삭제 + DB 최적화`,
+            ['orphans', 'backups', 'vacuum'],
+            false,
+          )}
+        </div>
+
+        <section className="form-section">
+          <h3>안전한 찌꺼기 일괄 정리 (이전 이미지 기록 제외)</h3>
+          <p className="field-hint">과거 내보내기 폴더 + 잔여 에셋 + 과거 백업을 한 번에 비우고 DB를 최적화해요. (확보 예상: 약 {formatBytes(safeCleanBytes)} · 이전 이미지 기록은 유지)</p>
+          {renderConfirmButton(
+            'safe-all',
+            '내보내기 캐시 + 잔여 에셋·백업 한번에 정리',
+            `정말 안전 찌꺼기 (${formatBytes(safeCleanBytes)}) 한번에 정리`,
+            ['exports', 'orphans', 'backups', 'vacuum'],
+            summary.exportsCache.count === 0 && residualCount === 0,
+          )}
+        </section>
+      </div>
+    )}
+  </div>;
 }
 
 function IntegrationPanel() {

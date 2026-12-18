@@ -5,6 +5,8 @@ import AdmZip from 'adm-zip';
 import sharp from 'sharp';
 import { Store, id, now } from './store.js';
 import { EMOTIONS, type CharacterPosition, type CharacterPromptEntry, type CompanionCharacter, type PresetCharacterSlot, type Project, type ProjectFolder, type ProjectSnapshot, type SnapshotSource, type Preset, type Settings, type Asset, type Job, type Reference, type ExportOptions, type Account, type StylePreset, type GuideModule } from '../shared/types.js';
+import { BUILTIN_PRESET_CATALOG_MODULE_ID, getPresetPack } from './preset-catalog.js';
+import { addPresetPackSchema } from './validation.js';
 import { settingsSchema, projectCreateSchema, projectPatchSchema, presetSchema, batchSchema, uiBatchSchema, addReferencesFromAssetsSchema, manageReferencesSchema, exportSchema, agentPlanSchema, renamePresetsSchema, setPresetSeedSchema, updateStylePromptsSchema, folderStyleSchema, readModuleSchema, checkpointSchema, rollbackProjectSchema, rollbackFolderSchema, validateAgentTags, folderSchema, folderIdSchema, moveProjectsSchema } from './validation.js';
 import { BUILTIN_DANBOORU_OFFLINE_MODULE_ID, BUILTIN_E621_FURRY_MODULE_ID, BUILTIN_WORKFLOW_MODULE_ID } from './design-workflow.js';
 import { fetchSubscription, generateImage, NovelAIError, isFreeEligible } from './novelai.js';
@@ -262,6 +264,35 @@ export class Studio {
       throw new StudioError('비활성화(OFF)되었거나 존재하지 않는 모듈입니다. 사용자가 켠(ON) 모듈만 읽을 수 있습니다.', 403);
     }
     return { id: mod.id, name: mod.name, description: mod.description, content: mod.content };
+  }
+  addPresetPack(input: unknown) {
+    const data = addPresetPackSchema.parse(input);
+    if (!this.isModuleEnabled(BUILTIN_PRESET_CATALOG_MODULE_ID)) {
+      throw new StudioError('프리셋 묶음 카탈로그 모듈이 OFF입니다. 사용자가 모듈을 ON으로 켠 뒤 사용할 수 있습니다.', 403);
+    }
+    const pack = getPresetPack(data.packId);
+    if (!pack) throw new StudioError('알 수 없는 묶음입니다. read_module로 카탈로그의 packId를 확인하세요.', 400);
+    return this.store.transaction(() => {
+      const project = this.project(data.projectId);
+      if (project.revision !== data.sourceRevision) {
+        throw new StudioError('프리셋을 읽은 뒤 캐릭터가 수정되었습니다. 최신 캐릭터를 다시 읽고 추가하세요.', 409);
+      }
+      const existingKeys = new Set(project.presets.map(preset => preset.key));
+      const missing = pack.slots.filter(slot => !existingKeys.has(slot.key));
+      if (missing.length) {
+        this.recordSnapshot(project, 'manual', `${pack.label} 빈 묶음 추가 전 (rev ${project.revision})`);
+        project.presets.push(...missing.map(slot => ({
+          ...makePreset(slot.key, slot.label, ''), naturalLanguage: '', interpretation: '', basePrompt: '',
+        })));
+        project.revision++;
+        project.updatedAt = now();
+        this.store.put('projects', project);
+      }
+      return {
+        projectId: project.id, packId: pack.id, added: missing.length, skipped: pack.slots.length - missing.length,
+        addedKeys: missing.map(slot => slot.key), sourceRevision: project.revision, sourceFingerprint: designSourceFingerprint(project),
+      };
+    });
   }
   private recordSnapshot(project: Project, source: SnapshotSource, label: string, batchId?: string | null): ProjectSnapshot {
     if (source === 'manual' && !batchId) {
@@ -825,9 +856,10 @@ export class Studio {
     const patch = settingsSchema.partial().parse(input);
     const merged = { ...this.store.settings, ...patch };
     if (patch.folderPoseGuardMode !== undefined) {
-      merged.preventDuplicateFolderPresetPoses = patch.folderPoseGuardMode !== 'off';
+      merged.folderPoseGuardMode = patch.folderPoseGuardMode === 'off' ? 'off' : 'moderate';
+      merged.preventDuplicateFolderPresetPoses = merged.folderPoseGuardMode !== 'off';
     } else if (patch.preventDuplicateFolderPresetPoses !== undefined) {
-      merged.folderPoseGuardMode = patch.preventDuplicateFolderPresetPoses ? 'strict' : 'off';
+      merged.folderPoseGuardMode = patch.preventDuplicateFolderPresetPoses ? 'moderate' : 'off';
     } else {
       merged.folderPoseGuardMode = resolveFolderPoseGuardMode(merged);
       merged.preventDuplicateFolderPresetPoses = merged.folderPoseGuardMode !== 'off';
@@ -903,7 +935,7 @@ export class Studio {
         const poseConflicts = findSiblingPoseConflicts(project, plan.presets, this.folderSiblings(project), poseGuardMode);
         if (poseConflicts.length) {
           throw new StudioError(
-            `같은 폴더 내 다른 복장과 동일한 프리셋 포즈가 감지되어 저장이 차단되었습니다 (${poseGuardMode === 'moderate' ? '1단계 · 60% 일치 제한' : '2단계 · 강력'}). 아래 프리셋의 포즈·손동작·구도를 다른 복장과 겹치지 않게 수정해 다시 제출하세요:\n${poseConflicts.map(c => `- ${c.message}`).join('\n')}`,
+            `같은 폴더 내 다른 복장과 프리셋 포즈·지침이 30% 이상 일치해 저장이 차단되었습니다 (3개 복장마다 자동 리셋). 아래 프리셋의 포즈·구도·연출을 더 다르게 수정해 다시 제출하세요:\n${poseConflicts.map(c => `- ${c.message}`).join('\n')}`,
             400,
           );
         }

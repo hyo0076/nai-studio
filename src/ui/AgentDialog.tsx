@@ -628,17 +628,17 @@ export function AgentDialog({
                   <Button variant="ghost" disabled={isRunning} onClick={() => setSelectedIds(folderProjects.filter(p => !p.characterTags.trim() || !p.design).map(p => p.id))}>미설계만</Button>
                   <Button variant="ghost" disabled={isRunning} onClick={() => setSelectedIds([])}>해제</Button>
                   {(() => {
-                    const poseMode = state.settings.folderPoseGuardMode ?? (state.settings.preventDuplicateFolderPresetPoses ? 'strict' : 'off');
+                    const poseMode = state.settings.folderPoseGuardMode ?? (state.settings.preventDuplicateFolderPresetPoses ? 'moderate' : 'off');
                     const seqLocked = poseMode !== 'off';
                     return (
                       <select
                         aria-label="동시 실행 수"
                         value={seqLocked ? 1 : concurrency}
                         disabled={isRunning || seqLocked}
-                        title={seqLocked ? `폴더 내 복장별 포즈 중복 금지(${poseMode === 'moderate' ? '1단계' : '2단계'}) 모드가 켜져 있어 1명씩 순차 실행됩니다.` : undefined}
+                        title={seqLocked ? '폴더 내 복장별 포즈 중복 금지(30% 제한 · 3개마다 리셋) 모드가 켜져 있어 1명씩 순차 실행됩니다.' : undefined}
                         onChange={event => setConcurrency(Number(event.target.value))}
                       >
-                        <option value={1}>{seqLocked ? `동시 1명 (포즈 중복 방지 ${poseMode === 'moderate' ? '1단계' : '2단계'} 순차)` : '동시 1명 (안전)'}</option>
+                        <option value={1}>{seqLocked ? '동시 1명 (포즈 중복 금지 30% · 3개 리셋 순차)' : '동시 1명 (안전)'}</option>
                         <option value={2}>동시 2명 (추천)</option>
                         <option value={3}>동시 3명 (빠름)</option>
                       </select>

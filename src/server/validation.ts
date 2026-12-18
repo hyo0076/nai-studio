@@ -55,6 +55,7 @@ export const projectCreateSchema = z.object({ name: makeName(), exportName: make
 export const projectPatchSchema = z.object({ name: makeName().optional(), exportName: makeName().optional(), stylePresetId: makeName().nullable().optional(), sheet: z.string().max(1000000).optional(), characterTags: makeText().optional(), characterNaturalLanguage: makeText().optional(), negativeTags: makeText().optional(), companionCharacters: z.array(companionCharacterSchema).max(5).optional(), references: z.array(referenceSchema).max(16).optional() }).strict();
 export const folderStyleSchema = z.object({ stylePresetId: makeName().nullable(), overwriteExisting: z.boolean().optional() }).strict();
 export const readModuleSchema = z.object({ moduleId: makeName() }).strict();
+export const addPresetPackSchema = z.object({ projectId: makeName(), packId: makeName(), sourceRevision: z.number().int().positive() }).strict();
 export const checkpointSchema = z.object({ label: z.string().trim().max(160).optional() }).strict();
 export const rollbackProjectSchema = z.object({ snapshotId: makeName(), presetKey: makeEmotionKey().optional(), restoreImageSelections: z.boolean().optional() }).strict();
 export const rollbackFolderSchema = z.object({ mode: z.enum(['last-ai', 'batch']), batchId: makeName().optional(), restoreImageSelections: z.boolean().optional() }).strict();

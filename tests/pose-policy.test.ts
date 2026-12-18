@@ -9,7 +9,12 @@ import type { AddressInfo } from 'node:net';
 import { Store } from '../src/server/store.js';
 import { Studio } from '../src/server/studio.js';
 import { createApp, runAutomation } from '../src/server/index.js';
-import { extractPresetPoseSignature, findSiblingPoseConflicts } from '../src/server/pose-policy.js';
+import {
+  buildSiblingPresetPoseSummary,
+  extractPresetPoseSignature,
+  findSiblingPoseConflicts,
+  resolveFolderPoseGuardMode,
+} from '../src/server/pose-policy.js';
 import { mechanicalPlan } from './helpers.js';
 import type { LlmRunState, Project } from '../src/shared/types.js';
 
@@ -26,81 +31,136 @@ function makePresetOverrides(
   return plan;
 }
 
-test('pose-policy blocks duplicate poses on same preset key while allowing expressions/gaze and distinct poses', () => {
-  const folderId = '11111111-1111-4111-8111-111111111111';
-  const sib = {
-    id: 'sib-1',
-    name: '교복',
-    exportName: 'school',
+function makeMockOutfit(id: string, name: string, folderId: string | null, prompt: string, framing = 'upper body', updatedAt = ''): Project {
+  return {
+    id,
+    name,
+    exportName: id,
     folderId,
     sheet: '소녀.',
     characterTags: '',
     negativeTags: '',
     references: [],
     revision: 1,
-    createdAt: '',
-    updatedAt: '',
+    createdAt: updatedAt,
+    updatedAt,
     presets: [
-      { id: 'p1', key: 'smile', label: '미소', prompt: 'smile, blush, hand on cheek, looking away', framing: 'upper body', negativePrompt: '', enabled: true, resultAssetId: null, revision: 1, suppressed: false },
-      { id: 'p2', key: 'neutral', label: '기본', prompt: 'calm, standing, looking at viewer', framing: 'cowboy shot', negativePrompt: '', enabled: true, resultAssetId: null, revision: 1, suppressed: false },
-      { id: 'p3', key: 'angry', label: '화남', prompt: 'angry, furrowed brow, arms crossed', framing: 'upper body', negativePrompt: '', enabled: true, resultAssetId: null, revision: 1, suppressed: false, naturalLanguage: 'She folds her arms tightly across her chest while glaring sharply toward the camera.' },
+      { id: `${id}-happy`, key: 'happy', label: '기쁨', prompt, framing, negativePrompt: '', enabled: true, resultAssetId: null, revision: 1, suppressed: false },
     ],
   } as Project;
-  const target = { ...sib, id: 'tgt-1', name: '수영복', presets: [] } as Project;
+}
 
-  // Signature check: pure expressions & gaze are NOT distinctive poses
-  const sig = extractPresetPoseSignature({ prompt: 'smile, blush, looking away, looking down, hand on cheek', framing: 'upper body' });
+test('pose-policy enforces 30% similarity threshold (no strict single-tag block) and normalizes legacy strict setting', () => {
+  assert.equal(resolveFolderPoseGuardMode({ folderPoseGuardMode: 'strict' }), 'moderate');
+  assert.equal(resolveFolderPoseGuardMode({ folderPoseGuardMode: 'off' }), 'off');
+  assert.equal(resolveFolderPoseGuardMode({ preventDuplicateFolderPresetPoses: true }), 'moderate');
+
+  const folderId = '11111111-1111-4111-8111-111111111111';
+  const sib = {
+    ...makeMockOutfit('sib-1', '교복', folderId, 'smile, head tilt, hand on cheek, open mouth, blush', 'upper body', '2026-12-18T01:00:00.000Z'),
+    presets: [
+      { id: 'p1', key: 'happy', label: '기쁨', prompt: 'smile, head tilt, hand on cheek, open mouth, blush', framing: 'upper body', negativePrompt: '', enabled: true, resultAssetId: null, revision: 1, suppressed: false },
+      { id: 'p2', key: 'angry', label: '화남', prompt: 'angry, furrowed brow, arms crossed', framing: 'upper body', negativePrompt: '', enabled: true, resultAssetId: null, revision: 1, suppressed: false, naturalLanguage: 'Standing sharply with folded arms glaring directly across bright classroom corridor' },
+    ],
+  } as Project;
+  const target = makeMockOutfit('tgt-1', '수영복', folderId, '', 'upper body');
+
+  const sig = extractPresetPoseSignature({ prompt: 'smile, blush, looking away, hand on cheek', framing: 'upper body' });
   assert.deepEqual([...sig.distinctivePoseTags], ['hand on cheek']);
-  assert.deepEqual([...sig.framingTags], ['upper body']);
 
-  // 1. Overlapping distinctive pose on same key -> blocked
-  const dupPose = findSiblingPoseConflicts(target, [
-    { key: 'smile', prompt: 'smile, wink, hand on cheek', framing: 'cowboy shot', enabled: true },
+  // 1. >= 30% tag overlap (3 of 9 union = 33.3%) -> blocked!
+  const overlap33 = findSiblingPoseConflicts(target, [
+    { key: 'happy', prompt: 'smile, head tilt, peace sign, wink, leaning forward', framing: 'upper body', enabled: true },
   ], [sib]);
-  assert.equal(dupPose.length, 1);
-  assert.equal(dupPose[0]!.reason, 'distinctive_pose');
-  assert.ok(dupPose[0]!.overlappingTags.includes('hand on cheek'));
+  assert.equal(overlap33.length, 1);
+  assert.equal(overlap33[0]!.reason, 'prompt_similarity');
 
-  // 2. Different distinctive pose on same key (even with shared smile, blush, looking away, upper body) -> allowed
-  const distinctPose = findSiblingPoseConflicts(target, [
-    { key: 'smile', prompt: 'smile, blush, looking away, arms behind back', framing: 'upper body', enabled: true },
+  // 2. < 30% tag overlap (only 1 shared pose tag 'head tilt' out of 11 union = 9%) -> allowed even though pose tag overlaps!
+  const overlapLow = findSiblingPoseConflicts(target, [
+    { key: 'happy', prompt: 'grin, head tilt, peace sign, leaning forward, wink', framing: 'cowboy shot', enabled: true },
   ], [sib]);
-  assert.equal(distinctPose.length, 0);
+  assert.equal(overlapLow.length, 0);
 
-  // 3. Bare unvaried stance/framing repeated on same key -> blocked
-  const bareStance = findSiblingPoseConflicts(target, [
-    { key: 'neutral', prompt: 'gentle smile, standing, looking at viewer', framing: 'cowboy shot', enabled: true },
-  ], [sib]);
-  assert.equal(bareStance.length, 1);
-  assert.equal(bareStance[0]!.reason, 'bare_stance');
-
-  // 4. Same pose on a DIFFERENT preset key -> allowed
+  // 3. Same prompt on a DIFFERENT preset key -> allowed
   const diffKey = findSiblingPoseConflicts(target, [
-    { key: 'blush', prompt: 'blush, hand on cheek', framing: 'upper body', enabled: true },
+    { key: 'excited', prompt: 'smile, head tilt, hand on cheek, open mouth, blush', framing: 'upper body', enabled: true },
   ], [sib]);
   assert.equal(diffKey.length, 0);
 
-  // 5. V5 natural language copy on same key -> blocked
-  const nlCopy = findSiblingPoseConflicts(target, [
-    { key: 'angry', prompt: 'angry, furrowed brow, hands on hips', framing: 'upper body', enabled: true, naturalLanguage: 'She folds her arms tightly across her chest while glaring sharply toward the camera.' },
+  // 4. V5 natural language >= 30% word overlap (5 of 13 union = 38.5%) -> blocked, < 30% -> allowed
+  const nlOverlap = findSiblingPoseConflicts(target, [
+    { key: 'angry', prompt: 'pout, hands on hips, turning away, clenched fists, dramatic shadow', framing: 'full body', enabled: true, naturalLanguage: 'Standing sharply with folded arms glaring beside dark hallway window' },
   ], [sib]);
-  assert.equal(nlCopy.length, 1);
-  assert.equal(nlCopy[0]!.reason, 'natural_language');
+  assert.equal(nlOverlap.length, 1);
+  assert.equal(nlOverlap[0]!.reason, 'natural_language');
 
-  // 6. Unfiled project (folderId = null) -> never blocked
+  const nlDistinct = findSiblingPoseConflicts(target, [
+    { key: 'angry', prompt: 'pout, hands on hips, turning away, clenched fists, dramatic shadow', framing: 'full body', enabled: true, naturalLanguage: 'Pacing nervously outdoors gripping umbrella handle beneath stormy evening drizzle' },
+  ], [sib]);
+  assert.equal(nlDistinct.length, 0);
+
+  // 5. Unfiled project (folderId = null) -> never blocked
   const unfiled = findSiblingPoseConflicts({ ...target, folderId: null }, [
-    { key: 'smile', prompt: 'smile, hand on cheek', framing: 'upper body', enabled: true },
+    { key: 'happy', prompt: 'smile, head tilt, hand on cheek, open mouth, blush', framing: 'upper body', enabled: true },
   ], [{ ...sib, folderId: null }]);
   assert.equal(unfiled.length, 0);
 });
 
-test('get_design_brief exposes siblingPresetPoses and saveAgentPlan blocks duplicate poses even with a saved StylePreset', async () => {
+test('pose-policy resets after every 3 outfits (4th and 7th reset, 5th compares only with 4th)', () => {
+  const folderId = '22222222-2222-4222-8222-222222222222';
+  const o1 = makeMockOutfit('o1', '복장1', folderId, 'smile, hand on cheek, head tilt, blush', 'upper body', '2026-12-18T01:01:00.000Z');
+  const o2 = makeMockOutfit('o2', '복장2', folderId, 'grin, peace sign, wink, leaning forward', 'cowboy shot', '2026-12-18T01:02:00.000Z');
+  const o3 = makeMockOutfit('o3', '복장3', folderId, 'laughing, arms behind back, looking over shoulder, tiptoes', 'full body', '2026-12-18T01:03:00.000Z');
+  const o4 = makeMockOutfit('o4', '복장4', folderId, 'smile, hand on cheek, head tilt, blush', 'upper body', '2026-12-18T01:04:00.000Z');
+  const o5 = makeMockOutfit('o5', '복장5', folderId, 'grin, peace sign, wink, leaning forward', 'cowboy shot', '2026-12-18T01:05:00.000Z');
+  const o6 = makeMockOutfit('o6', '복장6', folderId, 'laughing, arms behind back, looking over shoulder, tiptoes', 'full body', '2026-12-18T01:06:00.000Z');
+  const target = makeMockOutfit('target', '다음복장', folderId, '');
+
+  // After 2 outfits: compares against o1 & o2
+  const sum2 = buildSiblingPresetPoseSummary(target, [o1, o2]);
+  assert.deepEqual(sum2.happy?.map(e => e.characterName), ['복장1', '복장2']);
+
+  // After 3 outfits: 4th outfit RESETS! Summary is empty and reusing o1's pose is allowed
+  const sum3 = buildSiblingPresetPoseSummary(target, [o1, o2, o3]);
+  assert.equal(sum3.happy, undefined);
+  assert.equal(
+    findSiblingPoseConflicts(target, [{ key: 'happy', prompt: 'smile, hand on cheek, head tilt, blush', framing: 'upper body', enabled: true }], [o1, o2, o3]).length,
+    0,
+  );
+
+  // After 4 outfits: 5th outfit compares ONLY against o4 (not o1..o3)
+  const sum4 = buildSiblingPresetPoseSummary(target, [o1, o2, o3, o4]);
+  assert.deepEqual(sum4.happy?.map(e => e.characterName), ['복장4']);
+  // Collides with o4 -> blocked
+  assert.equal(
+    findSiblingPoseConflicts(target, [{ key: 'happy', prompt: 'smile, hand on cheek, head tilt, blush', framing: 'upper body', enabled: true }], [o1, o2, o3, o4]).length,
+    1,
+  );
+  // Matches o2 (previous cycle) but differs from o4 -> allowed!
+  assert.equal(
+    findSiblingPoseConflicts(target, [{ key: 'happy', prompt: 'grin, peace sign, wink, leaning forward', framing: 'cowboy shot', enabled: true }], [o1, o2, o3, o4]).length,
+    0,
+  );
+
+  // After 5 outfits: 6th outfit compares against o4 & o5
+  const sum5 = buildSiblingPresetPoseSummary(target, [o1, o2, o3, o4, o5]);
+  assert.deepEqual(sum5.happy?.map(e => e.characterName), ['복장4', '복장5']);
+
+  // After 6 outfits: 7th outfit RESETS again!
+  const sum6 = buildSiblingPresetPoseSummary(target, [o1, o2, o3, o4, o5, o6]);
+  assert.equal(sum6.happy, undefined);
+  assert.equal(
+    findSiblingPoseConflicts(target, [{ key: 'happy', prompt: 'smile, hand on cheek, head tilt, blush', framing: 'upper body', enabled: true }], [o1, o2, o3, o4, o5, o6]).length,
+    0,
+  );
+});
+
+test('get_design_brief exposes siblingPresetPoses and saveAgentPlan blocks >=30% overlap even with a saved StylePreset', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'nai-pose-guard-'));
   const store = new Store(dir, randomBytes(32));
   const studio = new Studio(store, { startWorker: false });
 
   try {
-    // Save a StylePreset BEFORE enabling preventDuplicateFolderPresetPoses
     const style = store.put('styles', {
       id: 'style-1',
       name: '기존화풍',
@@ -117,53 +177,45 @@ test('get_design_brief exposes siblingPresetPoses and saveAgentPlan blocks dupli
     studio.updateProject(school.id, { stylePresetId: style.id });
     studio.updateProject(casual.id, { stylePresetId: style.id });
 
-    // Turn ON global setting
-    studio.saveSettings({ preventDuplicateFolderPresetPoses: true });
-    assert.equal(studio.resolveProjectSettings(studio.project(casual.id)).preventDuplicateFolderPresetPoses, true, 'Global pose uniqueness flag must not be overridden by older style presets');
+    // Turn ON global setting (legacy strict also normalizes to moderate)
+    studio.saveSettings({ folderPoseGuardMode: 'strict' });
+    assert.equal(store.settings.folderPoseGuardMode, 'moderate');
+    assert.equal(studio.resolveProjectSettings(studio.project(casual.id)).preventDuplicateFolderPresetPoses, true);
 
-    // Save first outfit (school) with specific poses
     const schoolLatest = studio.project(school.id);
     const schoolSettings = studio.resolveProjectSettings(schoolLatest);
-    const schoolPlan = makePresetOverrides(schoolLatest, schoolSettings, {
-      neutral: { prompt: 'calm, hands behind back, looking at viewer', framing: 'cowboy shot' },
-      happy: { prompt: 'smile, hand on cheek, head tilt', framing: 'upper body' },
+    const schoolOverrides: Record<string, { prompt: string; framing?: string }> = {};
+    schoolLatest.presets.forEach((p, idx) => {
+      schoolOverrides[p.key] = p.key === 'happy'
+        ? { prompt: 'smile, hand on cheek, head tilt, open mouth', framing: 'upper body' }
+        : { prompt: `school_tag_${idx}_a, school_tag_${idx}_b, school_tag_${idx}_c`, framing: 'upper body' };
     });
-    studio.saveAgentPlan(schoolPlan);
+    studio.saveAgentPlan(makePresetOverrides(schoolLatest, schoolSettings, schoolOverrides));
 
-    // Second outfit's get_design_brief must list school's poses & rule
     const brief = await runAutomation(studio, 'get_design_brief', { projectId: casual.id }) as {
       instructions: string;
       siblingPresetPoses?: Record<string, Array<{ characterName: string; poseTags: string[] }>>;
     };
-    assert.ok(brief.instructions.includes('Folder Outfit Pose-Uniqueness Mode'));
+    assert.ok(brief.instructions.includes('30% SIMILARITY LIMIT'));
     assert.ok(brief.siblingPresetPoses?.happy?.some(e => e.characterName === '에리스_교복' && e.poseTags.includes('hand on cheek')));
 
-    // Attempting to save casual with duplicate pose on 'happy' must throw 400
     const casualLatest = studio.project(casual.id);
     const casualSettings = studio.resolveProjectSettings(casualLatest);
-    // Give every other preset distinct poses, but collide ONLY on 'happy'
     const distinctMap: Record<string, { prompt: string; framing?: string }> = {};
-    const uniquePoses = [
-      'arms behind back', 'hand on hip', 'leaning forward', 'peace sign', 'arms crossed', 'finger to mouth',
-      'hands in pockets', 'looking over shoulder', 'hand on own chest', 'tugging clothes', 'skirt lift',
-      'waving', 'salute', 'praying', 'chin rest', 'open arms',
-    ];
     casualLatest.presets.forEach((p, idx) => {
-      distinctMap[p.key] = { prompt: `${p.key === 'happy' ? 'smile, hand on cheek' : `gentle expression, ${uniquePoses[idx % uniquePoses.length]}`}`, framing: 'upper body' };
+      distinctMap[p.key] = { prompt: `casual_tag_${idx}_x, casual_tag_${idx}_y, casual_tag_${idx}_z`, framing: 'cowboy shot' };
     });
-    // Also ensure neutral doesn't collide with school's 'hands behind back'
-    distinctMap.neutral = { prompt: 'calm, hands in pockets', framing: 'full body' };
+    // Collide >= 30% on 'happy'
+    distinctMap.happy = { prompt: 'smile, hand on cheek, head tilt, winking', framing: 'upper body' };
 
-    const collidingPlan = makePresetOverrides(casualLatest, casualSettings, distinctMap);
     assert.throws(
-      () => studio.saveAgentPlan(collidingPlan),
-      /같은 폴더 내 다른 복장과 동일한 프리셋 포즈가 감지되어 저장이 차단되었습니다[\s\S]*happy[\s\S]*에리스_교복[\s\S]*hand on cheek/,
+      () => studio.saveAgentPlan(makePresetOverrides(casualLatest, casualSettings, distinctMap)),
+      /30% 이상 일치해 저장이 차단되었습니다[\s\S]*happy[\s\S]*에리스_교복/,
     );
 
-    // Fix 'happy' to use a distinct pose -> succeeds!
-    distinctMap.happy = { prompt: 'smile, winking, peace sign', framing: 'cowboy shot' };
-    const fixedPlan = makePresetOverrides(casualLatest, casualSettings, distinctMap);
-    const savedCasual = studio.saveAgentPlan(fixedPlan);
+    // Fix 'happy' so overlap < 30% -> succeeds!
+    distinctMap.happy = { prompt: 'grin, peace sign, winking, leaning forward, energetic', framing: 'cowboy shot' };
+    const savedCasual = studio.saveAgentPlan(makePresetOverrides(casualLatest, casualSettings, distinctMap));
     assert.ok(savedCasual.presets.find(p => p.key === 'happy')?.prompt.includes('peace sign'));
   } finally {
     store.close();
@@ -199,11 +251,10 @@ test('folder batch AI run forces sequential concurrency=1 and shares previous ou
       const body = JSON.parse(String(init?.body ?? '{}')) as { messages: Array<{ role: string; content?: string }> };
       const userText = body.messages.find(m => m.role === 'user')?.content ?? '';
       reqIndex++;
-      // First call for o1: save o1's plan with a distinct pose on every preset
       if (reqIndex === 1) {
         seenUserBodies.push(userText);
         const plan1 = mechanicalPlan(studio.project(o1.id), studio.resolveProjectSettings(studio.project(o1.id)));
-        plan1.presets = plan1.presets.map((p, i) => ({ ...p, prompt: `expression_${i}, hand on cheek`, framing: 'upper body' }));
+        plan1.presets = plan1.presets.map((p, i) => ({ ...p, prompt: `o1_expr_${i}, hand on cheek, gentle gaze`, framing: 'upper body' }));
         return new Response(JSON.stringify({
           choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 't1', type: 'function', function: { name: 'apply_character_plan', arguments: JSON.stringify(plan1) } }] } }],
           usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
@@ -215,11 +266,10 @@ test('folder batch AI run forces sequential concurrency=1 and shares previous ou
           usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
         }), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
-      // Third call: o2 starts AFTER o1 finished -> its brief MUST contain o1's saved pose!
       if (reqIndex === 3) {
         seenUserBodies.push(userText);
         const plan2 = mechanicalPlan(studio.project(o2.id), studio.resolveProjectSettings(studio.project(o2.id)));
-        plan2.presets = plan2.presets.map((p, i) => ({ ...p, prompt: `expression_${i}, arms behind back`, framing: 'cowboy shot' }));
+        plan2.presets = plan2.presets.map((p, i) => ({ ...p, prompt: `o2_expr_${i}, arms behind back, energetic stance`, framing: 'cowboy shot' }));
         return new Response(JSON.stringify({
           choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 't2', type: 'function', function: { name: 'apply_character_plan', arguments: JSON.stringify(plan2) } }] } }],
           usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
@@ -248,71 +298,11 @@ test('folder batch AI run forces sequential concurrency=1 and shares previous ou
     assert.equal(done.status, 'completed');
     assert.equal(done.completedProjects, 2);
     assert.equal(seenUserBodies.length, 2);
-    assert.ok(seenUserBodies[1]!.includes('siblingPresetPoses'), 'Second outfit brief must contain siblingPresetPoses');
-    assert.ok(seenUserBodies[1]!.includes('복장1') && seenUserBodies[1]!.includes('hand on cheek'), 'Second outfit brief must see first outfit saved poses');
+    assert.ok(seenUserBodies[1]!.includes('siblingPresetPoses'));
+    assert.ok(seenUserBodies[1]!.includes('복장1') && seenUserBodies[1]!.includes('hand on cheek'));
   } finally {
     globalThis.fetch = origFetch;
     await new Promise<void>(resolve => server.close(() => resolve()));
-    store.close();
-    try { rmSync(dir, { recursive: true, force: true }); } catch {}
-  }
-});
-
-test('folderPoseGuardMode moderate (Tier 1: 60% overlap) allows 1 shared pose tag when overall prompt differs, but rejects >=60% overlap', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'nai-pose-tier1-'));
-  const store = new Store(dir, randomBytes(32));
-  const studio = new Studio(store, { startWorker: false });
-  try {
-    studio.saveSettings({ folderPoseGuardMode: 'moderate' });
-    assert.equal(store.settings.folderPoseGuardMode, 'moderate');
-    assert.equal(store.settings.preventDuplicateFolderPresetPoses, true);
-
-    const folder = studio.createFolder({ name: '1단계 테스트 폴더' });
-    const o1 = studio.createProject({ name: '교복', folderId: folder.id, sheet: '소녀.' });
-    const o2 = studio.createProject({ name: '사복', folderId: folder.id, sheet: '소녀.' });
-
-    const plan1 = makePresetOverrides(o1, studio.resolveProjectSettings(o1), {
-      happy: { prompt: 'smile, head tilt, hand on cheek, open mouth, blush', framing: 'upper body' },
-    });
-    studio.saveAgentPlan(plan1);
-
-    const brief = await runAutomation(studio, 'get_design_brief', { projectId: o2.id }) as { instructions: string };
-    assert.ok(brief.instructions.includes('TIER 1 MODERATE'));
-
-    // 1. Overlapping >= 60% of tags (5 of 7 union = 71%) -> rejected in Tier 1
-    const highOverlapConflicts = findSiblingPoseConflicts(o2, [
-      { key: 'happy', prompt: 'smile, head tilt, hand on cheek, open mouth, wink', framing: 'upper body', enabled: true },
-    ], [studio.project(o1.id)], 'moderate');
-    assert.equal(highOverlapConflicts.length, 1);
-    assert.equal(highOverlapConflicts[0]!.reason, 'prompt_similarity');
-
-    // 2. Sharing ONLY 1 pose tag ('head tilt') while overall prompt differs (<60%) -> allowed in Tier 1, blocked in Tier 2!
-    const lightOverlapInput = [
-      { key: 'happy', prompt: 'grin, head tilt, peace sign, leaning forward, wink', framing: 'cowboy shot', enabled: true },
-    ];
-    assert.equal(findSiblingPoseConflicts(o2, lightOverlapInput, [studio.project(o1.id)], 'moderate').length, 0);
-    assert.equal(findSiblingPoseConflicts(o2, lightOverlapInput, [studio.project(o1.id)], 'strict').length, 1);
-
-    // 3. V5 natural language >= 60% overlap -> rejected in Tier 1
-    const v5Sib = {
-      ...studio.project(o1.id),
-      presets: [{
-        ...studio.project(o1.id).presets[0]!,
-        key: 'happy',
-        prompt: 'smile, hand on cheek',
-        naturalLanguage: 'Tilting chin upward cheerfully resting elbow upon wooden cafe railing',
-      }],
-    };
-    const v5Dup = findSiblingPoseConflicts(o2, [{
-      key: 'happy',
-      prompt: 'grin, peace sign, leaning forward',
-      framing: 'full body',
-      naturalLanguage: 'Tilting chin upward happily resting elbow upon wooden cafe railing',
-      enabled: true,
-    }], [v5Sib], 'moderate');
-    assert.equal(v5Dup.length, 1);
-    assert.equal(v5Dup[0]!.reason, 'natural_language');
-  } finally {
     store.close();
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }

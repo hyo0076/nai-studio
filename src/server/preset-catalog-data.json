@@ -1,0 +1,653 @@
+{
+  "version": 1,
+  "packs": [
+    {
+      "id": "nsfw_basic",
+      "label": "NSFW 기본",
+      "groups": [
+        "basic"
+      ],
+      "slotCount": 11
+    },
+    {
+      "id": "nsfw_mega",
+      "label": "NSFW 메가",
+      "groups": [
+        "basic",
+        "mega_pose",
+        "mega_intro",
+        "mega_foreplay",
+        "mega_service",
+        "mega_sm",
+        "mega_other"
+      ],
+      "slotCount": 61
+    },
+    {
+      "id": "nsfw_basic_gradient",
+      "label": "NSFW 기본 그라데이션",
+      "groups": [
+        "basic"
+      ],
+      "intensityLevels": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "slotCount": 33
+    },
+    {
+      "id": "nsfw_mega_gradient",
+      "label": "NSFW 메가 그라데이션",
+      "groups": [
+        "basic",
+        "mega_pose",
+        "mega_intro",
+        "mega_foreplay",
+        "mega_service",
+        "mega_sm",
+        "mega_other"
+      ],
+      "intensityLevels": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "slotCount": 183
+    },
+    {
+      "id": "nsfw_closeup_basic",
+      "label": "NSFW 기본 확대",
+      "groups": [
+        "closeup_basic"
+      ],
+      "slotCount": 30
+    },
+    {
+      "id": "nsfw_closeup_mega",
+      "label": "NSFW 메가 확대",
+      "groups": [
+        "closeup_basic",
+        "closeup_tools",
+        "closeup_special"
+      ],
+      "slotCount": 50
+    }
+  ],
+  "groups": [
+    {
+      "id": "basic",
+      "label": "기본 대표 항목",
+      "items": [
+        {
+          "key": "sex_missionary",
+          "label": "정상위"
+        },
+        {
+          "key": "sex_doggy",
+          "label": "후배위"
+        },
+        {
+          "key": "sex_cowgirl",
+          "label": "기승위"
+        },
+        {
+          "key": "sex_standing",
+          "label": "입위"
+        },
+        {
+          "key": "sex_oral",
+          "label": "구강"
+        },
+        {
+          "key": "sex_reversecowgirl",
+          "label": "배면기승위"
+        },
+        {
+          "key": "sex_spooning",
+          "label": "스푸닝"
+        },
+        {
+          "key": "sex_masturbation",
+          "label": "단독자위"
+        },
+        {
+          "key": "sex_pronebone",
+          "label": "엎드려박기"
+        },
+        {
+          "key": "sex_lotus",
+          "label": "대면좌위"
+        },
+        {
+          "key": "sex_reverselotus",
+          "label": "배면좌위"
+        }
+      ]
+    },
+    {
+      "id": "mega_pose",
+      "label": "메가 추가 계열",
+      "items": [
+        {
+          "key": "sex_matingpress",
+          "label": "교배프레스"
+        },
+        {
+          "key": "sex_irrumatio",
+          "label": "이라마치오"
+        },
+        {
+          "key": "sex_anal",
+          "label": "애널"
+        },
+        {
+          "key": "sex_liftedcarry",
+          "label": "공중들박"
+        }
+      ]
+    },
+    {
+      "id": "mega_intro",
+      "label": "메가 도입·자세",
+      "items": [
+        {
+          "key": "service_pose_presenting",
+          "label": "도입·유혹포즈"
+        },
+        {
+          "key": "service_pose_allfours",
+          "label": "도입·네발대기"
+        },
+        {
+          "key": "service_pose_mspread",
+          "label": "도입·M자개각"
+        },
+        {
+          "key": "service_hand_beckon",
+          "label": "도입·손짓도발"
+        }
+      ]
+    },
+    {
+      "id": "mega_foreplay",
+      "label": "메가 전희",
+      "items": [
+        {
+          "key": "sex_foreplay_deepkiss",
+          "label": "전희·딥키스"
+        },
+        {
+          "key": "sex_foreplay_cunnilingus",
+          "label": "전희·커닐링구스"
+        },
+        {
+          "key": "sex_foreplay_fingering",
+          "label": "전희·손가락애무"
+        },
+        {
+          "key": "sex_foreplay_sixtynine",
+          "label": "전희·69"
+        },
+        {
+          "key": "sex_foreplay_chestfondle",
+          "label": "전희·빈유애무"
+        },
+        {
+          "key": "sex_foreplay_rimming",
+          "label": "전희·애널리밍"
+        },
+        {
+          "key": "sex_foreplay_neckbite",
+          "label": "전희·목덜미깨물기"
+        },
+        {
+          "key": "sex_foreplay_earlick",
+          "label": "전희·귀애무"
+        },
+        {
+          "key": "sex_foreplay_thighkiss",
+          "label": "전희·허벅지키스"
+        },
+        {
+          "key": "sex_foreplay_armpitlick",
+          "label": "전희·겨드랑이애무"
+        },
+        {
+          "key": "sex_foreplay_bellykiss",
+          "label": "전희·아랫배키스"
+        },
+        {
+          "key": "sex_foreplay_footlick",
+          "label": "전희·발애무"
+        }
+      ]
+    },
+    {
+      "id": "mega_service",
+      "label": "메가 보조 행위",
+      "items": [
+        {
+          "key": "service_foot_lick",
+          "label": "봉사·발핥기"
+        },
+        {
+          "key": "service_cock_cheektap",
+          "label": "봉사·자지뺨톡톡"
+        },
+        {
+          "key": "service_handjob_pov",
+          "label": "봉사·핸드잡"
+        },
+        {
+          "key": "service_footjob_pov",
+          "label": "봉사·풋잡"
+        },
+        {
+          "key": "service_armpit_cockrub",
+          "label": "봉사·겨드랑이"
+        },
+        {
+          "key": "service_piss_shower",
+          "label": "봉사·오줌세례"
+        },
+        {
+          "key": "service_piss_incontinence",
+          "label": "봉사·공포실금"
+        },
+        {
+          "key": "service_cock_smell",
+          "label": "봉사·자지냄새맡기"
+        },
+        {
+          "key": "service_watch_malemasturbation",
+          "label": "관음·남자자위구경"
+        },
+        {
+          "key": "service_cock_worship",
+          "label": "봉사·자지숭배"
+        },
+        {
+          "key": "service_cum_cleanup",
+          "label": "봉사·청소펠라"
+        },
+        {
+          "key": "service_balls_lick",
+          "label": "봉사·구슬핥기"
+        },
+        {
+          "key": "service_hand_double",
+          "label": "봉사·양손핸드잡핥기"
+        },
+        {
+          "key": "service_butt_job",
+          "label": "봉사·엉덩이비비기"
+        },
+        {
+          "key": "service_hair_job",
+          "label": "봉사·헤어잡"
+        }
+      ]
+    },
+    {
+      "id": "mega_sm",
+      "label": "메가 기존 SM 분류",
+      "items": [
+        {
+          "key": "sm_gag_blindfold",
+          "label": "SM·볼개그눈가리개수갑"
+        },
+        {
+          "key": "sm_clamps_vibe",
+          "label": "SM·유두집게바이브방치"
+        },
+        {
+          "key": "sm_wax_play",
+          "label": "SM·촛농플레이"
+        },
+        {
+          "key": "sm_tail_plug",
+          "label": "SM·고양이꼬리플러그"
+        },
+        {
+          "key": "sm_body_writing",
+          "label": "SM·몸낙서횟수표시"
+        },
+        {
+          "key": "sm_rotor_torture",
+          "label": "SM·로터강제절정"
+        },
+        {
+          "key": "sm_rope_shibari",
+          "label": "SM·귀갑묶기구속"
+        },
+        {
+          "key": "sm_collar_leash",
+          "label": "SM·개목걸이리드줄"
+        },
+        {
+          "key": "sm_spanking_marks",
+          "label": "SM·스팽킹직후손자국"
+        },
+        {
+          "key": "sm_collar_choke",
+          "label": "SM·개목걸이목조름"
+        },
+        {
+          "key": "sm_filming_pov",
+          "label": "SM·촬영POV"
+        }
+      ]
+    },
+    {
+      "id": "mega_other",
+      "label": "메가 기타 확장",
+      "items": [
+        {
+          "key": "sex_sumata_thigh",
+          "label": "스마타·허벅지비비기"
+        },
+        {
+          "key": "sex_facesitting_pov",
+          "label": "안면기승"
+        },
+        {
+          "key": "sex_masturbation_toy",
+          "label": "자위·기구삽입자위"
+        },
+        {
+          "key": "sex_wheelbarrow_doggy",
+          "label": "특수·수레바퀴체위"
+        }
+      ]
+    },
+    {
+      "id": "closeup_basic",
+      "label": "기본 확대",
+      "items": [
+        {
+          "key": "closeup_pussy_imminent",
+          "label": "접사·백보지·삽입직전"
+        },
+        {
+          "key": "closeup_pussy_penetration",
+          "label": "접사·백보지·결합피스톤"
+        },
+        {
+          "key": "closeup_pussy_creampie",
+          "label": "접사·백보지·질내사정역류"
+        },
+        {
+          "key": "closeup_ass_grabbed",
+          "label": "접사·엉덩이·움켜쥠파고듦"
+        },
+        {
+          "key": "closeup_ass_doggysex",
+          "label": "접사·엉덩이·후배위결합"
+        },
+        {
+          "key": "closeup_mouth_fingered",
+          "label": "접사·입·손가락입안휘젓기"
+        },
+        {
+          "key": "closeup_mouth_lickcock",
+          "label": "접사·입·귀두핥기침범벅"
+        },
+        {
+          "key": "closeup_mouth_cumdisplay",
+          "label": "접사·입·입안정액가득"
+        },
+        {
+          "key": "closeup_chest_cum",
+          "label": "접사·빈유가슴·정액범벅"
+        },
+        {
+          "key": "closeup_mouth_suckcock",
+          "label": "접사·입·귀두빨기"
+        },
+        {
+          "key": "closeup_chest_nipplelicked",
+          "label": "접사·빈유가슴·혀로애무"
+        },
+        {
+          "key": "closeup_face_bukkake",
+          "label": "접사·얼굴붓카케"
+        },
+        {
+          "key": "closeup_pussy_spread",
+          "label": "접사·백보지·벌리기"
+        },
+        {
+          "key": "closeup_ass_normal",
+          "label": "접사·엉덩이"
+        },
+        {
+          "key": "closeup_mouth_tongueout",
+          "label": "접사·입·혀내밀기와침실"
+        },
+        {
+          "key": "closeup_armpit_sweat",
+          "label": "접사·겨드랑이·땀과열기"
+        },
+        {
+          "key": "closeup_mouth_deepkiss",
+          "label": "접사·입·딥키스"
+        },
+        {
+          "key": "closeup_pussy_fingering",
+          "label": "접사·백보지·손가락애무"
+        },
+        {
+          "key": "closeup_pussy_cunnilingus",
+          "label": "접사·백보지·커닐링구스"
+        },
+        {
+          "key": "closeup_feet_cum",
+          "label": "접사·발·정액범벅"
+        },
+        {
+          "key": "closeup_eyes_ahegao",
+          "label": "접사·눈·쾌락풀림"
+        },
+        {
+          "key": "closeup_pussy_squirting",
+          "label": "접사·백보지·분수순간"
+        },
+        {
+          "key": "closeup_thighs_cum",
+          "label": "접사·허벅지·정액과손자국"
+        },
+        {
+          "key": "closeup_hand_holding",
+          "label": "접사·손·깍지맞잡기"
+        },
+        {
+          "key": "closeup_waist_grabbed",
+          "label": "접사·허리·움켜쥠파고듦"
+        },
+        {
+          "key": "closeup_navel_cum",
+          "label": "접사·배꼽·정액고임"
+        },
+        {
+          "key": "closeup_ass_cumdrip",
+          "label": "접사·엉덩이·정액흐름"
+        },
+        {
+          "key": "closeup_back_sweat",
+          "label": "접사·등·땀과흔적"
+        },
+        {
+          "key": "closeup_legs_trembling",
+          "label": "접사·다리·절정경련"
+        },
+        {
+          "key": "closeup_pussy_pullout",
+          "label": "접사·백보지·빼내는순간"
+        }
+      ]
+    },
+    {
+      "id": "closeup_tools",
+      "label": "확대 확장 — 기구·자국 관련",
+      "items": [
+        {
+          "key": "closeup_pussy_rotor",
+          "label": "접사·백보지·로터자극"
+        },
+        {
+          "key": "closeup_armpit_bitemarks",
+          "label": "접사·겨드랑이·키스마크와교상"
+        },
+        {
+          "key": "closeup_chest_clamps",
+          "label": "접사·빈유가슴·유두집게"
+        },
+        {
+          "key": "closeup_chest_wax",
+          "label": "접사·빈유가슴·붉은촛농"
+        },
+        {
+          "key": "closeup_chest_hickeymarks",
+          "label": "접사·빈유가슴·키스마크와멍"
+        },
+        {
+          "key": "closeup_chest_nipplebitten",
+          "label": "접사·빈유가슴·깨물기"
+        },
+        {
+          "key": "closeup_ass_tailplug",
+          "label": "접사·엉덩이·꼬리플러그"
+        },
+        {
+          "key": "closeup_chest_nippletweak",
+          "label": "접사·빈유가슴·유두꼬집기"
+        },
+        {
+          "key": "closeup_ass_spanked",
+          "label": "접사·엉덩이·스팽킹손자국"
+        },
+        {
+          "key": "closeup_pussy_dildo",
+          "label": "접사·백보지·딜도삽입"
+        },
+        {
+          "key": "closeup_mouth_gagged",
+          "label": "접사·입·볼개그침흐름"
+        }
+      ]
+    },
+    {
+      "id": "closeup_special",
+      "label": "확대 확장 — 기타 특수",
+      "items": [
+        {
+          "key": "closeup_mouth_spitinto",
+          "label": "접사·입·벌린입침고임"
+        },
+        {
+          "key": "closeup_armpit_cockrub",
+          "label": "접사·겨드랑이·자지끼우기"
+        },
+        {
+          "key": "closeup_armpit_cum",
+          "label": "접사·겨드랑이·정액범벅"
+        },
+        {
+          "key": "closeup_mouth_deepthroat",
+          "label": "접사·입·귀두딥슬롯"
+        },
+        {
+          "key": "closeup_stomach_bulge",
+          "label": "접사·배볼록·자궁구찔림"
+        },
+        {
+          "key": "closeup_pussy_gaping",
+          "label": "접사·보지·활짝벌리기"
+        },
+        {
+          "key": "closeup_ass_analcum",
+          "label": "접사·엉덩이·애널정액역류"
+        },
+        {
+          "key": "closeup_ass_spreadanus",
+          "label": "접사·엉덩이·구멍벌리기"
+        },
+        {
+          "key": "closeup_ass_rimming",
+          "label": "접사·엉덩이·애널리밍"
+        }
+      ]
+    }
+  ],
+  "actions": {
+    "basic": [
+      {
+        "key": "holding_hands",
+        "label": "손잡기"
+      },
+      {
+        "key": "headpat",
+        "label": "머리 쓰다듬기"
+      },
+      {
+        "key": "cheek_touch",
+        "label": "볼 만지기"
+      },
+      {
+        "key": "sleeve_tug",
+        "label": "소매 끝 잡기"
+      },
+      {
+        "key": "arm_in_arm",
+        "label": "팔짱 끼기"
+      },
+      {
+        "key": "shoulder_lean",
+        "label": "어깨에 기대기"
+      },
+      {
+        "key": "hug",
+        "label": "포옹하기"
+      },
+      {
+        "key": "kiss",
+        "label": "키스하기"
+      },
+      {
+        "key": "lying_together",
+        "label": "나란히 누워 마주보기"
+      },
+      {
+        "key": "feeding",
+        "label": "먹여주기"
+      },
+      {
+        "key": "face_close",
+        "label": "가까이 들여다보기"
+      },
+      {
+        "key": "sleeping",
+        "label": "잠든 모습"
+      },
+      {
+        "key": "eating",
+        "label": "먹는 모습"
+      },
+      {
+        "key": "drinking",
+        "label": "마시는 모습"
+      }
+    ],
+    "megaOnly": [
+      {
+        "key": "chin_hold",
+        "label": "턱 잡혀 눈 맞추기"
+      },
+      {
+        "key": "choking_calm",
+        "label": "목 잡히기"
+      }
+    ]
+  }
+}

@@ -1487,7 +1487,10 @@ function isAbnormalFinishReason(reason?: string): boolean {
 function buildCompactBriefForAgent(studio: Studio, project: Project) {
   const settings = studio.resolveProjectSettings(project);
   const style = studio.resolveProjectStyle(project);
-  const brief = buildDesignBrief(project, settings, studio.store.list<GuideModule>('modules'), style ? { id: style.id, name: style.name } : null, studio.folderSiblings(project));
+  const assetIds = new Set(studio.store.list<Asset>('assets').map(a => a.id));
+  const unseenAssetIds = studio.store.unseenAssetIdSet(assetIds);
+  const presetStatusSummary = studio.store.presetStatusSummary(project, assetIds, unseenAssetIds);
+  const brief = buildDesignBrief(project, settings, studio.store.list<GuideModule>('modules'), style ? { id: style.id, name: style.name } : null, studio.folderSiblings(project), { assetIds, unseenAssetIds });
   return {
     systemPrompt: prependTopSystemPrompt(
       studio,
@@ -1521,6 +1524,7 @@ function buildCompactBriefForAgent(studio: Studio, project: Project) {
       existingCompanionCharacters: brief.existingCompanionCharacters,
       existingDesign: brief.existingDesign,
       ...(brief.siblingPresetPoses ? { siblingPresetPoses: brief.siblingPresetPoses } : {}),
+      presetStatusSummary,
       requiredPresets: brief.requiredPresets,
       availableModules: brief.availableModules,
     },
@@ -1548,7 +1552,7 @@ ${DESIGN_WORKFLOW}
 - Background mode: ${settings.background}${settings.background === 'custom' ? ` (${settings.backgroundPrompt ?? ''})` : ''}
 - Recommended size: ${settings.width}x${settings.height} · Allow Anlas: ${settings.allowAnlas}
 - AI Style Edit Allowed: ${settings.allowAiStyleEdit}
-- Folder Outfit Pose-Uniqueness Mode: ${resolveFolderPoseGuardMode(settings) === 'strict' ? 'TIER 2 STRICT (same-folder same-preset duplicate pose tags are strictly rejected by server)' : resolveFolderPoseGuardMode(settings) === 'moderate' ? 'TIER 1 MODERATE (same-folder same-preset >= 60% instruction overlap is rejected by server)' : 'OFF'}
+- Folder Outfit Pose-Uniqueness Mode: ${resolveFolderPoseGuardMode(settings) !== 'off' ? 'ON (same-folder same-preset >= 30% instruction overlap is rejected by server; resets every 3 outfits)' : 'OFF'}
 - Currently open folder: ${activeFolder ? `${activeFolder.name} (folderId: ${activeFolder.id})` : '미분류 (unfiled)'}
 - Currently selected character: ${activeProjectSummary}
 - Enabled (ON) guide modules: ${enabledModules.length ? enabledModules.map(m => `${m.name} (${m.id}): ${m.description}`).join(' | ') : '없음'}
@@ -1588,12 +1592,12 @@ function buildAgentTools(studio: Studio, allowQueueGeneration: boolean, mode: 'c
     },
     {
       name: 'read_character',
-      description: '캐릭터의 시트·외형 태그·프리셋 전체 조회',
+      description: '캐릭터의 시트·외형 태그·프리셋 전체 및 완성(completed)/미생성(uncreated)/알림(hasAlert·alertKeys) 상태 조회. 사용자가 "알림 부분/미생성 부분/완성 부분 수정해 줘"라고 요청할 때 대상 프리셋을 정확히 찾는 데 사용',
       parameters: inlineToolSchema(z.object({ projectId: z.string() }).strict()),
     },
     {
       name: 'list_characters',
-      description: '캐릭터 ID·이름·폴더·설계 상태 요약 목록 조회 (folderId 생략 시 전체, 미분류는 unfiled)',
+      description: '캐릭터 ID·이름·폴더·설계 상태·완성/미생성/알림 프리셋 개수 및 alertPresetKeys 요약 목록 조회 (folderId 생략 시 전체, 미분류는 unfiled)',
       parameters: inlineToolSchema(folderListSchema.extend({ folderId: mcpFolderId.optional() })),
     },
   ];
@@ -1706,7 +1710,10 @@ async function executeAgentTool(
         const proj = studio.project(projectId);
         const settings = studio.resolveProjectSettings(proj);
         const st = studio.resolveProjectStyle(proj);
-        const brief = buildDesignBrief(proj, settings, studio.store.list<GuideModule>('modules'), st ? { id: st.id, name: st.name } : null, studio.folderSiblings(proj));
+        const assetIds = new Set(studio.store.list<Asset>('assets').map(a => a.id));
+        const unseenAssetIds = studio.store.unseenAssetIdSet(assetIds);
+        const presetStatusSummary = studio.store.presetStatusSummary(proj, assetIds, unseenAssetIds);
+        const brief = buildDesignBrief(proj, settings, studio.store.list<GuideModule>('modules'), st ? { id: st.id, name: st.name } : null, studio.folderSiblings(proj), { assetIds, unseenAssetIds });
         turnCtx?.agentMutatedFingerprints.set(proj.id, brief.sourceFingerprint);
         return {
           ok: true,
@@ -1727,6 +1734,7 @@ async function executeAgentTool(
             preventDuplicateFolderPresetPoses: resolveFolderPoseGuardMode(settings) !== 'off',
             folderPoseGuardMode: resolveFolderPoseGuardMode(settings),
             ...(brief.siblingPresetPoses ? { siblingPresetPoses: brief.siblingPresetPoses } : {}),
+            presetStatusSummary,
             sheet: brief.sheet,
             existingCharacterTags: brief.existingCharacterTags,
             existingCharacterNaturalLanguage: brief.existingCharacterNaturalLanguage,
@@ -1745,6 +1753,8 @@ async function executeAgentTool(
               useCharacterCoords: p.useCharacterCoords,
               existingCharacters: p.existingCharacters,
               hasImage: p.hasImage,
+              assetStatus: p.assetStatus,
+              hasAlert: p.hasAlert,
             })),
             availableModules: brief.availableModules,
           },
@@ -1828,6 +1838,9 @@ async function executeAgentTool(
         const p = studio.project(projectId);
         const settings = studio.resolveProjectSettings(p);
         const fp = designSourceFingerprint(p);
+        const assetIds = new Set(studio.store.list<Asset>('assets').map(a => a.id));
+        const unseenIds = studio.store.unseenAssetIdSet(assetIds);
+        const presetStatusSummary = studio.store.presetStatusSummary(p, assetIds, unseenIds);
         turnCtx?.agentMutatedFingerprints.set(p.id, fp);
         return {
           ok: true,
@@ -1839,6 +1852,7 @@ async function executeAgentTool(
             sourceFingerprint: fp,
             targetModel: settings.model,
             promptContextFingerprint: promptContextFingerprint(settings),
+            presetStatusSummary,
             sheet: p.sheet,
             characterTags: p.characterTags,
             characterNaturalLanguage: p.characterNaturalLanguage,
@@ -1859,7 +1873,10 @@ async function executeAgentTool(
                 height: asset?.height ?? null,
               };
             }),
-            presets: p.presets.map(s => ({ id: s.id, key: s.key, label: s.label, enabled: s.enabled, detachCharacterDesign: Boolean(s.detachCharacterDesign), basePrompt: s.basePrompt ?? '', characterPosition: s.characterPosition ?? null, useCharacterCoords: s.useCharacterCoords ?? null, characters: s.characters ?? [], hasImage: !!s.resultAssetId, resultAssetId: s.resultAssetId ?? null, framing: s.framing ?? '', background: s.background ?? '', prompt: s.prompt })),
+            presets: p.presets.map(s => {
+              const completed = Boolean(s.resultAssetId && assetIds.has(s.resultAssetId));
+              return { id: s.id, key: s.key, label: s.label, enabled: s.enabled, detachCharacterDesign: Boolean(s.detachCharacterDesign), basePrompt: s.basePrompt ?? '', characterPosition: s.characterPosition ?? null, useCharacterCoords: s.useCharacterCoords ?? null, characters: s.characters ?? [], hasImage: completed, assetStatus: completed ? ('completed' as const) : ('uncreated' as const), hasAlert: Boolean(completed && s.resultAssetId && unseenIds.has(s.resultAssetId)), resultAssetId: s.resultAssetId ?? null, framing: s.framing ?? '', background: s.background ?? '', prompt: s.prompt };
+            }),
           },
         };
       }
@@ -1868,7 +1885,27 @@ async function executeAgentTool(
         const matching = studio.store.list<Project>('projects').filter(p => input.folderId === undefined || (p.folderId ?? null) === input.folderId);
         const offset = input.offset ?? 0;
         const sliced = matching.slice(offset, input.limit === undefined ? undefined : offset + input.limit);
-        return { ok: true, body: sliced.map(p => ({ id: p.id, name: p.name, folderId: p.folderId ?? null, presetCount: p.presets.length, imageCount: p.presets.filter(s => s.resultAssetId).length, referenceCount: p.references.length, activeReferenceCount: p.references.filter(r => r.enabled).length })) };
+        const assetIds = new Set(studio.store.list<Asset>('assets').map(a => a.id));
+        const unseenIds = studio.store.unseenAssetIdSet(assetIds);
+        return {
+          ok: true,
+          body: sliced.map(p => {
+            const summary = studio.store.presetStatusSummary(p, assetIds, unseenIds);
+            return {
+              id: p.id,
+              name: p.name,
+              folderId: p.folderId ?? null,
+              presetCount: p.presets.length,
+              imageCount: summary.completed,
+              completedPresetCount: summary.completed,
+              uncreatedPresetCount: summary.uncreated,
+              alertPresetCount: summary.alert,
+              ...(summary.alertKeys.length ? { alertPresetKeys: summary.alertKeys } : {}),
+              referenceCount: p.references.length,
+              activeReferenceCount: p.references.filter(r => r.enabled).length,
+            };
+          }),
+        };
       }
       case 'get_generation_settings':
         return { ok: true, body: studio.store.settings };
@@ -2061,7 +2098,7 @@ export class LlmAgentManager {
     const concurrency = forceSequential ? 1 : (input.mode === 'folder' ? Math.min(input.concurrency ?? 2, 4) : 1);
     const initialSteps: LlmRunStep[] = [
       { at: now(), kind: 'info', summary: `${profile.name} (${profile.model})로 ${targets.length}명 작업을 시작했어요.` },
-      ...(forceSequential && targets.length > 1 ? [{ at: now(), kind: 'info' as const, summary: `폴더 내 복장별 포즈 중복 금지(${poseGuardMode === 'moderate' ? '1단계 · 60% 제한' : '2단계 · 강력'}) 모드가 켜져 있어 앞 복장의 포즈를 확인하며 1개씩 순차 설계해요.` }] : []),
+      ...(forceSequential && targets.length > 1 ? [{ at: now(), kind: 'info' as const, summary: '폴더 내 복장별 포즈 중복 금지(30% 일치 제한 · 3개마다 리셋) 모드가 켜져 있어 앞 복장의 포즈를 확인하며 1개씩 순차 설계해요.' }] : []),
     ];
     const state: LlmRunState = {
       id: runId,
