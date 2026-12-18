@@ -9,7 +9,7 @@ import sharp from 'sharp';
 import { Store } from '../src/server/store.js';
 import { Studio } from '../src/server/studio.js';
 import { createApp } from '../src/server/index.js';
-import type { StorageCleanupResult, StorageSummary } from '../src/shared/types.js';
+import type { Asset, StorageCleanupResult, StorageSummary, WebpCompressJobState } from '../src/shared/types.js';
 
 async function listenServer(app: ReturnType<typeof createApp>) {
   const server = app.listen(0, '127.0.0.1');
@@ -107,6 +107,91 @@ test('Storage inspection and cleanup removes history, exports, orphans, and back
     assert.ok(store.get('assets', refAsset.id));
     assert.equal(existsSync(studio.assetPath(selectedAsset.id)), true);
     assert.equal(existsSync(studio.assetPath(refAsset.id)), true);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    store.close();
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('In-place WebP compression replaces PNGs with smaller verified WebPs, preserves alpha and references when excluded, and skips existing WebP', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-webp-compress-'));
+  const key = randomBytes(32);
+  const store = new Store(dir, key);
+  const studio = new Studio(store, { startWorker: false });
+  const app = createApp(studio);
+  const { server, baseUrl } = await listenServer(app);
+
+  try {
+    const { csrfToken } = await (await fetch(`${baseUrl}/api/session`)).json() as { csrfToken: string };
+    // Create noisy 256x256 RGBA PNG (so WebP quality 88 is guaranteed much smaller than PNG!)
+    const rawPixels = randomBytes(256 * 256 * 4);
+    for (let i = 3; i < rawPixels.length; i += 4) rawPixels[i] = i % 8 === 3 ? 0 : 255; // transparent pixels included
+    const bigPng = await sharp(rawPixels, { raw: { width: 256, height: 256, channels: 4 } }).png().toBuffer();
+    const alreadyWebp = await sharp(rawPixels, { raw: { width: 256, height: 256, channels: 4 } }).webp({ quality: 88 }).toBuffer();
+
+    const proj = studio.createProject({ name: 'CompressHero', includeDefaultPresets: true });
+    const neutral = proj.presets.find(p => p.key === 'neutral')!;
+    const happy = proj.presets.find(p => p.key === 'happy')!;
+
+    const pngAsset = await studio.saveAsset(proj.id, neutral.id, bigPng, 'generated', 'neutral.png', true);
+    const webpAsset = await studio.saveAsset(proj.id, happy.id, alreadyWebp, 'generated', 'happy.webp', true);
+    const refAsset = await studio.saveAsset(proj.id, null, bigPng, 'reference', 'ref.png', false);
+    const latest = studio.project(proj.id);
+    latest.references.push({ assetId: refAsset.id, enabled: true, mode: 'character', strength: 0.6, fidelity: 0.6 });
+    store.put('projects', latest);
+
+    const oldPngDiskPath = studio.assetPath(pngAsset.id);
+    assert.ok(oldPngDiskPath.endsWith('.png'));
+
+    const beforeSummary = await (await fetch(`${baseUrl}/api/storage/summary`)).json() as StorageSummary;
+    assert.equal(beforeSummary.convertibleToWebp.selected.count, 1); // only neutral PNG (happy is already WebP)
+    assert.equal(beforeSummary.convertibleToWebp.reference.count, 1);
+
+    // Compress selected presets ONLY (exclude references)
+    const startRes = await fetch(`${baseUrl}/api/storage/compress-webp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ quality: 88, lossless: false, includeSelected: true, includeHistory: false, includeReferences: false }),
+    });
+    assert.equal(startRes.status, 200);
+
+    let job = await startRes.json() as WebpCompressJobState;
+    const deadline = Date.now() + 10_000;
+    while (job.status === 'running' && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 30));
+      job = await (await fetch(`${baseUrl}/api/storage/compress-webp`)).json() as WebpCompressJobState;
+    }
+
+    assert.equal(job.status, 'completed');
+    assert.equal(job.converted, 1);
+    assert.equal(job.skipped, 1); // happy.webp skipped
+    assert.equal(job.failed, 0);
+    assert.ok(job.freedBytes > 0, 'WebP replacement should free disk bytes');
+
+    const updatedPng = store.get<Asset>('assets', pngAsset.id)!;
+    assert.equal(updatedPng.mime, 'image/webp');
+    assert.equal(updatedPng.url, `/assets-store/${pngAsset.id}.webp`);
+    assert.equal(updatedPng.filename, 'neutral.webp');
+    assert.equal(existsSync(oldPngDiskPath), false, 'Old PNG file must be removed after replacement');
+    assert.equal(existsSync(studio.assetPath(pngAsset.id)), true, 'New WebP file must exist on disk');
+
+    // Verify converted WebP is served via HTTP 200 and preserves alpha channel
+    const served = await fetch(`${baseUrl}${updatedPng.url}`);
+    assert.equal(served.status, 200);
+    const meta = await sharp(Buffer.from(await served.arrayBuffer())).metadata();
+    assert.equal(meta.format, 'webp');
+    assert.equal(meta.width, 256);
+    assert.equal(meta.height, 256);
+    assert.equal(meta.hasAlpha, true);
+
+    // Reference PNG must remain untouched because includeReferences=false
+    const untouchedRef = store.get<Asset>('assets', refAsset.id)!;
+    assert.equal(untouchedRef.mime, 'image/png');
+    assert.equal(existsSync(studio.assetPath(refAsset.id)), true);
+
+    // Existing WebP untouched
+    assert.equal(store.get<Asset>('assets', webpAsset.id)?.mime, 'image/webp');
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
     store.close();

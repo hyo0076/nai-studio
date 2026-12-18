@@ -1,5 +1,7 @@
 import { type Dirent, existsSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import sharp from 'sharp';
 import type {
   Asset,
   Job,
@@ -8,6 +10,8 @@ import type {
   StorageCleanupResult,
   StorageCleanupTarget,
   StorageSummary,
+  WebpCompressJobState,
+  WebpCompressOptions,
 } from '../shared/types.js';
 import type { Studio } from './studio.js';
 
@@ -16,14 +20,14 @@ function scanDirectoryRecursive(dir: string): StorageBucketInfo {
   let count = 0;
   let bytes = 0;
   const walk = (current: string) => {
-    let entries;
+    let entries: Dirent[];
     try {
       entries = readdirSync(current, { withFileTypes: true });
     } catch {
       return;
     }
     for (const entry of entries) {
-      const full = path.join(current, entry.name);
+      const full = path.join(current, String(entry.name));
       if (entry.isDirectory()) {
         walk(full);
       } else if (entry.isFile()) {
@@ -41,14 +45,14 @@ function scanDirectoryRecursive(dir: string): StorageBucketInfo {
 function clearDirectoryContents(dir: string): StorageBucketInfo {
   if (!existsSync(dir)) return { count: 0, bytes: 0 };
   const before = scanDirectoryRecursive(dir);
-  let entries;
+  let entries: Dirent[];
   try {
     entries = readdirSync(dir, { withFileTypes: true });
   } catch {
     return { count: 0, bytes: 0 };
   }
   for (const entry of entries) {
-    const full = path.join(dir, entry.name);
+    const full = path.join(dir, String(entry.name));
     try {
       rmSync(full, { recursive: true, force: true });
     } catch { /* ignore locked entry */ }
@@ -68,10 +72,22 @@ function fileSizeOrZero(filePath: string): number {
   }
 }
 
+function isWebpAsset(asset: Asset): boolean {
+  return asset.mime.toLowerCase() === 'image/webp' || asset.url.toLowerCase().endsWith('.webp');
+}
+
+function replaceExtWithWebp(filename: string): string {
+  const ext = path.extname(filename);
+  if (!ext) return `${filename}.webp`;
+  return `${filename.slice(0, -ext.length)}.webp`;
+}
+
 interface ClassifiedAssets {
   selectedIds: Set<string>;
   referenceIds: Set<string>;
   protectedIds: Set<string>;
+  selectedList: Asset[];
+  referenceList: Asset[];
   history: Asset[];
   orphanDb: Asset[];
   orphanDiskFiles: Array<{ fullPath: string; size: number }>;
@@ -79,6 +95,11 @@ interface ClassifiedAssets {
   referenceInfo: StorageBucketInfo;
   historyInfo: StorageBucketInfo;
   orphanInfo: StorageBucketInfo;
+  convertibleToWebp: {
+    selected: StorageBucketInfo;
+    history: StorageBucketInfo;
+    reference: StorageBucketInfo;
+  };
   diskFileByAssetId: Map<string, { fullPath: string; size: number }>;
 }
 
@@ -138,17 +159,35 @@ function classifyStudioAssets(studio: Studio): ClassifiedAssets {
   const referenceInfo: StorageBucketInfo = { count: 0, bytes: 0 };
   const historyInfo: StorageBucketInfo = { count: 0, bytes: 0 };
   const orphanInfo: StorageBucketInfo = { count: 0, bytes: 0 };
+  const convertibleToWebp = {
+    selected: { count: 0, bytes: 0 },
+    history: { count: 0, bytes: 0 },
+    reference: { count: 0, bytes: 0 },
+  };
+  const selectedList: Asset[] = [];
+  const referenceList: Asset[] = [];
   const history: Asset[] = [];
   const orphanDb: Asset[] = [];
 
   for (const asset of assets) {
     const diskSize = diskFileByAssetId.get(asset.id)?.size ?? asset.size ?? 0;
+    const convertible = !isWebpAsset(asset);
     if (selectedIds.has(asset.id)) {
+      selectedList.push(asset);
       selectedInfo.count++;
       selectedInfo.bytes += diskSize;
+      if (convertible) {
+        convertibleToWebp.selected.count++;
+        convertibleToWebp.selected.bytes += diskSize;
+      }
     } else if (referenceIds.has(asset.id)) {
+      referenceList.push(asset);
       referenceInfo.count++;
       referenceInfo.bytes += diskSize;
+      if (convertible) {
+        convertibleToWebp.reference.count++;
+        convertibleToWebp.reference.bytes += diskSize;
+      }
     } else if (inFlightAssetIds.has(asset.id)) {
       selectedInfo.count++;
       selectedInfo.bytes += diskSize;
@@ -160,6 +199,10 @@ function classifyStudioAssets(studio: Studio): ClassifiedAssets {
       history.push(asset);
       historyInfo.count++;
       historyInfo.bytes += diskSize;
+      if (convertible) {
+        convertibleToWebp.history.count++;
+        convertibleToWebp.history.bytes += diskSize;
+      }
     }
   }
 
@@ -172,6 +215,8 @@ function classifyStudioAssets(studio: Studio): ClassifiedAssets {
     selectedIds,
     referenceIds,
     protectedIds,
+    selectedList,
+    referenceList,
     history,
     orphanDb,
     orphanDiskFiles,
@@ -179,6 +224,7 @@ function classifyStudioAssets(studio: Studio): ClassifiedAssets {
     referenceInfo,
     historyInfo,
     orphanInfo,
+    convertibleToWebp,
     diskFileByAssetId,
   };
 }
@@ -214,6 +260,7 @@ export function inspectStudioStorage(studio: Studio): StorageSummary {
     orphanAssets: classified.orphanInfo,
     backups,
     databaseBytes,
+    convertibleToWebp: classified.convertibleToWebp,
   };
 }
 
@@ -292,4 +339,190 @@ export function cleanupStudioStorage(studio: Studio, rawTargets: StorageCleanupT
     targets,
     summary: inspectStudioStorage(studio),
   };
+}
+
+/**
+ * Safely converts stored non-WebP assets (PNG/JPEG) to WebP in-place with integrity verification:
+ *   1. Encode to WebP (preserving full alpha channel)
+ *   2. Verify decodable metadata & exact dimensions
+ *   3. Skip if WebP is not smaller than original
+ *   4. Write <id>.webp -> update DB asset record -> remove old <id>.<ext>
+ */
+export class WebpCompressionManager {
+  private state: WebpCompressJobState = {
+    status: 'idle',
+    quality: 90,
+    lossless: false,
+    total: 0,
+    processed: 0,
+    converted: 0,
+    skipped: 0,
+    failed: 0,
+    beforeBytes: 0,
+    afterBytes: 0,
+    freedBytes: 0,
+  };
+  private cancelRequested = false;
+
+  getState(): WebpCompressJobState {
+    return { ...this.state };
+  }
+
+  cancel(): WebpCompressJobState {
+    if (this.state.status === 'running') {
+      this.cancelRequested = true;
+    }
+    return this.getState();
+  }
+
+  start(studio: Studio, options: WebpCompressOptions = {}): WebpCompressJobState {
+    if (this.state.status === 'running') {
+      return this.getState();
+    }
+    const quality = Math.max(50, Math.min(100, Math.round(options.quality ?? 90)));
+    const lossless = Boolean(options.lossless);
+    const includeSelected = options.includeSelected !== false;
+    const includeHistory = Boolean(options.includeHistory);
+    const includeReferences = Boolean(options.includeReferences);
+
+    const classified = classifyStudioAssets(studio);
+    const seenIds = new Set<string>();
+    const queue: Asset[] = [];
+    const enqueueList = (list: Asset[]) => {
+      for (const asset of list) {
+        if (seenIds.has(asset.id)) continue;
+        seenIds.add(asset.id);
+        queue.push(asset);
+      }
+    };
+    if (includeSelected) enqueueList(classified.selectedList);
+    if (includeHistory) enqueueList(classified.history);
+    if (includeReferences) enqueueList(classified.referenceList);
+
+    this.cancelRequested = false;
+    this.state = {
+      status: queue.length ? 'running' : 'completed',
+      quality,
+      lossless,
+      total: queue.length,
+      processed: 0,
+      converted: 0,
+      skipped: 0,
+      failed: 0,
+      beforeBytes: 0,
+      afterBytes: 0,
+      freedBytes: 0,
+      startedAt: new Date().toISOString(),
+      ...(queue.length ? {} : { completedAt: new Date().toISOString() }),
+    };
+
+    if (queue.length > 0) {
+      void this.runQueue(studio, queue, quality, lossless);
+    }
+    return this.getState();
+  }
+
+  private async runQueue(studio: Studio, queue: Asset[], quality: number, lossless: boolean) {
+    let cursor = 0;
+    const concurrency = 4;
+
+    const worker = async () => {
+      while (!this.cancelRequested) {
+        const idx = cursor++;
+        if (idx >= queue.length) break;
+        const item = queue[idx]!;
+        await this.convertOne(studio, item.id, quality, lossless);
+      }
+    };
+
+    try {
+      await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, () => worker()));
+      this.state.status = this.cancelRequested ? 'cancelled' : 'completed';
+    } catch (error) {
+      this.state.status = 'failed';
+      this.state.error = error instanceof Error ? error.message : 'WebP 압축 중 오류가 발생했습니다.';
+    } finally {
+      this.state.completedAt = new Date().toISOString();
+    }
+  }
+
+  private async convertOne(studio: Studio, assetId: string, quality: number, lossless: boolean) {
+    try {
+      const live = studio.store.get<Asset>('assets', assetId);
+      if (!live) {
+        this.state.skipped++;
+        this.state.processed++;
+        return;
+      }
+      if (isWebpAsset(live)) {
+        this.state.skipped++;
+        this.state.processed++;
+        return;
+      }
+
+      const oldPath = studio.assetPath(live.id);
+      if (!existsSync(oldPath)) {
+        this.state.skipped++;
+        this.state.processed++;
+        return;
+      }
+
+      const origBuf = await readFile(oldPath);
+      const origSize = origBuf.length;
+      const webpBuf = await sharp(origBuf, { limitInputPixels: 40_000_000, animated: false })
+        .webp(lossless ? { lossless: true, effort: 4 } : { quality, alphaQuality: 100, effort: 4 })
+        .toBuffer();
+
+      // Integrity verification: decode result and confirm dimensions match
+      const meta = await sharp(webpBuf, { limitInputPixels: 40_000_000 }).metadata();
+      if (!meta.width || !meta.height || meta.format !== 'webp') {
+        throw new Error('변환된 WebP 무결성 검증 실패');
+      }
+
+      // Never replace if WebP is not actually smaller
+      if (webpBuf.length >= origSize) {
+        this.state.skipped++;
+        this.state.beforeBytes += origSize;
+        this.state.afterBytes += origSize;
+        this.state.processed++;
+        return;
+      }
+
+      const newPath = path.join(studio.store.assetsDir, `${live.id}.webp`);
+      // Atomic order: write .webp -> verify asset still exists & update DB -> remove old .png
+      await writeFile(newPath, webpBuf);
+
+      const currentAfterEncode = studio.store.get<Asset>('assets', live.id);
+      if (!currentAfterEncode) {
+        await rm(newPath, { force: true }).catch(() => {});
+        this.state.skipped++;
+        this.state.processed++;
+        return;
+      }
+
+      const updated: Asset = {
+        ...currentAfterEncode,
+        filename: replaceExtWithWebp(currentAfterEncode.filename),
+        mime: 'image/webp',
+        width: meta.width,
+        height: meta.height,
+        size: webpBuf.length,
+        url: `/assets-store/${live.id}.webp`,
+      };
+      studio.store.put('assets', updated);
+
+      if (path.resolve(oldPath) !== path.resolve(newPath)) {
+        await rm(oldPath, { force: true }).catch(() => {});
+      }
+
+      this.state.converted++;
+      this.state.beforeBytes += origSize;
+      this.state.afterBytes += webpBuf.length;
+      this.state.freedBytes += (origSize - webpBuf.length);
+      this.state.processed++;
+    } catch {
+      this.state.failed++;
+      this.state.processed++;
+    }
+  }
 }

@@ -215,6 +215,11 @@ export interface StorageSummary {
   orphanAssets: StorageBucketInfo;
   backups: StorageBucketInfo;
   databaseBytes: number;
+  convertibleToWebp: {
+    selected: StorageBucketInfo;
+    history: StorageBucketInfo;
+    reference: StorageBucketInfo;
+  };
 }
 export type StorageCleanupTarget = 'history' | 'exports' | 'orphans' | 'backups' | 'vacuum';
 export interface StorageCleanupResult {
@@ -222,6 +227,29 @@ export interface StorageCleanupResult {
   freedBytes: number;
   targets: StorageCleanupTarget[];
   summary: StorageSummary;
+}
+export interface WebpCompressOptions {
+  quality?: number;
+  lossless?: boolean;
+  includeSelected?: boolean;
+  includeHistory?: boolean;
+  includeReferences?: boolean;
+}
+export interface WebpCompressJobState {
+  status: 'idle' | 'running' | 'completed' | 'cancelled' | 'failed';
+  quality: number;
+  lossless: boolean;
+  total: number;
+  processed: number;
+  converted: number;
+  skipped: number;
+  failed: number;
+  beforeBytes: number;
+  afterBytes: number;
+  freedBytes: number;
+  startedAt?: string;
+  completedAt?: string;
+  error?: string;
 }
 export const DEFAULT_SETTINGS: Settings = {
   stylePrompt: '', qualityPrompt: '', suffixPrompt: '', negativePrompt: '', addQualityTags: false, allowAiStyleEdit: false, allowAiCharacterPosition: false, preventDuplicateFolderPresetPoses: false, folderPoseGuardMode: 'off', allowMcpAgentCall: false,

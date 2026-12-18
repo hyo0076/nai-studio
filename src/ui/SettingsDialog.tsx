@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { BookOpen, Bot, Cable, Check, Copy, HardDrive, KeyRound, LockKeyhole, Palette, Plus, RefreshCw, ShieldCheck, SlidersHorizontal, Sparkles, Trash2 } from 'lucide-react';
-import type { Account, Settings, StorageCleanupResult, StorageCleanupTarget, StorageSummary, StudioState, UpdateCheckResult } from '../shared/types';
+import type { Account, Settings, StorageCleanupResult, StorageCleanupTarget, StorageSummary, StudioState, UpdateCheckResult, WebpCompressJobState } from '../shared/types';
 import { api } from './api';
 import { Button, CopyButton, Dialog, EmptyState, ErrorNotice, Field, IconButton, Toggle, useTask } from './components';
 import { LlmSettingsPanel } from './LlmSettingsPanel';
@@ -161,13 +161,76 @@ function StoragePanel({ refresh }: { refresh: () => Promise<void> }) {
   const [summary, setSummary] = useState<StorageSummary | null>(null);
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [webpJob, setWebpJob] = useState<WebpCompressJobState | null>(null);
+  const [webpQuality, setWebpQuality] = useState<number>(92);
+  const [webpLossless, setWebpLossless] = useState<boolean>(false);
+  const [compressSelected, setCompressSelected] = useState<boolean>(true);
+  const [compressHistory, setCompressHistory] = useState<boolean>(false);
+  const [compressRefs, setCompressRefs] = useState<boolean>(false);
+  const prevJobStatusRef = useRef<string>('idle');
   const task = useTask();
 
   const load = () => task.run(async () => {
-    setSummary(await api<StorageSummary>('/api/storage/summary'));
+    const [sum, job] = await Promise.all([
+      api<StorageSummary>('/api/storage/summary'),
+      api<WebpCompressJobState>('/api/storage/compress-webp'),
+    ]);
+    setSummary(sum);
+    setWebpJob(job);
+    prevJobStatusRef.current = job.status;
   });
 
   useEffect(() => { void load(); }, []);
+
+  useEffect(() => {
+    if (webpJob?.status !== 'running') return;
+    let disposed = false;
+    const poll = () => {
+      void api<WebpCompressJobState>('/api/storage/compress-webp').then(next => {
+        if (disposed) return;
+        setWebpJob(next);
+        if (prevJobStatusRef.current === 'running' && next.status !== 'running') {
+          prevJobStatusRef.current = next.status;
+          void api<StorageSummary>('/api/storage/summary').then(s => { if (!disposed) setSummary(s); }).catch(() => {});
+          void refresh();
+          if (next.status === 'completed') {
+            setNotice(`WebP 압축 완료: ${next.converted.toLocaleString()}장 변환 (${next.skipped.toLocaleString()}장 건너뜀${next.failed ? ` · 실패 ${next.failed}장` : ''}) · ${formatBytes(next.freedBytes)} 용량을 절감했어요!`);
+          } else if (next.status === 'cancelled') {
+            setNotice(`WebP 압축이 중단되었어요 (${next.converted.toLocaleString()}장 변환 완료 · ${formatBytes(next.freedBytes)} 절감).`);
+          }
+        }
+      }).catch(() => {});
+    };
+    const timer = setInterval(poll, 500);
+    return () => { disposed = true; clearInterval(timer); };
+  }, [webpJob?.status, refresh]);
+
+  const startWebpCompression = () => {
+    setConfirmKey(null);
+    setNotice(null);
+    void task.run(async () => {
+      const started = await api<WebpCompressJobState>('/api/storage/compress-webp', 'POST', {
+        quality: webpQuality,
+        lossless: webpLossless,
+        includeSelected: compressSelected,
+        includeHistory: compressHistory,
+        includeReferences: compressRefs,
+      });
+      prevJobStatusRef.current = started.status;
+      setWebpJob(started);
+      if (started.status === 'completed') {
+        setSummary(await api<StorageSummary>('/api/storage/summary'));
+        setNotice(`변환할 비-WebP 이미지가 없거나 이미 완료되었어요 (${started.converted.toLocaleString()}장 변환).`);
+      }
+    });
+  };
+
+  const cancelWebpCompression = () => {
+    void task.run(async () => {
+      const next = await api<WebpCompressJobState>('/api/storage/compress-webp/cancel', 'POST', {});
+      setWebpJob(next);
+    });
+  };
 
   const runCleanup = (label: string, targets: StorageCleanupTarget[]) => {
     setConfirmKey(null);
@@ -206,6 +269,18 @@ function StoragePanel({ refresh }: { refresh: () => Promise<void> }) {
   const residualCount = summary ? summary.orphanAssets.count + summary.backups.count : 0;
   const residualBytes = summary ? summary.orphanAssets.bytes + summary.backups.bytes : 0;
   const safeCleanBytes = summary ? summary.exportsCache.bytes + residualBytes : 0;
+  const targetConvertCount = summary
+    ? (compressSelected ? summary.convertibleToWebp.selected.count : 0)
+      + (compressHistory ? summary.convertibleToWebp.history.count : 0)
+      + (compressRefs ? summary.convertibleToWebp.reference.count : 0)
+    : 0;
+  const targetConvertBytes = summary
+    ? (compressSelected ? summary.convertibleToWebp.selected.bytes : 0)
+      + (compressHistory ? summary.convertibleToWebp.history.bytes : 0)
+      + (compressRefs ? summary.convertibleToWebp.reference.bytes : 0)
+    : 0;
+  const compressing = webpJob?.status === 'running';
+  const compressPct = webpJob && webpJob.total > 0 ? Math.min(100, Math.round((webpJob.processed / webpJob.total) * 100)) : 0;
 
   return <div className="settings-content">
     <div className="inline-note">
@@ -236,6 +311,92 @@ function StoragePanel({ refresh }: { refresh: () => Promise<void> }) {
             <span>레퍼런스 이미지: {summary.referenceAssets.count.toLocaleString()}장 ({formatBytes(summary.referenceAssets.bytes)})</span>
             <span>총 {protectedCount.toLocaleString()}장 보호됨</span>
           </div>
+        </div>
+
+        <div className="account-row">
+          <div className="account-heading">
+            <div><strong>기존 이미지 WebP 압축 교체 (데이터 용량 절감)</strong><span className="tag accent">변환 가능 {targetConvertCount.toLocaleString()}장</span></div>
+            <span className="llm-model-badge">{formatBytes(targetConvertBytes)}</span>
+          </div>
+          <p className="field-hint">
+            내보내기가 아니라 스튜디오에 저장된 기존 PNG/JPG 파일 자체를 WebP로 안전하게 교체해 디스크 용량을 크게 줄여요 (품질 92 기준 약 80~90% 절감, 투명 배경 유지). 프롬프트·시드 정보는 DB에 그대로 보존되지만, 원본 PNG 내부의 EXIF/스텔스 메타데이터는 제거돼요. 이미 WebP이거나 용량이 줄지 않는 파일은 자동 건너뛰어요.
+          </p>
+          <div className="llm-preset-chips" role="group" aria-label="WebP 압축 품질 프리셋">
+            {([
+              [80, false, '80 (최대 압축)'],
+              [88, false, '88 (균형)'],
+              [92, false, '92 (고화질 추천)'],
+              [100, true, '무손실 (Lossless)'],
+            ] as const).map(([q, ll, lbl]) => (
+              <button
+                key={lbl}
+                type="button"
+                disabled={compressing}
+                className={`llm-preset-chip ${webpLossless === ll && (ll || webpQuality === q) ? 'active' : ''}`}
+                onClick={() => { setWebpLossless(ll); setWebpQuality(q); }}
+              >
+                {lbl}
+              </button>
+            ))}
+            {!webpLossless && (
+              <input
+                type="number"
+                min={50}
+                max={100}
+                step={1}
+                disabled={compressing}
+                aria-label="WebP 품질 직접 입력"
+                className="llm-temp-input"
+                value={webpQuality}
+                onChange={e => setWebpQuality(Math.max(50, Math.min(100, Number(e.target.value) || 90)))}
+              />
+            )}
+          </div>
+          <div className="button-row" style={{ flexWrap: 'wrap', gap: '12px' }}>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px' }}>
+              <input type="checkbox" disabled={compressing} checked={compressSelected} onChange={e => setCompressSelected(e.target.checked)} />
+              채택된 프리셋 ({summary.convertibleToWebp.selected.count.toLocaleString()}장 · {formatBytes(summary.convertibleToWebp.selected.bytes)})
+            </label>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px' }}>
+              <input type="checkbox" disabled={compressing} checked={compressHistory} onChange={e => setCompressHistory(e.target.checked)} />
+              이전 이미지 기록 ({summary.convertibleToWebp.history.count.toLocaleString()}장 · {formatBytes(summary.convertibleToWebp.history.bytes)})
+            </label>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px' }}>
+              <input type="checkbox" disabled={compressing} checked={compressRefs} onChange={e => setCompressRefs(e.target.checked)} />
+              레퍼런스 이미지 ({summary.convertibleToWebp.reference.count.toLocaleString()}장 · {formatBytes(summary.convertibleToWebp.reference.bytes)})
+            </label>
+          </div>
+          {compressing && webpJob ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px' }}>
+                <strong>변환 중… {webpJob.processed.toLocaleString()} / {webpJob.total.toLocaleString()} ({compressPct}%)</strong>
+                <span>변환 {webpJob.converted.toLocaleString()}장 · 현재까지 <strong>{formatBytes(webpJob.freedBytes)}</strong> 절감</span>
+              </div>
+              <div style={{ width: '100%', height: '8px', borderRadius: '999px', background: 'var(--color-rule)', overflow: 'hidden' }}>
+                <div style={{ width: `${compressPct}%`, height: '100%', background: 'var(--color-accent)', transition: 'width .25s ease' }} />
+              </div>
+              <div className="button-row">
+                <Button variant="danger" onClick={cancelWebpCompression}>중단</Button>
+              </div>
+            </div>
+          ) : confirmKey === 'compress-webp' ? (
+            <div className="button-row">
+              <Button variant="primary" busy={task.busy} onClick={startWebpCompression}>
+                정말 {targetConvertCount.toLocaleString()}장 ({formatBytes(targetConvertBytes)})을 {webpLossless ? '무손실 WebP' : `WebP 품질 ${webpQuality}`}로 교체
+              </Button>
+              <Button variant="ghost" disabled={task.busy} onClick={() => setConfirmKey(null)}>취소</Button>
+            </div>
+          ) : (
+            <div className="button-row">
+              <Button
+                variant="primary"
+                disabled={task.busy || targetConvertCount === 0}
+                onClick={() => { setNotice(null); setConfirmKey('compress-webp'); }}
+              >
+                기존 이미지 WebP로 압축 교체 ({targetConvertCount.toLocaleString()}장)
+              </Button>
+            </div>
+          )}
         </div>
 
         <div className="account-row">

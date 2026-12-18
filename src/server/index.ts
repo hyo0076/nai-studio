@@ -21,7 +21,7 @@ import { createHttpMcp } from './http-mcp.js';
 import { checkGithubUpdate, applyGithubUpdate } from './updater.js';
 import { LlmAgentManager, llmProfileCreateSchema, llmProfilePatchSchema } from './llm-agent.js';
 import { parseRisuPresetFile, renderRisuPresetPrompt } from './risup.js';
-import { inspectStudioStorage, cleanupStudioStorage } from './storage-cleanup.js';
+import { inspectStudioStorage, cleanupStudioStorage, WebpCompressionManager } from './storage-cleanup.js';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 export const PORT = Number(process.env.NAI_STUDIO_PORT ?? 3210);
@@ -44,6 +44,7 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   const automationToken=options.automationToken??(existsSync(tokenPath)?readFileSync(tokenPath,'utf8').trim():randomBytes(32).toString('hex'));
   if(!options.automationToken&&!existsSync(tokenPath))writeFileSync(tokenPath,automationToken,{mode:0o600,flag:'wx'});
   const llmAgent=options.llmAgent??new LlmAgentManager();
+  const webpCompressor=new WebpCompressionManager();
   const httpMcp=createHttpMcp(studio.store.dataDir,(tool,args)=>runAutomation(studio,tool,args,llmAgent));
   app.disable('x-powered-by');
   app.use((req,res,next)=>{
@@ -215,6 +216,9 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.post('/api/export',async(req,res)=>res.json(await studio.export(req.body)));
   app.get('/api/storage/summary',(_req,res)=>res.json(inspectStudioStorage(studio)));
   app.post('/api/storage/cleanup',(req,res)=>{const input=z.object({targets:z.array(z.enum(['history','exports','orphans','backups','vacuum'])).min(1).max(10)}).strict().parse(req.body);res.json(cleanupStudioStorage(studio,input.targets));});
+  app.get('/api/storage/compress-webp',(_req,res)=>res.json(webpCompressor.getState()));
+  app.post('/api/storage/compress-webp',(req,res)=>{const input=z.object({quality:z.number().int().min(50).max(100).optional(),lossless:z.boolean().optional(),includeSelected:z.boolean().optional(),includeHistory:z.boolean().optional(),includeReferences:z.boolean().optional()}).strict().parse(req.body??{});res.json(webpCompressor.start(studio,input));});
+  app.post('/api/storage/compress-webp/cancel',(_req,res)=>res.json(webpCompressor.cancel()));
   app.post('/api/seen-assets',(req,res)=>{const input=z.object({assetIds:z.array(z.string().min(1).max(120)).max(50000),replace:z.boolean().optional()}).strict().parse(req.body);res.json({seenAssetIds:studio.store.updateSeenAssetIds(input.assetIds,Boolean(input.replace))});});
   app.get('/api/exports/:id/download',(req,res)=>{const eid=String(req.params.id);if(!uuid.test(eid))throw new StudioError('잘못된 내보내기 ID입니다.');res.download(path.join(studio.store.exportsDir,eid,'assets.zip'),'NAI-Studio-assets.zip');});
   app.use('/assets-store',express.static(studio.store.assetsDir,{dotfiles:'deny',maxAge:86400000,immutable:true}));
