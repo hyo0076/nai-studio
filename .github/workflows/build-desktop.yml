@@ -1,0 +1,80 @@
+name: Build Desktop App (Tauri + Portable Node)
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Attach built Desktop ZIP & lightweight ZIP to GitHub Release'
+        type: boolean
+        default: true
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 'src-tauri -> target'
+
+      - name: Install dependencies, build & test Studio
+        run: |
+          npm ci
+          npm run build
+          npm test
+
+      - name: Build Tauri v2 desktop binary (Nyoru-Studio.exe)
+        run: cargo build --release --manifest-path src-tauri/Cargo.toml
+
+      - name: Package Portable Desktop ZIP & lightweight update ZIP
+        run: |
+          node scripts/package-desktop.mjs
+          node scripts/package-release.mjs
+
+      - name: Upload Desktop ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nyoru-Studio-Desktop-win-x64
+          path: release/Nyoru-Studio-Desktop-*-win-x64.zip
+          retention-days: 30
+
+      - name: Publish to GitHub Release
+        if: github.event_name == 'push' || inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $tag = "v$($pkg.version)"
+          $desktopZip = "release/Nyoru-Studio-Desktop-$tag-win-x64.zip"
+          $lightZip = "release/NAI-Studio-$tag.zip"
+          if (-not (Test-Path $desktopZip)) { throw "Missing $desktopZip" }
+          if (-not (Test-Path $lightZip)) { throw "Missing $lightZip" }
+
+          $exists = $true
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+
+          if ($exists) {
+            gh release upload $tag $desktopZip $lightZip --clobber
+          } else {
+            gh release create $tag $desktopZip $lightZip --title "Nyoru Studio $tag" --generate-notes
+          }
