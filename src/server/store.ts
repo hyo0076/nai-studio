@@ -3,14 +3,14 @@ import { randomUUID, randomBytes, createCipheriv, createDecipheriv } from 'node:
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_SETTINGS, type Settings, type Account, type Project, type ProjectFolder, type ProjectSnapshot, type LlmProfile, type LlmProviderKind, type VertexAuthMode, type LlmServiceTier, type LlmReasoningEffort, type GeminiSafetyThreshold, type LlmRunState, type RisuPromptPreset, type RisuPromptPresetSummary, type Asset, type Job, type StylePreset, type GuideModule, type StudioState, type TrashedProject } from '../shared/types.js';
+import { DEFAULT_SETTINGS, type Settings, type Account, type Project, type ProjectFolder, type ProjectSnapshot, type LlmProfile, type LlmProviderKind, type VertexAuthMode, type LlmServiceTier, type LlmReasoningEffort, type GeminiSafetyThreshold, type LlmRunState, type RisuPromptPreset, type RisuPromptPresetSummary, type Asset, type Job, type StylePreset, type GuideModule, type InpaintMask, type StudioState, type TrashedProject } from '../shared/types.js';
 import { DEFAULT_GUIDE_MODULES } from './design-workflow.js';
 import { BUILTIN_RISU_PRESET_ID, loadBuiltinRisuPreset } from './risup.js';
 
-type Table = 'projects' | 'folders' | 'assets' | 'jobs' | 'accounts' | 'styles' | 'modules';
+type Table = 'projects' | 'folders' | 'assets' | 'jobs' | 'accounts' | 'styles' | 'modules' | 'masks';
 type StoredAccount = Account & { encryptedToken: string };
 type StoredLlmProfile = LlmProfile & { encryptedApiKey: string };
-const tables: Table[] = ['projects', 'folders', 'assets', 'jobs', 'accounts', 'styles', 'modules'];
+const tables: Table[] = ['projects', 'folders', 'assets', 'jobs', 'accounts', 'styles', 'modules', 'masks'];
 export const id = () => randomUUID();
 export const now = () => new Date().toISOString();
 
@@ -50,6 +50,7 @@ function masterKey(dir: string): Buffer {
 export class Store {
   readonly db: DatabaseSync;
   readonly assetsDir: string;
+  readonly masksDir: string;
   readonly exportsDir: string;
   readonly importsDir: string;
   stateVersion = 1;
@@ -58,8 +59,8 @@ export class Store {
   private readonly key: Buffer;
   constructor(readonly dataDir: string, key?: Buffer) {
     mkdirSync(dataDir, { recursive: true });
-    this.assetsDir = path.join(dataDir, 'assets'); this.exportsDir = path.join(dataDir, 'exports'); this.importsDir = path.join(dataDir, 'imports');
-    for (const dir of [this.assetsDir, this.exportsDir, this.importsDir]) mkdirSync(dir, { recursive: true });
+    this.assetsDir = path.join(dataDir, 'assets'); this.masksDir = path.join(dataDir, 'masks'); this.exportsDir = path.join(dataDir, 'exports'); this.importsDir = path.join(dataDir, 'imports');
+    for (const dir of [this.assetsDir, this.masksDir, this.exportsDir, this.importsDir]) mkdirSync(dir, { recursive: true });
     this.key = key ?? masterKey(dataDir);
     this.db = new DatabaseSync(path.join(dataDir, 'studio.sqlite'));
     this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);');
@@ -277,7 +278,7 @@ export class Store {
     this.db.prepare('DELETE FROM deleted_projects WHERE id=?').run(trashId);
     this.bumpVersion();
   }
-  state(): StudioState { return { settings: this.settings, projects: this.list<Project>('projects'), folders: this.list<ProjectFolder>('folders'), assets: this.list<Asset>('assets'), jobs: this.list<Job>('jobs'), accounts: this.accounts(), styles: this.list<StylePreset>('styles').map(({ raw: _, ...s }) => s), modules: this.list<GuideModule>('modules'), paused: this.paused, activeAccountId: this.meta<string>('activeAccountId') ?? null, seenAssetIds: this.seenAssetIds(), trashedProjectCount: this.trashedProjectCount() }; }
+  state(): StudioState { return { settings: this.settings, projects: this.list<Project>('projects'), folders: this.list<ProjectFolder>('folders'), assets: this.list<Asset>('assets'), jobs: this.list<Job>('jobs'), accounts: this.accounts(), styles: this.list<StylePreset>('styles').map(({ raw: _, ...s }) => s), modules: this.list<GuideModule>('modules'), masks: this.list<InpaintMask>('masks'), paused: this.paused, activeAccountId: this.meta<string>('activeAccountId') ?? null, seenAssetIds: this.seenAssetIds(), trashedProjectCount: this.trashedProjectCount() }; }
   serializedState(): string { if (!this.cachedStateJson) this.cachedStateJson = JSON.stringify(this.state()); return this.cachedStateJson; }
   addSnapshot(snap: ProjectSnapshot, maxPerProject = 25) {
     this.db.prepare('INSERT INTO snapshots(id,project_id,folder_id,batch_id,source,created_at,value) VALUES(?,?,?,?,?,?,?)')

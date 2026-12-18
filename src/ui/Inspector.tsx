@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowUpToLine, Check, Download, ImagePlus, Images, Link2, LoaderCircle, LockKeyhole, Paintbrush, Play, RotateCcw, Sparkles, Trash2, Upload, UserPlus, Users, X } from 'lucide-react';
+import { ArrowUpToLine, Check, Download, ImagePlus, Images, Layers, Link2, LoaderCircle, LockKeyhole, Paintbrush, Play, RotateCcw, Sparkles, Trash2, Upload, UserPlus, Users, X } from 'lucide-react';
 import type { Asset, CharacterPosition, CompanionCharacter, Model, Preset, PresetCharacterSlot, Project, Reference, StudioState } from '../shared/types';
 import { api, bytes, dateTime } from './api';
 import type { RequestGenerateFn } from './App';
@@ -7,7 +7,7 @@ import type { RollbackTab } from './RollbackDialog';
 import { Button, EmptyState, ErrorNotice, Field, IconButton, Toggle, useTask } from './components';
 import { CharacterDesignPanel, DesignRequestButton } from './DesignPanel';
 
-export function Inspector({ designFocus, project, preset, state, refresh, onResizeWidth, onResetWidth, onRequestGenerate, onOpenReferences, onOpenRollback, onEdit, onPresetDeleted, onClose }: { designFocus?: number; project: Project; preset?: Preset; state: StudioState; refresh: () => Promise<void>; onResizeWidth?: (width: number) => void; onResetWidth?: () => void; onRequestGenerate: RequestGenerateFn; onOpenReferences: () => void; onOpenRollback: (tab: RollbackTab) => void; onEdit: (asset: Asset) => void; onPresetDeleted: () => void; onClose: () => void }) {
+export function Inspector({ designFocus, project, preset, state, refresh, onResizeWidth, onResetWidth, onRequestGenerate, onOpenReferences, onOpenRollback, onOpenInpaint, onEdit, onPresetDeleted, onClose }: { designFocus?: number; project: Project; preset?: Preset; state: StudioState; refresh: () => Promise<void>; onResizeWidth?: (width: number) => void; onResetWidth?: () => void; onRequestGenerate: RequestGenerateFn; onOpenReferences: () => void; onOpenRollback: (tab: RollbackTab) => void; onOpenInpaint: (presetIds: string[]) => void; onEdit: (asset: Asset) => void; onPresetDeleted: () => void; onClose: () => void }) {
   const [tab, setTab] = useState<'preset' | 'character' | 'design'>('preset');
   const [resizing, setResizing] = useState(false);
   useEffect(() => { if (preset) setTab('preset'); }, [preset?.id]);
@@ -54,7 +54,7 @@ export function Inspector({ designFocus, project, preset, state, refresh, onResi
         onDoubleClick={() => onResetWidth?.()}
       />
     )}
-    <div className="inspector-tabs" role="tablist" aria-label="편집 대상"><button role="tab" aria-selected={tab === 'preset'} className={tab === 'preset' ? 'active' : ''} onClick={() => setTab('preset')}>감정 프리셋</button><button role="tab" aria-selected={tab === 'design'} className={tab === 'design' ? 'active' : ''} onClick={() => setTab('design')}>캐릭터 디자인</button><button role="tab" aria-selected={tab === 'character'} className={tab === 'character' ? 'active' : ''} onClick={() => setTab('character')}>캐릭터 시트</button><IconButton className="inspector-close-btn" label="편집 패널 닫기" onClick={onClose}><X size={16} /></IconButton></div><div className="inspector-body">{tab === 'preset' ? preset ? <PresetForm key={preset.id} project={project} preset={preset} state={state} effectiveModel={effectiveModel} refresh={refresh} onRequestGenerate={onRequestGenerate} onOpenRollback={onOpenRollback} onEdit={onEdit} onDeleted={onPresetDeleted} /> : <EmptyState icon={<ImagePlus size={25} />} title="프리셋을 선택하세요">에셋 타일을 누르면 감정 태그와 이미지를 편집할 수 있어요.</EmptyState> : tab === 'design' ? <CharacterDesignPanel key={project.id} project={project} model={effectiveModel} /> : <CharacterForm key={project.id} project={project} state={state} effectiveModel={effectiveModel} refresh={refresh} onOpenReferences={onOpenReferences} onOpenRollback={onOpenRollback} />}</div></aside>;
+    <div className="inspector-tabs" role="tablist" aria-label="편집 대상"><button role="tab" aria-selected={tab === 'preset'} className={tab === 'preset' ? 'active' : ''} onClick={() => setTab('preset')}>감정 프리셋</button><button role="tab" aria-selected={tab === 'design'} className={tab === 'design' ? 'active' : ''} onClick={() => setTab('design')}>캐릭터 디자인</button><button role="tab" aria-selected={tab === 'character'} className={tab === 'character' ? 'active' : ''} onClick={() => setTab('character')}>캐릭터 시트</button><IconButton className="inspector-close-btn" label="편집 패널 닫기" onClick={onClose}><X size={16} /></IconButton></div><div className="inspector-body">{tab === 'preset' ? preset ? <PresetForm key={preset.id} project={project} preset={preset} state={state} effectiveModel={effectiveModel} refresh={refresh} onRequestGenerate={onRequestGenerate} onOpenRollback={onOpenRollback} onOpenInpaint={onOpenInpaint} onEdit={onEdit} onDeleted={onPresetDeleted} /> : <EmptyState icon={<ImagePlus size={25} />} title="프리셋을 선택하세요">에셋 타일을 누르면 감정 태그와 이미지를 편집할 수 있어요.</EmptyState> : tab === 'design' ? <CharacterDesignPanel key={project.id} project={project} model={effectiveModel} /> : <CharacterForm key={project.id} project={project} state={state} effectiveModel={effectiveModel} refresh={refresh} onOpenReferences={onOpenReferences} onOpenRollback={onOpenRollback} />}</div></aside>;
 }
 
 const QUICK_FRAMINGS = ['upper body', 'cowboy shot', 'full body', 'portrait', 'close-up', 'from above', 'pov'] as const;
@@ -163,7 +163,7 @@ function makeClientId() {
     : `char_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function PresetForm({ project, preset, state, effectiveModel, refresh, onRequestGenerate, onOpenRollback, onEdit, onDeleted }: { project: Project; preset: Preset; state: StudioState; effectiveModel: Model; refresh: () => Promise<void>; onRequestGenerate: RequestGenerateFn; onOpenRollback: (tab: RollbackTab) => void; onEdit: (asset: Asset) => void; onDeleted: () => void }) {
+function PresetForm({ project, preset, state, effectiveModel, refresh, onRequestGenerate, onOpenRollback, onOpenInpaint, onEdit, onDeleted }: { project: Project; preset: Preset; state: StudioState; effectiveModel: Model; refresh: () => Promise<void>; onRequestGenerate: RequestGenerateFn; onOpenRollback: (tab: RollbackTab) => void; onOpenInpaint: (presetIds: string[]) => void; onEdit: (asset: Asset) => void; onDeleted: () => void }) {
   const pick = () => ({
     label: preset.label,
     key: preset.key,
@@ -521,7 +521,60 @@ function PresetForm({ project, preset, state, effectiveModel, refresh, onRequest
         })}
       </section>
     )}
-    <Toggle label="일괄 생성에 포함" checked={draft.enabled} onChange={enabled => change('enabled', enabled, true)} /><div className="protected-note"><LockKeyhole size={13} /><span>공통 화풍과 퀄리티는 설정(또는 캐릭터별 화풍 지정)에서 관리해요.</span></div><ErrorNotice message={auto.error || task.error} onDismiss={() => { auto.clearError(); task.setError(null); }} />
+    <Toggle label="일괄 생성에 포함" checked={draft.enabled} onChange={enabled => change('enabled', enabled, true)} />
+    {(() => {
+      const inp = preset.inpaint;
+      const activeMask = inp?.maskId ? (state.masks ?? []).find(m => m.id === inp.maskId) : null;
+      const baseAsset = inp?.sourceMode === 'asset' && inp.sourceAssetId ? state.assets.find(a => a.id === inp.sourceAssetId) : null;
+      const toggleInpaint = (enabled: boolean) => {
+        void task.run(async () => {
+          await api(`/api/projects/${project.id}/inpaint/batch`, 'POST', {
+            presetIds: [preset.id],
+            enabled,
+            ...(enabled && inp ? { sourceMode: inp.sourceMode, sourceAssetId: inp.sourceAssetId ?? null, maskId: inp.maskId ?? null, strength: inp.strength, preserveOutside: inp.preserveOutside } : {}),
+          });
+        });
+      };
+      return (
+        <div className={`inpaint-status-box ${inp?.enabled ? 'active' : ''}`}>
+          <div className="inpaint-status-head">
+            <span className="inpaint-status-title">
+              <Layers size={14} />
+              <strong>{inp?.enabled ? '인페인트 마스크 켜짐' : '인페인트 마스크'}</strong>
+              {inp?.enabled && activeMask && <span className="tag accent">{activeMask.name}</span>}
+            </span>
+            <div className="button-row">
+              {inp?.enabled ? (
+                <>
+                  <Button variant="ghost" busy={task.busy} onClick={() => onOpenInpaint([preset.id])}>설정·편집</Button>
+                  <Button variant="danger" busy={task.busy} onClick={() => toggleInpaint(false)}><X size={13} />마스크 끄기</Button>
+                </>
+              ) : (
+                <>
+                  {inp?.maskId && activeMask && (
+                    <Button variant="ghost" busy={task.busy} onClick={() => toggleInpaint(true)}>다시 켜기</Button>
+                  )}
+                  <Button variant="ghost" busy={task.busy} onClick={() => onOpenInpaint([preset.id])}><Paintbrush size={13} />마스크 붙이기</Button>
+                </>
+              )}
+            </div>
+          </div>
+          {inp?.enabled && (
+            <div className="inpaint-status-body">
+              {activeMask && <img className="inpaint-mini-mask" src={activeMask.url} alt={activeMask.name} />}
+              <div className="inpaint-status-meta">
+                <span>
+                  기준: <strong>{inp.sourceMode === 'asset' ? (baseAsset ? `공통 원본 (${baseAsset.filename})` : '공통 원본 미지정') : '이 프리셋 현재 이미지'}</strong>
+                </span>
+                <span>강도 {inp.strength.toFixed(2)} · {inp.preserveOutside ? '바깥 원본 유지' : '전체 자연 합성'}</span>
+                <small>‘마스크 끄기’를 누르기 전까지 생성 후에도 유지돼요.</small>
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    })()}
+    <div className="protected-note"><LockKeyhole size={13} /><span>공통 화풍과 퀄리티는 설정(또는 캐릭터별 화풍 지정)에서 관리해요.</span></div><ErrorNotice message={auto.error || task.error} onDismiss={() => { auto.clearError(); task.setError(null); }} />
     {(!draft.prompt.trim() || (!draft.detachCharacterDesign && !project.characterTags.trim())) && <p className="design-notice">외형과 이 감정의 프롬프트를 먼저 작성하세요. (또는 위 ‘공통 캐릭터 디자인에서 분리’를 켜고 단독 프롬프트로 생성할 수 있어요.)</p>}<div className="button-row"><Button variant="primary" busy={task.busy} disabled={!!activeJob || !draft.prompt.trim() || (!draft.detachCharacterDesign && !project.characterTags.trim())} onClick={() => void task.run(async () => { const ok = await auto.flush(); if (!ok) return; await onRequestGenerate({ projectIds: [project.id], presetIds: [preset.id], force: true }); })}><Play size={15} />{activeJob ? '대기열에 있음' : asset ? '다시 생성' : '생성'}</Button>{activeJob && activeJob.status !== 'running' && <Button variant="ghost" busy={task.busy} title="이 프리셋 이미지를 대기열 1순위로 올려요" onClick={() => void task.run(() => api('/api/queue/prioritize', 'POST', { scope: 'job', jobId: activeJob.id }))}><ArrowUpToLine size={14} />1순위로 올리기</Button>}{auto.status === 'saving' && <span className="save-indicator"><LoaderCircle size={13} className="spin" />저장 중…</span>}{auto.status === 'saved' && <span className="save-indicator"><Check size={13} />자동 적용됨</span>}</div>
     <input className="visually-hidden" ref={input} type="file" accept="image/png,image/jpeg,image/webp" onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; if (file) void task.run(async () => { const form = new FormData(); form.append('file', file); form.append('kind', 'imported'); form.append('presetId', preset.id); await api(`/api/projects/${project.id}/assets`, 'POST', form); }); }} /><div className="button-row"><Button onClick={() => input.current?.click()} busy={task.busy}><Upload size={15} />이미지 직접 가져오기</Button><Button variant="ghost" onClick={() => onOpenRollback('preset')}><RotateCcw size={15} />이 프리셋 롤백</Button></div>
     {preset.suppressed && <p className="field-hint">삭제한 이미지는 자동 생성에서 제외돼요. ‘생성’을 누르면 다시 만들 수 있어요.</p>}

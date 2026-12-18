@@ -5,12 +5,12 @@ import path from 'node:path';
 import AdmZip from 'adm-zip';
 import sharp from 'sharp';
 import { Store, id, now } from './store.js';
-import { EMOTIONS, type CharacterPosition, type CharacterPromptEntry, type CompanionCharacter, type PresetCharacterSlot, type Project, type ProjectFolder, type ProjectSnapshot, type SnapshotSource, type Preset, type Settings, type Asset, type Job, type Reference, type ExportOptions, type Account, type StylePreset, type GuideModule, type TrashedProject, type TrashedProjectSummary } from '../shared/types.js';
+import { EMOTIONS, type CharacterPosition, type CharacterPromptEntry, type CompanionCharacter, type InpaintMask, type JobInpaintConfig, type PresetCharacterSlot, type PresetInpaintConfig, type Project, type ProjectFolder, type ProjectSnapshot, type SnapshotSource, type Preset, type Settings, type Asset, type Job, type Reference, type ExportOptions, type Account, type StylePreset, type GuideModule, type TrashedProject, type TrashedProjectSummary } from '../shared/types.js';
 import { BUILTIN_PRESET_CATALOG_MODULE_ID, getPresetPack } from './preset-catalog.js';
-import { addPresetPackSchema } from './validation.js';
+import { addPresetPackSchema, batchInpaintSchema, maskSaveSchema, maskUpdateSchema } from './validation.js';
 import { settingsSchema, projectCreateSchema, projectPatchSchema, presetSchema, batchSchema, uiBatchSchema, addReferencesFromAssetsSchema, manageReferencesSchema, exportSchema, agentPlanSchema, renamePresetsSchema, setPresetSeedSchema, updateStylePromptsSchema, folderStyleSchema, readModuleSchema, checkpointSchema, rollbackProjectSchema, rollbackFolderSchema, validateAgentTags, folderSchema, folderIdSchema, moveProjectsSchema } from './validation.js';
 import { BUILTIN_DANBOORU_OFFLINE_MODULE_ID, BUILTIN_E621_FURRY_MODULE_ID, BUILTIN_WORKFLOW_MODULE_ID } from './design-workflow.js';
-import { fetchSubscription, generateImage, NovelAIError, isFreeEligible } from './novelai.js';
+import { alignToInpaintSize, fetchSubscription, generateImage, NovelAIError, isFreeEligible, modelSupportsReferenceWithInpaint, modelSupportsTransparentInpaint } from './novelai.js';
 import { parseImport } from './imports.js';
 import { createExport } from './exports.js';
 import { compileCharacterTags, designSourceFingerprint, designStatus, IDENTITY_PARTS, promptContextFingerprint, sourceSheetHash } from './design.js';
@@ -873,16 +873,23 @@ export class Studio {
   private collectProtectedAssetIds(excludeTrashIds: Set<string>): Set<string> {
     const keep = new Set<string>();
     for (const proj of this.store.list<Project>('projects')) {
-      for (const p of proj.presets) if (p.resultAssetId) keep.add(p.resultAssetId);
+      for (const p of proj.presets) {
+        if (p.resultAssetId) keep.add(p.resultAssetId);
+        if (p.inpaint?.sourceAssetId) keep.add(p.inpaint.sourceAssetId);
+      }
       for (const r of proj.references ?? []) if (r.assetId) keep.add(r.assetId);
     }
     for (const trashed of this.store.listTrashedProjects()) {
       if (excludeTrashIds.has(trashed.id)) continue;
-      for (const p of trashed.project.presets) if (p.resultAssetId) keep.add(p.resultAssetId);
+      for (const p of trashed.project.presets) {
+        if (p.resultAssetId) keep.add(p.resultAssetId);
+        if (p.inpaint?.sourceAssetId) keep.add(p.inpaint.sourceAssetId);
+      }
       for (const r of trashed.project.references ?? []) if (r.assetId) keep.add(r.assetId);
     }
     for (const j of this.store.list<Job>('jobs')) {
       if (j.assetId && ['queued', 'waiting', 'running'].includes(j.status)) keep.add(j.assetId);
+      if (j.inpaint?.sourceAssetId && ['queued', 'waiting', 'running'].includes(j.status)) keep.add(j.inpaint.sourceAssetId);
     }
     return keep;
   }
@@ -1062,10 +1069,18 @@ export class Studio {
         return { spec, existing };
       });
       for (const { spec, existing } of plannedTargets) {
-        const { presetId: _presetId, previousKey: _previousKey, characters: rawChars, ...patch } = spec;
+        const { presetId: _presetId, previousKey: _previousKey, characters: rawChars, inpaint: rawInpaint, ...patch } = spec;
         const normalizedChars = rawChars !== undefined ? this.normalizePresetCharacters(rawChars) : undefined;
-        if (existing) Object.assign(existing, patch, ...(normalizedChars !== undefined ? [{ characters: normalizedChars }] : []), { seed: existing.seed ?? null, naturalLanguage: patch.naturalLanguage ?? '', revision: existing.revision + 1 });
-        else project.presets.push({ ...makePreset(patch.key, patch.label, patch.prompt), ...patch, ...(normalizedChars !== undefined ? { characters: normalizedChars } : {}), naturalLanguage: patch.naturalLanguage ?? '' });
+        if (rawInpaint && rawInpaint.enabled) {
+          if (rawInpaint.maskId && !this.store.get<InpaintMask>('masks', rawInpaint.maskId)) {
+            throw new StudioError(`마스크(${rawInpaint.maskId})를 찾을 수 없습니다.`, 404);
+          }
+          if (rawInpaint.sourceMode === 'asset' && rawInpaint.sourceAssetId && !this.store.get<Asset>('assets', rawInpaint.sourceAssetId)) {
+            throw new StudioError(`인페인트 원본 이미지(${rawInpaint.sourceAssetId})를 찾을 수 없습니다.`, 404);
+          }
+        }
+        if (existing) Object.assign(existing, patch, ...(normalizedChars !== undefined ? [{ characters: normalizedChars }] : []), ...(rawInpaint !== undefined ? [{ inpaint: rawInpaint }] : []), { seed: existing.seed ?? null, naturalLanguage: patch.naturalLanguage ?? '', revision: existing.revision + 1 });
+        else project.presets.push({ ...makePreset(patch.key, patch.label, patch.prompt), ...patch, ...(normalizedChars !== undefined ? { characters: normalizedChars } : {}), ...(rawInpaint !== undefined ? { inpaint: rawInpaint } : {}), naturalLanguage: patch.naturalLanguage ?? '' });
       }
       const finalKeys = new Set<string>();
       for (const preset of project.presets) {
@@ -1165,12 +1180,139 @@ export class Studio {
     }
     return this.enqueue(data);
   }
+  maskPath(maskId: string) {
+    return path.join(this.store.masksDir, `${maskId}.png`);
+  }
+  private async normalizeMaskPng(pngBase64: string): Promise<{ buffer: Buffer; width: number; height: number }> {
+    const clean = pngBase64.replace(/^data:image\/[a-z0-9+.-]+;base64,/i, '').trim();
+    const inputBuf = Buffer.from(clean, 'base64');
+    if (!inputBuf.length || inputBuf.length > 32 * 1024 * 1024) throw new StudioError('마스크 이미지는 32MB 이하의 유효한 파일이어야 합니다.');
+    const raw = await sharp(inputBuf, { limitInputPixels: 40_000_000, animated: false })
+      .grayscale()
+      .threshold(128)
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    let hasWhite = false;
+    for (let i = 0; i < raw.data.length; i++) {
+      if (raw.data[i]! >= 128) { hasWhite = true; break; }
+    }
+    if (!hasWhite) throw new StudioError('마스크에 수정할 영역을 최소 한 곳 이상 칠해 주세요.');
+    const buffer = await sharp(raw.data, { raw: { width: raw.info.width, height: raw.info.height, channels: 1 } })
+      .toColourspace('srgb')
+      .png()
+      .toBuffer();
+    return { buffer, width: raw.info.width, height: raw.info.height };
+  }
+  async createMask(input: unknown): Promise<InpaintMask> {
+    const data = maskSaveSchema.parse(input);
+    const { buffer, width, height } = await this.normalizeMaskPng(data.pngBase64);
+    const maskId = id();
+    const ts = now();
+    await writeFile(this.maskPath(maskId), buffer);
+    const mask: InpaintMask = {
+      id: maskId,
+      name: data.name,
+      width,
+      height,
+      url: `/masks-store/${maskId}.png?v=${Date.now()}`,
+      previewAssetId: data.previewAssetId ?? null,
+      createdAt: ts,
+      updatedAt: ts,
+    };
+    return this.store.put('masks', mask);
+  }
+  async updateMask(maskId: string, input: unknown): Promise<InpaintMask> {
+    const existing = this.store.get<InpaintMask>('masks', maskId);
+    if (!existing) throw new StudioError('마스크를 찾을 수 없습니다.', 404);
+    const data = maskUpdateSchema.parse(input);
+    let width = existing.width;
+    let height = existing.height;
+    let url = existing.url;
+    if (data.pngBase64) {
+      const normalized = await this.normalizeMaskPng(data.pngBase64);
+      await writeFile(this.maskPath(maskId), normalized.buffer);
+      width = normalized.width;
+      height = normalized.height;
+      url = `/masks-store/${maskId}.png?v=${Date.now()}`;
+    }
+    const updated: InpaintMask = {
+      ...existing,
+      name: data.name ?? existing.name,
+      width,
+      height,
+      url,
+      previewAssetId: data.previewAssetId !== undefined ? data.previewAssetId : existing.previewAssetId,
+      updatedAt: now(),
+    };
+    return this.store.put('masks', updated);
+  }
+  deleteMask(maskId: string) {
+    return this.store.transaction(() => {
+      const existing = this.store.get<InpaintMask>('masks', maskId);
+      if (!existing) throw new StudioError('마스크를 찾을 수 없습니다.', 404);
+      for (const proj of this.store.list<Project>('projects')) {
+        let dirty = false;
+        for (const preset of proj.presets) {
+          if (preset.inpaint?.maskId === maskId) {
+            preset.inpaint = { ...preset.inpaint, enabled: false, maskId: null };
+            preset.revision++;
+            dirty = true;
+          }
+        }
+        if (dirty) {
+          proj.updatedAt = now();
+          this.store.put('projects', proj);
+        }
+      }
+      this.store.remove('masks', maskId);
+      try { rmSync(this.maskPath(maskId), { force: true }); } catch { /* ignore */ }
+      return { ok: true as const };
+    });
+  }
+  applyInpaintBatch(projectId: string, input: unknown) {
+    const data = batchInpaintSchema.parse(input);
+    return this.store.transaction(() => {
+      const p = this.project(projectId);
+      const uniqueIds = [...new Set(data.presetIds)];
+      const targets = uniqueIds.map(pid => this.preset(p, pid));
+      if (data.enabled) {
+        if (!data.maskId || !this.store.get<InpaintMask>('masks', data.maskId)) {
+          throw new StudioError('적용할 마스크를 먼저 선택하거나 저장해 주세요.');
+        }
+        const sourceMode = data.sourceMode ?? 'preset';
+        if (sourceMode === 'asset' && (!data.sourceAssetId || !this.store.get<Asset>('assets', data.sourceAssetId))) {
+          throw new StudioError('공통 원본 이미지를 찾을 수 없습니다.');
+        }
+      }
+      this.recordSnapshot(p, 'manual', data.enabled ? `프리셋 ${targets.length}개 인페인트 마스크 적용 전` : `프리셋 ${targets.length}개 인페인트 마스크 끄기 전`);
+      for (const preset of targets) {
+        if (!data.enabled) {
+          preset.inpaint = preset.inpaint ? { ...preset.inpaint, enabled: false } : null;
+        } else {
+          const sourceMode = data.sourceMode ?? preset.inpaint?.sourceMode ?? 'preset';
+          const nextInpaint: PresetInpaintConfig = {
+            enabled: true,
+            sourceMode,
+            sourceAssetId: sourceMode === 'asset' ? (data.sourceAssetId ?? preset.inpaint?.sourceAssetId ?? null) : null,
+            maskId: data.maskId ?? preset.inpaint?.maskId ?? null,
+            strength: data.strength ?? preset.inpaint?.strength ?? 0.7,
+            preserveOutside: data.preserveOutside ?? preset.inpaint?.preserveOutside ?? true,
+          };
+          preset.inpaint = nextInpaint;
+        }
+        preset.revision++;
+      }
+      p.updatedAt = now();
+      const saved = this.store.put('projects', p);
+      return { ok: true as const, updated: targets.length, project: saved };
+    });
+  }
   enqueue(input: unknown) {
     const data = uiBatchSchema.parse(input);
     const projects = data.projectIds ? [...new Set(data.projectIds)].map(pid => this.project(pid)) : this.store.list<Project>('projects');
     if (!projects.length) throw new StudioError('먼저 캐릭터를 추가하세요.');
     const active = this.store.list<Job>('jobs').filter(j => ['queued','running','waiting'].includes(j.status));
-    const candidates: { p: Project; preset: Preset; refs: Reference[]; projectSettings: Settings }[] = [];
+    const candidates: { p: Project; preset: Preset; refs: Reference[]; projectSettings: Settings; inpaint?: JobInpaintConfig; inpaintSize?: { width: number; height: number } }[] = [];
     for (const p of projects) {
       const projectSettings = this.resolveProjectSettings(p);
       if (projectSettings.background === 'transparent' && !projectSettings.model.startsWith('v5')) throw new StudioError(`${p.name}: 투명 생성은 V5에서 지원됩니다. 모델 또는 배경 설정을 바꿔 주세요.`);
@@ -1187,19 +1329,50 @@ export class Studio {
         if (active.some(j => j.projectId === p.id && j.presetId === preset.id)) continue;
         if (!preset.detachCharacterDesign && !p.characterTags.trim()) throw new StudioError(`${p.name}: 캐릭터 외형 태그가 비어 있습니다. 시트로 디자인을 설계하거나 외형 태그를 직접 작성하세요.`);
         if (!preset.prompt.trim()) throw new StudioError(`${p.name} · ${preset.label}: 감정 프리셋이 아직 비어 있습니다. 캐릭터에 맞는 표정·행동을 설계하거나 직접 작성하세요.`);
-        candidates.push({ p,preset,refs,projectSettings });
+
+        let jobInpaint: JobInpaintConfig | undefined;
+        let inpaintSize: { width: number; height: number } | undefined;
+        let effectiveRefs = refs;
+        if (preset.inpaint?.enabled) {
+          if (projectSettings.background === 'transparent' && !modelSupportsTransparentInpaint(projectSettings.model)) {
+            throw new StudioError(`${p.name} · ${preset.label}: 투명 배경 인페인팅은 V5 Full 모델에서만 지원합니다.`);
+          }
+          if (!preset.inpaint.maskId || !this.store.get<InpaintMask>('masks', preset.inpaint.maskId)) {
+            throw new StudioError(`${p.name} · ${preset.label}: 인페인트 마스크가 지정되지 않았거나 삭제되었습니다. 마스크를 선택하거나 끄기 버튼을 눌러 주세요.`);
+          }
+          const sourceAssetId = preset.inpaint.sourceMode === 'asset' ? preset.inpaint.sourceAssetId : preset.resultAssetId;
+          const sourceAsset = sourceAssetId ? this.store.get<Asset>('assets', sourceAssetId) : undefined;
+          if (!sourceAsset) {
+            throw new StudioError(`${p.name} · ${preset.label}: 인페인트 기준 이미지가 없습니다. 먼저 이미지를 생성하거나 ‘공통 원본 이미지’를 지정해 주세요.`);
+          }
+          jobInpaint = {
+            sourceAssetId: sourceAsset.id,
+            maskId: preset.inpaint.maskId,
+            strength: preset.inpaint.strength,
+            preserveOutside: preset.inpaint.preserveOutside,
+          };
+          inpaintSize = alignToInpaintSize(sourceAsset.width, sourceAsset.height);
+          if (!modelSupportsReferenceWithInpaint(projectSettings.model)) {
+            effectiveRefs = [];
+          }
+        }
+        candidates.push({ p, preset, refs: effectiveRefs, projectSettings, inpaint: jobInpaint, inpaintSize });
       }
     }
     if (!candidates.length) return { batchId: null, queued: 0, message: '추가할 작업이 없습니다. 기존 이미지는 직접 재생성할 수 있습니다.' };
-    const resolveSettings = (base: Settings, preset: Preset): Settings => ({ ...base, width: preset.width ?? base.width, height: preset.height ?? base.height });
-    for (const { preset, projectSettings } of candidates) { const s = resolveSettings(projectSettings, preset); if (s.width * s.height > 4194304) throw new StudioError(`${preset.label}: 이미지 크기는 최대 4 메가픽셀입니다.`); }
-    if (candidates.some(x => !isFreeEligible(resolveSettings(x.projectSettings, x.preset), false) && !x.projectSettings.allowAnlas)) throw new StudioError('현재 해상도·스텝 설정은 Anlas를 사용할 수 있습니다. 무료 조건으로 바꾸거나 설정에서 Anlas 사용을 켜 주세요.');
+    const resolveSettings = (base: Settings, preset: Preset, inpaintSize?: { width: number; height: number }): Settings => ({
+      ...base,
+      width: inpaintSize ? inpaintSize.width : (preset.width ?? base.width),
+      height: inpaintSize ? inpaintSize.height : (preset.height ?? base.height),
+    });
+    for (const { preset, projectSettings, inpaintSize } of candidates) { const s = resolveSettings(projectSettings, preset, inpaintSize); if (s.width * s.height > 4194304) throw new StudioError(`${preset.label}: 이미지 크기는 최대 4 메가픽셀입니다.`); }
+    if (candidates.some(x => !isFreeEligible(resolveSettings(x.projectSettings, x.preset, x.inpaintSize), false) && !x.projectSettings.allowAnlas)) throw new StudioError('현재 해상도·스텝 설정은 Anlas를 사용할 수 있습니다. 무료 조건으로 바꾸거나 설정에서 Anlas 사용을 켜 주세요.');
     if (candidates.some(x => x.refs.length > 0 && !x.projectSettings.allowAnlas) && !data.confirmReferenceAnlas) throw new StudioError('레퍼런스 생성에는 Anlas가 사용됩니다. 확인 후 진행하거나 설정에서 Anlas 사용을 켜 주세요.');
     const batchId = id();
-    this.store.transaction(() => { for (const { p,preset,refs,projectSettings } of candidates) {
+    this.store.transaction(() => { for (const { p, preset, refs, projectSettings, inpaint, inpaintSize } of candidates) {
       if (data.force && preset.suppressed) { preset.suppressed = false; this.store.put('projects',p); }
-      const jobSettings: Settings = { ...resolveSettings(projectSettings, preset), ...(refs.length > 0 && data.confirmReferenceAnlas ? { allowAnlas: true } : {}) };
-      this.store.put<Job>('jobs',{ id: id(), batchId, projectId:p.id,presetId:preset.id,projectName:p.name,presetLabel:preset.label,status:'queued',createdAt:now(),projectRevision:p.revision,presetRevision:preset.revision,settings:jobSettings,...composePrompt(jobSettings,p,preset,pid=>this.store.get<Project>('projects',pid)),references:refs.map(r=>({...r})),seed:preset.seed ?? projectSettings.seed ?? randomInt(0,4294967296) });
+      const jobSettings: Settings = { ...resolveSettings(projectSettings, preset, inpaintSize), ...(refs.length > 0 && data.confirmReferenceAnlas ? { allowAnlas: true } : {}) };
+      this.store.put<Job>('jobs',{ id: id(), batchId, projectId:p.id,presetId:preset.id,projectName:p.name,presetLabel:preset.label,status:'queued',createdAt:now(),projectRevision:p.revision,presetRevision:preset.revision,settings:jobSettings,...composePrompt(jobSettings,p,preset,pid=>this.store.get<Project>('projects',pid)),references:refs.map(r=>({...r})),...(inpaint ? { inpaint } : {}),seed:preset.seed ?? projectSettings.seed ?? randomInt(0,4294967296) });
     } this.store.paused = false; });
     return { batchId, queued: candidates.length };
   }
@@ -1313,10 +1486,18 @@ export class Studio {
       if (this.store.get<Job>('jobs',job.id)?.status !== 'queued') return;
       if (!account) { this.store.put('jobs',{...job,status:'waiting',error:'사용 가능한 Opus 계정 또는 할당량이 없습니다. 계정을 확인한 뒤 재개하세요.'}); this.store.paused=true; return; }
       const refs = await Promise.all(job.references.map(async r=>({data:await readFile(this.assetPath(r.assetId)),strength:r.strength,fidelity:r.fidelity,mode:r.mode,preferSameOutfit:r.preferSameOutfit})));
+      const inpaintPayload = job.inpaint
+        ? {
+            image: await readFile(this.assetPath(job.inpaint.sourceAssetId)),
+            mask: await readFile(this.maskPath(job.inpaint.maskId)),
+            strength: job.inpaint.strength,
+            addOriginalImage: job.inpaint.preserveOutside,
+          }
+        : undefined;
       if (this.store.paused || this.store.get<Job>('jobs',job.id)?.status !== 'queued') return;
       this.abort=new AbortController();
       this.store.put('jobs',{...job,status:'running',startedAt:now(),accountId:account.id});
-      const result=await this.generate({token:this.store.token(account.id),settings:job.settings,prompt:job.prompt,negativePrompt:job.negativePrompt,basePrompt:job.basePrompt,baseNegativePrompt:job.baseNegativePrompt,characterPrompts:job.characterPrompts,useCoords:job.useCoords,seed:job.seed,references:refs,signal:this.abort.signal});
+      const result=await this.generate({token:this.store.token(account.id),settings:job.settings,prompt:job.prompt,negativePrompt:job.negativePrompt,basePrompt:job.basePrompt,baseNegativePrompt:job.baseNegativePrompt,characterPrompts:job.characterPrompts,useCoords:job.useCoords,seed:job.seed,references:refs,inpaint:inpaintPayload,signal:this.abort.signal});
       const afterGen = this.store.get<Job>('jobs',job.id);
       if (this.closed || !afterGen || afterGen.status==='cancelled') return;
       const latest = this.store.get<Project>('projects',job.projectId), latestPreset=latest?.presets.find(x=>x.id===job.presetId);
@@ -1358,8 +1539,16 @@ export class Studio {
   }
   selectAsset(assetId:string) {const a=this.store.get<Asset>('assets',assetId);if(!a||!a.presetId)throw new StudioError('감정 프리셋에 속한 이미지가 아닙니다.');const p=this.project(a.projectId),preset=this.preset(p,a.presetId);preset.resultAssetId=a.id;preset.suppressed=false;preset.revision++;this.store.put('projects',p);return a;}
   async deleteAsset(assetId:string) {
-    const a=this.store.get<Asset>('assets',assetId);if(!a)throw new StudioError('이미지를 찾을 수 없습니다.',404);const file=this.assetPath(assetId),p=this.store.get<Project>('projects',a.projectId);
-    if(p){for(const preset of p.presets)if(preset.resultAssetId===assetId){preset.resultAssetId=null;preset.suppressed=true;preset.revision++;for(const j of this.store.list<Job>('jobs'))if(j.presetId===preset.id&&['queued','running','waiting'].includes(j.status))this.cancelJob(j.id);}p.references=p.references.filter(r=>r.assetId!==assetId);this.store.put('projects',p);}
+    const a=this.store.get<Asset>('assets',assetId);if(!a)throw new StudioError('이미지를 찾을 수 없습니다.',404);const file=this.assetPath(assetId);
+    for(const proj of this.store.list<Project>('projects')){
+      let dirty=false;
+      for(const preset of proj.presets){
+        if(preset.resultAssetId===assetId){preset.resultAssetId=null;preset.suppressed=true;preset.revision++;dirty=true;for(const j of this.store.list<Job>('jobs'))if(j.presetId===preset.id&&['queued','running','waiting'].includes(j.status))this.cancelJob(j.id);}
+        if(preset.inpaint?.sourceAssetId===assetId){preset.inpaint={...preset.inpaint,enabled:false,sourceAssetId:null};preset.revision++;dirty=true;}
+      }
+      if(proj.references.some(r=>r.assetId===assetId)){proj.references=proj.references.filter(r=>r.assetId!==assetId);dirty=true;}
+      if(dirty)this.store.put('projects',proj);
+    }
     this.store.remove('assets',assetId);await unlink(file).catch(()=>{});
   }
   async deleteAssets(assetIds: readonly string[]) {
@@ -1372,7 +1561,13 @@ export class Studio {
   }
   async clearProjectImages(projectId: string) {
     const p = this.project(projectId);
-    const targets = this.store.list<Asset>('assets').filter(a => a.projectId === projectId && a.kind !== 'reference');
+    const inpaintBaseIds = new Set<string>();
+    for (const proj of this.store.list<Project>('projects')) {
+      for (const preset of proj.presets) {
+        if (preset.inpaint?.sourceAssetId) inpaintBaseIds.add(preset.inpaint.sourceAssetId);
+      }
+    }
+    const targets = this.store.list<Asset>('assets').filter(a => a.projectId === projectId && a.kind !== 'reference' && !inpaintBaseIds.has(a.id));
     const targetIds = new Set(targets.map(a => a.id));
     let changed = false;
     for (const preset of p.presets) {

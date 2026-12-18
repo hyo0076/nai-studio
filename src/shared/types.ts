@@ -45,6 +45,31 @@ export interface CharacterDesignInput {
   personality: { disposition: string; socialBehavior: string; emotionalTension: string; expressionHabits: string[] };
 }
 export interface CharacterDesign extends CharacterDesignInput { version: 1; sourceSheetHash: string; createdAt: string; promptModel?: Model; promptPolicyVersion?: 1 }
+export interface InpaintMask {
+  id: string;
+  name: string;
+  width: number;
+  height: number;
+  url: string;
+  previewAssetId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+export type InpaintSourceMode = 'preset' | 'asset';
+export interface PresetInpaintConfig {
+  enabled: boolean;
+  sourceMode: InpaintSourceMode;
+  sourceAssetId?: string | null;
+  maskId?: string | null;
+  strength: number;
+  preserveOutside: boolean;
+}
+export interface JobInpaintConfig {
+  sourceAssetId: string;
+  maskId: string;
+  strength: number;
+  preserveOutside: boolean;
+}
 export interface Preset {
   id: string; key: string; label: string; prompt: string; negativePrompt: string; enabled: boolean;
   resultAssetId: string | null; revision: number; suppressed: boolean; interpretation?: string; naturalLanguage?: string;
@@ -54,6 +79,7 @@ export interface Preset {
   basePrompt?: string;
   useCharacterCoords?: boolean;
   characters?: PresetCharacterSlot[];
+  inpaint?: PresetInpaintConfig | null;
 }
 export interface Project {
   id: string; name: string; exportName: string; sheet: string; characterTags: string; negativeTags: string; characterNaturalLanguage?: string;
@@ -199,7 +225,7 @@ export interface Job {
   status: JobStatus; priority?: number; error?: string; createdAt: string; startedAt?: string; completedAt?: string;
   projectRevision: number; presetRevision: number; settings: Settings; prompt: string; negativePrompt: string;
   basePrompt?: string; baseNegativePrompt?: string; characterPrompts?: CharacterPromptEntry[]; useCoords?: boolean;
-  references: Reference[]; seed: number; accountId?: string; assetId?: string;
+  references: Reference[]; inpaint?: JobInpaintConfig; seed: number; accountId?: string; assetId?: string;
 }
 export interface Account {
   id: string; name: string; tokenHint: string; enabled: boolean; priority: number; active: boolean | null;
@@ -209,7 +235,7 @@ export interface Account {
 export type StyleGenerationSettings = Omit<Settings, 'stylePrompt' | 'qualityPrompt' | 'suffixPrompt' | 'negativePrompt'>;
 export interface StylePreset { id: string; name: string; stylePrompt: string; qualityPrompt: string; suffixPrompt: string; negativePrompt: string; generation?: Partial<StyleGenerationSettings>; source?: string; raw?: unknown }
 export interface GuideModule { id: string; name: string; description: string; content: string; enabled: boolean; builtin?: boolean; createdAt: string; updatedAt: string }
-export interface StudioState { settings: Settings; projects: Project[]; folders: ProjectFolder[]; assets: Asset[]; jobs: Job[]; accounts: Account[]; styles: StylePreset[]; modules: GuideModule[]; paused: boolean; activeAccountId: string | null; seenAssetIds?: string[] | null; trashedProjectCount?: number }
+export interface StudioState { settings: Settings; projects: Project[]; folders: ProjectFolder[]; assets: Asset[]; jobs: Job[]; accounts: Account[]; styles: StylePreset[]; modules: GuideModule[]; masks?: InpaintMask[]; paused: boolean; activeAccountId: string | null; seenAssetIds?: string[] | null; trashedProjectCount?: number }
 export interface ExportOptions { projectIds?: string[]; presetIds?: string[]; presetKeys?: string[]; assetIds?: string[]; quality?: number; maxSide?: number; folders?: boolean }
 export interface ExportFile { name: string; size: number; assetId: string }
 export interface ExportResult { id: string; files: ExportFile[]; totalBytes: number; downloadUrl: string; folderPath?: string }

@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { z, ZodError } from 'zod';
 import { Store } from './store.js';
 import { Studio, StudioError } from './studio.js';
-import { EMOTIONS, type Job, type Asset, type Project, type StylePreset, type GuideModule } from '../shared/types.js';
+import { EMOTIONS, type Job, type Asset, type Project, type StylePreset, type GuideModule, type InpaintMask } from '../shared/types.js';
 import { name, settingsSchema, batchSchema, exportSchema, projectCreateSchema, agentPlanSchema, manageReferencesSchema, mcpRunAgentSchema, validateAgentTags, folderIdSchema, folderListSchema, importCharacterFilesSchema } from './validation.js';
 import { mcpFolderId } from './mcp-schema.js';
 import { buildDesignBrief, DEFAULT_GUIDE_MODULES } from './design-workflow.js';
@@ -86,7 +86,7 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.delete('/api/folders/:id',(req,res)=>res.json(studio.deleteFolder(String(req.params.id),req.query.deleteProjects==='1')));
   app.post('/api/projects/move',(req,res)=>res.json(studio.moveProjects(req.body)));
   app.get('/api/projects/:id',(req,res)=>res.json(studio.project(String(req.params.id))));
-  app.get('/api/projects/:id/design-brief',(req,res)=>{const proj=studio.project(String(req.params.id));const st=studio.resolveProjectStyle(proj);const assetIds=new Set(studio.store.list<Asset>('assets').map(a=>a.id));const unseenAssetIds=studio.store.unseenAssetIdSet(assetIds);res.json(buildDesignBrief(proj,studio.resolveProjectSettings(proj),studio.store.list<GuideModule>('modules'),st?{id:st.id,name:st.name}:null,studio.folderSiblings(proj),{assetIds,unseenAssetIds}));});
+  app.get('/api/projects/:id/design-brief',(req,res)=>{const proj=studio.project(String(req.params.id));const st=studio.resolveProjectStyle(proj);const assetIds=new Set(studio.store.list<Asset>('assets').map(a=>a.id));const unseenAssetIds=studio.store.unseenAssetIdSet(assetIds);res.json(buildDesignBrief(proj,studio.resolveProjectSettings(proj),studio.store.list<GuideModule>('modules'),st?{id:st.id,name:st.name}:null,studio.folderSiblings(proj),{assetIds,unseenAssetIds},studio.store.list<InpaintMask>('masks')));});
   app.get('/api/projects/:id/snapshots',(req,res)=>res.json(studio.listProjectSnapshots(String(req.params.id))));
   app.post('/api/projects/:id/snapshots',(req,res)=>res.status(201).json(studio.createProjectCheckpoint(String(req.params.id),req.body)));
   app.post('/api/projects/:id/rollback',(req,res)=>res.json(studio.rollbackProject(String(req.params.id),req.body)));
@@ -100,6 +100,11 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.post('/api/trash/projects/empty',(_req,res)=>res.json(studio.emptyTrash()));
   app.post('/api/projects/:id/presets',(req,res)=>res.status(201).json(studio.addPreset(String(req.params.id),req.body)));
   app.post('/api/projects/:id/presets/delete',(req,res)=>{const spec=z.object({all:z.boolean().optional(),presetIds:z.array(name).min(1).max(1000).optional()}).strict().refine(v=>v.all===true||(v.presetIds&&v.presetIds.length>0),'삭제할 프리셋을 지정하세요.').parse(req.body);res.json(studio.deletePresets(String(req.params.id),spec));});
+  app.post('/api/projects/:id/inpaint/batch',(req,res)=>res.json(studio.applyInpaintBatch(String(req.params.id),req.body)));
+  app.get('/api/masks',(_req,res)=>res.json(studio.store.list<InpaintMask>('masks')));
+  app.post('/api/masks',async(req,res)=>res.status(201).json(await studio.createMask(req.body)));
+  app.patch('/api/masks/:id',async(req,res)=>res.json(await studio.updateMask(String(req.params.id),req.body)));
+  app.delete('/api/masks/:id',(req,res)=>res.json(studio.deleteMask(String(req.params.id))));
   app.patch('/api/projects/:id/presets/:presetId',(req,res)=>res.json(studio.updatePreset(String(req.params.id),String(req.params.presetId),req.body)));
   app.delete('/api/projects/:id/presets/:presetId',(req,res)=>{studio.deletePreset(String(req.params.id),String(req.params.presetId));res.json({ok:true});});
   app.post('/api/generate',(req,res)=>res.json(studio.enqueue(req.body)));
@@ -228,6 +233,7 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.post('/api/seen-assets',(req,res)=>{const input=z.object({assetIds:z.array(z.string().min(1).max(120)).max(50000),replace:z.boolean().optional()}).strict().parse(req.body);res.json({seenAssetIds:studio.store.updateSeenAssetIds(input.assetIds,Boolean(input.replace))});});
   app.get('/api/exports/:id/download',(req,res)=>{const eid=String(req.params.id);if(!uuid.test(eid))throw new StudioError('잘못된 내보내기 ID입니다.');res.download(path.join(studio.store.exportsDir,eid,'assets.zip'),'NAI-Studio-assets.zip');});
   app.use('/assets-store',express.static(studio.store.assetsDir,{dotfiles:'deny',maxAge:86400000,immutable:true}));
+  app.use('/masks-store',express.static(studio.store.masksDir,{dotfiles:'deny',maxAge:0}));
   // Seamless fallback while/after in-place WebP compression replaces <id>.png with <id>.webp
   app.get('/assets-store/:file',(req,res,next)=>{
     const file=String(req.params.file||'');
@@ -308,7 +314,7 @@ export async function runAutomation(studio:Studio,tool:string,args:unknown,llmAg
       const st=studio.resolveProjectStyle(proj);
       const assetIds=new Set(studio.store.list<Asset>('assets').map(a=>a.id));
       const unseenAssetIds=studio.store.unseenAssetIdSet(assetIds);
-      return buildDesignBrief(proj,studio.resolveProjectSettings(proj),studio.store.list<GuideModule>('modules'),st?{id:st.id,name:st.name}:null,studio.folderSiblings(proj),{assetIds,unseenAssetIds});
+      return buildDesignBrief(proj,studio.resolveProjectSettings(proj),studio.store.list<GuideModule>('modules'),st?{id:st.id,name:st.name}:null,studio.folderSiblings(proj),{assetIds,unseenAssetIds},studio.store.list<InpaintMask>('masks'));
     }
     case 'create_character':{const spec=projectCreateSchema.parse(args);validateAgentTags(spec.characterTags??'');validateAgentTags(spec.negativeTags??'');validateAgentTags(spec.characterNaturalLanguage??'');for(const c of spec.companionCharacters??[]){validateAgentTags(c.characterTags??'');validateAgentTags(c.characterNaturalLanguage??'');validateAgentTags(c.negativeTags??'');}const created=studio.createProject({...spec,includeDefaultPresets:spec.includeDefaultPresets??false});const s=studio.resolveProjectSettings(created);return {...created,sourceRevision:created.revision,sourceFingerprint:designSourceFingerprint(created),targetModel:s.model,promptContextFingerprint:promptContextFingerprint(s)};}
     case 'apply_character_plan':{const plan=agentPlanSchema.parse(args);const project=studio.saveAgentPlan(plan);return {...project,sourceRevision:project.revision,sourceFingerprint:designSourceFingerprint(project),promptReview:inspectPromptPlan(plan,studio.resolveProjectSettings(project)),tagVerificationNote:'형식 검사 결과이며 태그의 학습 여부·그림 품질을 보증하지 않습니다. 불확실한 태그는 lookup_prompt_tags로 확인하세요.'};}

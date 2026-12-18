@@ -24,6 +24,13 @@ export const MODEL_IDS: Readonly<Record<Model, string>> = {
   'v5-full': 'nai-diffusion-5-full',
   'v5-curated': 'nai-diffusion-5-curated',
 };
+export const INPAINT_MODEL_IDS: Readonly<Record<Model, string>> = {
+  'v4.5-full': 'nai-diffusion-4-5-full-inpainting',
+  'v4.5-curated': 'nai-diffusion-4-5-curated-inpainting',
+  'v5-full': 'nai-diffusion-5-full-inpainting',
+  // Official NovelAI API falls back V5 Curated inpainting to V4.5 Curated Inpainting.
+  'v5-curated': 'nai-diffusion-4-5-curated-inpainting',
+};
 const SAMPLERS = new Set([
   'k_euler_ancestral', 'k_euler', 'k_dpmpp_2s_ancestral',
   'k_dpmpp_2m', 'k_dpmpp_sde', 'k_dpmpp_2m_sde', 'ddim_v3',
@@ -44,6 +51,12 @@ export interface GenerationReference {
   mode: ReferenceMode;
   preferSameOutfit?: boolean;
 }
+export interface GenerationInpaint {
+  image: Buffer;
+  mask: Buffer;
+  strength: number;
+  addOriginalImage: boolean;
+}
 export interface PayloadInput {
   settings: Settings;
   prompt: string;
@@ -54,11 +67,12 @@ export interface PayloadInput {
   useCoords?: boolean;
   seed: number;
   references: GenerationReference[];
+  inpaint?: GenerationInpaint;
 }
 export interface NovelAIPayload {
   input: string;
   model: string;
-  action: 'generate';
+  action: 'generate' | 'infill';
   parameters: Record<string, unknown>;
   use_new_shared_trial?: boolean;
 }
@@ -100,6 +114,16 @@ export function modelSupportsOutfitReference(model: Model): boolean {
 export function modelSupportsReferenceFidelity(model: Model): boolean {
   return model === 'v4.5-full' || model === 'v4.5-curated';
 }
+export function modelSupportsReferenceWithInpaint(model: Model): boolean {
+  return model === 'v4.5-full' || model === 'v4.5-curated' || model === 'v5-curated';
+}
+export function modelSupportsTransparentInpaint(model: Model): boolean {
+  return model === 'v5-full';
+}
+export function alignToInpaintSize(width: number, height: number): { width: number; height: number } {
+  const clampSide = (v: number) => Math.max(64, Math.min(4096, Math.round(v / 64) * 64));
+  return { width: clampSide(width), height: clampSide(height) };
+}
 export function modelReferenceStrengthMax(model: Model): number {
   return modelSupportsOutfitReference(model) ? 5 : 1;
 }
@@ -122,7 +146,7 @@ export function isFreeEligible(settings: Settings, hasReferences = false): boole
 
 function invalid(message: string): never { throw new NovelAIError('invalid', message); }
 function validateInput(input: PayloadInput): void {
-  const { settings: s, seed, references } = input;
+  const { settings: s, seed, references, inpaint } = input;
   if (!Object.hasOwn(MODEL_IDS, s.model)) invalid('지원하지 않는 NovelAI 모델입니다.');
   for (const side of [s.width, s.height]) {
     if (!Number.isInteger(side) || side < 64 || side > 4096 || side % 64 !== 0) {
@@ -130,7 +154,7 @@ function validateInput(input: PayloadInput): void {
     }
   }
   if (!Number.isInteger(s.steps) || s.steps < 1 || s.steps > 50) invalid('Steps는 1~50 정수여야 합니다.');
-  const isV5 = modelSupportsTransparency(s.model);
+  const isV5 = inpaint ? modelSupportsTransparentInpaint(s.model) : modelSupportsTransparency(s.model);
   if (!Number.isFinite(s.guidance) || s.guidance < 0 || s.guidance > (isV5 ? 10 : 20)) {
     invalid(isV5 ? 'V5 Guidance는 0~10이어야 합니다.' : 'Guidance는 0~20이어야 합니다.');
   }
@@ -138,7 +162,9 @@ function validateInput(input: PayloadInput): void {
   if (!Number.isFinite(cfgRescale) || cfgRescale < 0 || cfgRescale > 1) invalid('CFG 스케일링은 0~1이어야 합니다.');
   if (!SAMPLERS.has(s.sampler) || (isV5 && s.sampler === 'ddim_v3')) invalid('선택한 모델에서 지원하지 않는 샘플러입니다.');
   if (!['white', 'transparent', 'custom', 'ai'].includes(s.background)) invalid('지원하지 않는 배경 설정입니다.');
-  if (s.background === 'transparent' && !isV5) invalid('알파 투명 배경 생성은 V5에서 지원합니다. 모델을 직접 변경해 주세요.');
+  if (s.background === 'transparent' && !isV5) {
+    invalid(inpaint ? '투명 배경 인페인팅은 V5 Full 모델에서 지원합니다. 모델을 V5 Full로 변경해 주세요.' : '알파 투명 배경 생성은 V5에서 지원합니다. 모델을 직접 변경해 주세요.');
+  }
   if (!Number.isInteger(seed) || seed < 0 || seed > 0xffffffff) invalid('Seed는 0~4294967295 정수여야 합니다.');
   const hasCharPrompts = Array.isArray(input.characterPrompts) && input.characterPrompts.length > 0;
   if (typeof input.prompt !== 'string' || (!input.prompt.trim() && !hasCharPrompts) || input.prompt.length > 50_000) invalid('프롬프트가 비어 있거나 너무 깁니다.');
@@ -153,17 +179,23 @@ function validateInput(input: PayloadInput): void {
       }
     }
   }
+  if (inpaint) {
+    if (!Buffer.isBuffer(inpaint.image) || !inpaint.image.length || inpaint.image.length > MAX_IMAGE_BYTES) invalid('인페인트 기준 이미지는 비어 있지 않은 32MB 이하 파일이어야 합니다.');
+    if (!Buffer.isBuffer(inpaint.mask) || !inpaint.mask.length || inpaint.mask.length > MAX_IMAGE_BYTES) invalid('인페인트 마스크 이미지는 비어 있지 않은 32MB 이하 파일이어야 합니다.');
+    if (!Number.isFinite(inpaint.strength) || inpaint.strength <= 0 || inpaint.strength > 1) invalid('인페인트 강도는 0.01~1.00 사이여야 합니다.');
+  }
+  const effectiveRefs = inpaint && !modelSupportsReferenceWithInpaint(s.model) ? [] : references;
   if (!Array.isArray(references) || references.length > 8) invalid('참조 이미지는 작업당 최대 8개까지 지원합니다.');
-  if (references.length && !modelSupportsReferences(s.model)) invalid('선택한 모델에서는 Precise Reference를 지원하지 않습니다.');
+  if (effectiveRefs.length && !modelSupportsReferences(s.model)) invalid('선택한 모델에서는 Precise Reference를 지원하지 않습니다.');
   const maxStrength = modelReferenceStrengthMax(s.model);
-  for (const ref of references) {
+  for (const ref of effectiveRefs) {
     if (!Buffer.isBuffer(ref.data) || !ref.data.length || ref.data.length > MAX_IMAGE_BYTES) invalid('참조 이미지는 비어 있지 않은 32MB 이하 파일이어야 합니다.');
     if (!Number.isFinite(ref.strength) || ref.strength < 0 || ref.strength > maxStrength) invalid(`참조 강도는 0~${maxStrength}이어야 합니다.`);
     if (!Number.isFinite(ref.fidelity) || ref.fidelity < 0 || ref.fidelity > 1) invalid('참조 충실도는 0~1이어야 합니다.');
     if (!['character', 'style', 'character&style', 'outfit'].includes(ref.mode)) invalid('지원하지 않는 참조 모드입니다.');
     if (ref.mode === 'outfit' && !modelSupportsOutfitReference(s.model)) invalid('의상(Outfit) 레퍼런스는 V5에서만 지원합니다. 모델을 V5로 바꾸거나 참조 유형을 변경해 주세요.');
   }
-  if (!s.allowAnlas && !isFreeEligible(s, references.length > 0)) {
+  if (!s.allowAnlas && !isFreeEligible(s, effectiveRefs.length > 0)) {
     invalid('이 설정은 Anlas가 필요합니다. 해상도·Steps·참조를 조정하거나 Anlas 사용을 켜 주세요.');
   }
 }
@@ -261,10 +293,56 @@ async function prepareReference(data: Buffer, isV5: boolean): Promise<string> {
   }
 }
 
+async function prepareInpaintImage(data: Buffer, width: number, height: number, preserveAlpha: boolean): Promise<string> {
+  try {
+    let pipe = sharp(data, { limitInputPixels: 40_000_000, animated: false }).rotate();
+    const meta = await pipe.metadata();
+    if (!meta.width || !meta.height) invalid('인페인트 기준 이미지의 크기를 읽을 수 없습니다.');
+    if (meta.width !== width || meta.height !== height) {
+      pipe = pipe.resize(width, height, { fit: 'fill' });
+    }
+    if (preserveAlpha) {
+      return (await pipe.ensureAlpha().png().toBuffer()).toString('base64');
+    }
+    if (meta.hasAlpha) {
+      return (await pipe.flatten({ background: '#ffffff' }).png().toBuffer()).toString('base64');
+    }
+    return (await pipe.png().toBuffer()).toString('base64');
+  } catch (error) {
+    if (error instanceof NovelAIError) throw error;
+    invalid('인페인트 기준 이미지 형식이 손상되었거나 지원되지 않습니다.');
+  }
+}
+
+async function prepareInpaintMask(data: Buffer, width: number, height: number): Promise<string> {
+  try {
+    const raw = await sharp(data, { limitInputPixels: 40_000_000, animated: false })
+      .resize(width, height, { fit: 'fill', kernel: 'nearest' })
+      .grayscale()
+      .threshold(128)
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    let hasWhite = false;
+    for (let i = 0; i < raw.data.length; i++) {
+      if (raw.data[i]! >= 128) { hasWhite = true; break; }
+    }
+    if (!hasWhite) invalid('인페인트 마스크에 수정할 영역(흰색 영역)이 칠해져 있지 않습니다.');
+    const pngBuf = await sharp(raw.data, { raw: { width: raw.info.width, height: raw.info.height, channels: 1 } })
+      .toColourspace('srgb')
+      .png()
+      .toBuffer();
+    return pngBuf.toString('base64');
+  } catch (error) {
+    if (error instanceof NovelAIError) throw error;
+    invalid('인페인트 마스크 형식이 손상되었거나 지원되지 않습니다.');
+  }
+}
+
 export async function buildPayload(input: PayloadInput): Promise<NovelAIPayload> {
   validateInput(input);
-  const { settings: s, seed, references } = input;
-  const isV5 = modelSupportsTransparency(s.model);
+  const { settings: s, seed, references, inpaint } = input;
+  const isV5 = inpaint ? modelSupportsTransparentInpaint(s.model) : modelSupportsTransparency(s.model);
+  const effectiveReferences = inpaint && !modelSupportsReferenceWithInpaint(s.model) ? [] : references;
   const characterEntries = (input.characterPrompts ?? [])
     .filter(entry => entry.prompt.trim().length > 0)
     .map(entry => ({
@@ -280,14 +358,15 @@ export async function buildPayload(input: PayloadInput): Promise<NovelAIPayload>
     basePrompt = basePrompt ? `${basePrompt}, transparent background` : 'transparent background';
   }
   const inputText = basePrompt || input.prompt || characterEntries[0]?.prompt || '';
+  const effectiveSampler = inpaint && s.sampler === 'ddim_v3' ? 'k_euler_ancestral' : s.sampler;
   const parameters: Record<string, unknown> = {
     params_version: isV5 ? 4 : 3,
     width: s.width, height: s.height, scale: s.guidance, steps: s.steps,
-    sampler: s.sampler, noise_schedule: isV5 ? 'karras' : 'native',
+    sampler: effectiveSampler, noise_schedule: isV5 ? 'karras' : 'native',
     seed, n_samples: 1, image_format: 'png', negative_prompt: baseNegative,
     qualityToggle: s.addQualityTags, // A provider metadata hint; caller composes actual quality text.
     cfg_rescale: s.cfgRescale ?? 0, use_coords: useCoords, characterPrompts: characterEntries,
-    prefer_brownian: s.sampler === 'k_euler_ancestral', deliberate_euler_ancestral_bug: false,
+    prefer_brownian: effectiveSampler === 'k_euler_ancestral', deliberate_euler_ancestral_bug: false,
     v4_prompt: {
       caption: {
         base_caption: basePrompt,
@@ -312,17 +391,40 @@ export async function buildPayload(input: PayloadInput): Promise<NovelAIPayload>
     parameters.legacy_uc = false;
     parameters.autoSmea = false;
   }
-  if (references.length) {
+  if (inpaint) {
+    parameters.image = await prepareInpaintImage(inpaint.image, s.width, s.height, isV5 && s.background === 'transparent');
+    parameters.mask = await prepareInpaintMask(inpaint.mask, s.width, s.height);
+    parameters.strength = inpaint.strength;
+    parameters.noise = 0;
+    parameters.add_original_image = inpaint.addOriginalImage;
+    parameters.img2img = {
+      strength: inpaint.strength,
+      begin_from_sigma: null,
+      noise: 0,
+      extra_noise_seed: seed,
+      color_correct: true,
+    };
+    if (!isV5) {
+      parameters.inpaintImg2ImgStrength = inpaint.strength;
+    }
+  }
+  if (effectiveReferences.length) {
     parameters.director_reference_images = [];
     // Sequential preparation bounds native image-decoder memory.
-    for (const ref of references) (parameters.director_reference_images as string[]).push(await prepareReference(ref.data, isV5));
-    parameters.director_reference_descriptions = references.map(ref => ({ caption: { base_caption: referenceBaseCaption(ref, isV5), char_captions: [] }, legacy_uc: false }));
-    parameters.director_reference_strength_values = references.map(ref => ref.strength);
+    for (const ref of effectiveReferences) (parameters.director_reference_images as string[]).push(await prepareReference(ref.data, isV5));
+    parameters.director_reference_descriptions = effectiveReferences.map(ref => ({ caption: { base_caption: referenceBaseCaption(ref, isV5), char_captions: [] }, legacy_uc: false }));
+    parameters.director_reference_strength_values = effectiveReferences.map(ref => ref.strength);
     // V5 has no Fidelity slider (secondary is always 0); V4.5 inverts the user-facing Fidelity slider.
-    parameters.director_reference_secondary_strength_values = references.map(ref => isV5 ? 0 : 1 - ref.fidelity);
-    parameters.director_reference_information_extracted = references.map(() => 1);
+    parameters.director_reference_secondary_strength_values = effectiveReferences.map(ref => isV5 ? 0 : 1 - ref.fidelity);
+    parameters.director_reference_information_extracted = effectiveReferences.map(() => 1);
   }
-  return { input: inputText, model: MODEL_IDS[s.model], action: 'generate', parameters, ...(isV5 ? { use_new_shared_trial: true } : {}) };
+  return {
+    input: inputText,
+    model: inpaint ? INPAINT_MODEL_IDS[s.model] : MODEL_IDS[s.model],
+    action: inpaint ? 'infill' : 'generate',
+    parameters,
+    ...(isV5 ? { use_new_shared_trial: true } : {}),
+  };
 }
 
 function validToken(token: string): string {

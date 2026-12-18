@@ -1,4 +1,4 @@
-import type { GuideModule, Model, Project, Settings } from '../shared/types.js';
+import type { GuideModule, InpaintMask, Model, Project, Settings } from '../shared/types.js';
 import { designSourceFingerprint, designStatus, promptContextFingerprint } from './design.js';
 import { buildSiblingPresetPoseSummary, resolveFolderPoseGuardMode } from './pose-policy.js';
 import { PRESET_CATALOG_MODULE } from './preset-catalog.js';
@@ -230,6 +230,7 @@ export function buildDesignBrief(
   appliedStylePreset?: { id: string; name: string } | null,
   siblingProjects?: Project[],
   alertContext?: { assetIds?: Set<string>; unseenAssetIds?: Set<string> },
+  masks?: InpaintMask[],
 ) {
   const v5 = settings.model.startsWith('v5');
   const activeModules = (modules ?? []).filter(item => item.enabled && item.content.trim());
@@ -258,9 +259,14 @@ export function buildDesignBrief(
   const folderPoseUniquenessNote = poseGuardMode !== 'off' && project.folderId
     ? '\n\nFolder Outfit Pose-Uniqueness Mode (30% SIMILARITY LIMIT · RESETS EVERY 3 OUTFITS): Characters inside this folder represent different outfits of the SAME character. For each preset key, avoid repeating the pose, framing, and prompt instructions used by sibling outfits listed in siblingPresetPoses — apply_character_plan will REJECT any preset whose tag instruction or V5 natural language overlaps >= 30% with an active sibling outfit on the same preset key (HTTP 400). The comparison resets automatically after every 3 outfits (so the 4th, 7th, ... outfit starts a fresh 3-outfit cycle).'
     : '';
+  const maskNameMap = new Map((masks ?? []).map(m => [m.id, m.name]));
+  const hasMaskedPresets = project.presets.some(p => p.inpaint?.enabled);
+  const inpaintNote = hasMaskedPresets || (masks && masks.length > 0)
+    ? '\n\nInpainting / Mask Support: Some presets may have an active inpaint mask (requiredPresets[].inpaint). When a preset has inpaint.enabled=true, NovelAI only repaints INSIDE the masked area while preserving the unmasked original image (e.g. Character B and background stay fixed while Character A changes). Write prompts focused cleanly on what should change inside the mask without contradicting the fixed outside scene. Omit presets[].inpaint unless the user explicitly asks you to attach/change/disable a saved mask from availableMasks (omitting preserves the user\'s existing mask).'
+    : '';
   const instructions = (availableModules.length
     ? `${baseInstructions}${baseInstructions ? '\n\n' : ''}Optional guide modules are listed by id, name, and description in availableModules (and via list_modules). Their contents are NOT preloaded automatically. Call read_module(moduleId) when the user asks you to consult a module OR when a module's description fits the current character/task. Disabled (OFF) modules are hidden and cannot be read.`
-    : baseInstructions) + stylePermissionNote + backgroundModeNote + positionModeNote + folderPoseUniquenessNote;
+    : baseInstructions) + stylePermissionNote + backgroundModeNote + positionModeNote + folderPoseUniquenessNote + inpaintNote;
   const presetStatusSummary = (() => {
     const completedKeys: string[] = [];
     const uncreatedKeys: string[] = [];
@@ -293,11 +299,23 @@ export function buildDesignBrief(
     existingCharacterTags: project.characterTags, existingCharacterNaturalLanguage: project.characterNaturalLanguage ?? '', existingNegativeTags: project.negativeTags,
     existingCompanionCharacters: project.companionCharacters ?? [],
     ...(siblingPresetPoses ? { siblingPresetPoses } : {}),
+    ...(masks && masks.length > 0 ? { availableMasks: masks.map(m => ({ id: m.id, name: m.name, width: m.width, height: m.height })) } : {}),
     presetStatusSummary,
     requiredPresets: project.presets.filter(p => p.enabled).map(p => {
       const completed = Boolean(p.resultAssetId && (!alertContext?.assetIds || alertContext.assetIds.has(p.resultAssetId)));
       const hasAlert = Boolean(completed && p.resultAssetId && alertContext?.unseenAssetIds?.has(p.resultAssetId));
-      return { id: p.id, key: p.key, label: p.label, existingBasePrompt: p.basePrompt ?? '', existingPrompt: p.prompt, existingFraming: p.framing ?? '', existingBackground: p.background ?? '', existingWidth: p.width ?? null, existingHeight: p.height ?? null, existingSeed: p.seed ?? null, existingNaturalLanguage: p.naturalLanguage ?? '', existingInterpretation: p.interpretation ?? null, detachCharacterDesign: Boolean(p.detachCharacterDesign), characterPosition: p.characterPosition ?? null, useCharacterCoords: p.useCharacterCoords ?? null, existingCharacters: p.characters ?? [], hasImage: completed, assetStatus: completed ? ('completed' as const) : ('uncreated' as const), hasAlert };
+      const inpaint = p.inpaint?.enabled
+        ? {
+            enabled: true,
+            sourceMode: p.inpaint.sourceMode,
+            sourceAssetId: p.inpaint.sourceAssetId ?? null,
+            maskId: p.inpaint.maskId ?? null,
+            maskName: p.inpaint.maskId ? (maskNameMap.get(p.inpaint.maskId) ?? null) : null,
+            strength: p.inpaint.strength,
+            preserveOutside: p.inpaint.preserveOutside,
+          }
+        : null;
+      return { id: p.id, key: p.key, label: p.label, existingBasePrompt: p.basePrompt ?? '', existingPrompt: p.prompt, existingFraming: p.framing ?? '', existingBackground: p.background ?? '', existingWidth: p.width ?? null, existingHeight: p.height ?? null, existingSeed: p.seed ?? null, existingNaturalLanguage: p.naturalLanguage ?? '', existingInterpretation: p.interpretation ?? null, detachCharacterDesign: Boolean(p.detachCharacterDesign), characterPosition: p.characterPosition ?? null, useCharacterCoords: p.useCharacterCoords ?? null, existingCharacters: p.characters ?? [], ...(inpaint ? { inpaint } : {}), hasImage: completed, assetStatus: completed ? ('completed' as const) : ('uncreated' as const), hasAlert };
     }),
     disabledPresets: project.presets.filter(p => !p.enabled).map(p => ({ id: p.id, key: p.key, label: p.label })),
     instructions, availableModules, promptPolicy: promptWritingPolicy(settings.model), request: makeDesignRequest(project, settings),

@@ -114,6 +114,7 @@ function classifyStudioAssets(studio: Studio): ClassifiedAssets {
   const trashedProjectIds = new Set<string>();
   const selectedIds = new Set<string>();
   const referenceIds = new Set<string>();
+  const inpaintBaseIds = new Set<string>();
   const trashedProtectedIds = new Set<string>();
   const inFlightAssetIds = new Set<string>();
 
@@ -121,6 +122,7 @@ function classifyStudioAssets(studio: Studio): ClassifiedAssets {
     projectIds.add(proj.id);
     for (const preset of proj.presets) {
       if (preset.resultAssetId) selectedIds.add(preset.resultAssetId);
+      if (preset.inpaint?.sourceAssetId) inpaintBaseIds.add(preset.inpaint.sourceAssetId);
     }
     for (const ref of proj.references ?? []) {
       if (ref.assetId) referenceIds.add(ref.assetId);
@@ -130,6 +132,7 @@ function classifyStudioAssets(studio: Studio): ClassifiedAssets {
     trashedProjectIds.add(trashed.projectId);
     for (const preset of trashed.project.presets) {
       if (preset.resultAssetId) trashedProtectedIds.add(preset.resultAssetId);
+      if (preset.inpaint?.sourceAssetId) trashedProtectedIds.add(preset.inpaint.sourceAssetId);
     }
     for (const ref of trashed.project.references ?? []) {
       if (ref.assetId) trashedProtectedIds.add(ref.assetId);
@@ -139,9 +142,12 @@ function classifyStudioAssets(studio: Studio): ClassifiedAssets {
     if (job.assetId && (job.status === 'running' || job.status === 'queued' || job.status === 'waiting')) {
       inFlightAssetIds.add(job.assetId);
     }
+    if (job.inpaint?.sourceAssetId && (job.status === 'running' || job.status === 'queued' || job.status === 'waiting')) {
+      inFlightAssetIds.add(job.inpaint.sourceAssetId);
+    }
   }
 
-  const protectedIds = new Set<string>([...selectedIds, ...referenceIds, ...trashedProtectedIds, ...inFlightAssetIds]);
+  const protectedIds = new Set<string>([...selectedIds, ...referenceIds, ...inpaintBaseIds, ...trashedProtectedIds, ...inFlightAssetIds]);
   const dbAssetIds = new Set<string>(assets.map(a => a.id));
 
   const diskFileByAssetId = new Map<string, { fullPath: string; size: number }>();
@@ -201,7 +207,7 @@ function classifyStudioAssets(studio: Studio): ClassifiedAssets {
         convertibleToWebp.reference.count++;
         convertibleToWebp.reference.bytes += diskSize;
       }
-    } else if (inFlightAssetIds.has(asset.id) || trashedProtectedIds.has(asset.id)) {
+    } else if (inFlightAssetIds.has(asset.id) || inpaintBaseIds.has(asset.id) || trashedProtectedIds.has(asset.id)) {
       selectedInfo.count++;
       selectedInfo.bytes += diskSize;
     } else if (!projectIds.has(asset.projectId) && !trashedProjectIds.has(asset.projectId)) {
