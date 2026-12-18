@@ -17,6 +17,9 @@ export function Inspector({ designFocus, project, preset, state, refresh, onResi
   const startResize = (event: React.PointerEvent<HTMLDivElement>) => {
     if (!onResizeWidth) return;
     event.preventDefault();
+    const targetEl = event.currentTarget;
+    const pointerId = event.pointerId;
+    try { targetEl.setPointerCapture(pointerId); } catch { /* ignore */ }
     setResizing(true);
     document.body.style.userSelect = 'none';
     document.body.style.cursor = 'col-resize';
@@ -29,6 +32,7 @@ export function Inspector({ designFocus, project, preset, state, refresh, onResi
       setResizing(false);
       document.body.style.userSelect = '';
       document.body.style.cursor = '';
+      try { if (targetEl.hasPointerCapture(pointerId)) targetEl.releasePointerCapture(pointerId); } catch { /* ignore */ }
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);

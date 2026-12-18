@@ -1,0 +1,23 @@
+[package]
+name = "nyoru-studio"
+version = "0.3.13"
+description = "Nyoru Studio — Local character asset studio for NovelAI & MCP"
+authors = ["hyo0076"]
+edition = "2021"
+
+[[bin]]
+name = "Nyoru-Studio"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+url = "2"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+opt-level = "s"

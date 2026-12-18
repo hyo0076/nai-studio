@@ -68,7 +68,8 @@ export async function checkGithubUpdate(rootDir: string, configuredRepo?: string
       const data = await res.json() as { tag_name?: string; html_url?: string; body?: string; published_at?: string; assets?: Array<{ name?: string; browser_download_url?: string }> };
       const latestVersion = (data.tag_name ?? '').replace(/^v/i, '') || null;
       const updateAvailable = latestVersion ? isNewerVersion(currentVersion, latestVersion) : false;
-      const zipAsset = (data.assets ?? []).find(a => typeof a.name === 'string' && a.name.toLowerCase().endsWith('.zip') && typeof a.browser_download_url === 'string');
+      const zipAssets = (data.assets ?? []).filter(a => typeof a.name === 'string' && a.name.toLowerCase().endsWith('.zip') && typeof a.browser_download_url === 'string');
+      const zipAsset = zipAssets.find(a => !a.name!.toLowerCase().includes('desktop')) ?? zipAssets[0];
       const result = {
         configured: true, repo, currentVersion, latestVersion, updateAvailable,
         releaseUrl: data.html_url ?? `https://github.com/${repo}/releases`,

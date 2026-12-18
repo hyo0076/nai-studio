@@ -14,3 +14,5 @@ plans/
 *.sqlite*
 *.dpapi
 *-token
+src-tauri/target/
+src-tauri/gen/

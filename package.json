@@ -19,6 +19,7 @@
     "check:mcp": "node scripts/check-mcp.mjs",
     "launch": "node scripts/launch.mjs",
     "package:zip": "npm run build && node scripts/package-release.mjs",
+    "package:desktop": "npm run build && node scripts/package-desktop.mjs",
     "release": "node scripts/publish-release.mjs"
   },
   "dependencies": {

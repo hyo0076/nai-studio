@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Nyoru Studio</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      background: radial-gradient(circle at 20% 20%, #2a2040 0%, #161320 65%);
+      color: #f1f5f9;
+      font-family: "Pretendard", "Malgun Gothic", "Segoe UI", sans-serif;
+      padding: 24px;
+    }
+    .card {
+      width: min(460px, 100%);
+      padding: 32px 28px;
+      border-radius: 16px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 142, 198, 0.25);
+      text-align: center;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+    }
+    .spinner {
+      width: 38px;
+      height: 38px;
+      margin: 0 auto 18px;
+      border-radius: 50%;
+      border: 3px solid rgba(255, 142, 198, 0.22);
+      border-top-color: #ff8ec6;
+      animation: spin 0.85s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    h1 { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; margin-bottom: 8px; }
+    h1 span { color: #ff8ec6; }
+    p { font-size: 13px; color: #cbd5e1; line-height: 1.65; }
+    #error-box {
+      display: none;
+      margin-top: 18px;
+      padding: 14px;
+      border-radius: 10px;
+      background: rgba(239, 68, 68, 0.14);
+      border: 1px solid rgba(239, 68, 68, 0.45);
+      color: #fecaca;
+      text-align: left;
+      font-size: 12px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div id="spinner" class="spinner" aria-hidden="true"></div>
+    <h1>Nyoru <span>STUDIO</span></h1>
+    <p id="status">로컬 작업실 서버를 시작하는 중이에요…</p>
+    <pre id="error-box"></pre>
+  </div>
+  <script>
+    window.__setBootStatus = function (msg) {
+      var el = document.getElementById('status');
+      if (el) el.textContent = msg;
+    };
+    window.__setBootError = function (msg) {
+      var sp = document.getElementById('spinner');
+      var st = document.getElementById('status');
+      var box = document.getElementById('error-box');
+      if (sp) sp.style.display = 'none';
+      if (st) st.textContent = '스튜디오 서버를 시작하지 못했어요.';
+      if (box) { box.style.display = 'block'; box.textContent = msg; }
+    };
+  </script>
+</body>
+</html>
