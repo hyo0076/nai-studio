@@ -1,10 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowDownToLine, Check, Circle, CircleCheck, Copy, ExternalLink, History, ImagePlus, ListChecks, LoaderCircle, Paintbrush, Play, SlidersHorizontal, Sparkles, Trash2, X, ZoomIn } from 'lucide-react';
+import { ArrowDownToLine, Check, Circle, CircleCheck, ExternalLink, History, ImagePlus, ListChecks, LoaderCircle, Paintbrush, Play, SlidersHorizontal, Trash2, X, ZoomIn } from 'lucide-react';
 import type { Asset, Preset, Project, StudioState } from '../shared/types';
 import { api } from './api';
 import { Button, Dialog, ErrorNotice, useTask } from './components';
-import { makeCodexRepairRequest } from '../shared/codex-request';
 import { isOutdatedAsset } from './DesignPanel';
 import { jobLabels } from './StudioDialogs';
 import { clickSelection, intersectingIds, marqueeSelection, selectionRect, type SelectionRect } from './assetSelection';
@@ -21,12 +20,11 @@ type Props = {
   syncedPresetIds?: string[] | null;
   onPresetSelectionChange?: (presetIds: string[]) => void;
   onRequestGenerate: RequestGenerateFn;
-  onOpenExternalGenerate: (presetIds: string[]) => void;
   onInspect: (id: string) => void; onEdit: (asset: Asset) => void; onExport: (assetIds: string[]) => void;
   onAssetSelectionChange: (assetIds: string[]) => void; refresh: () => Promise<void>;
 };
 
-export function AssetBoard({ project, presets, state, inspectedId, tileSize = 'md', unseenAssetIds, onMarkAssetSeen, syncedPresetIds, onPresetSelectionChange, onRequestGenerate, onOpenExternalGenerate, onInspect, onEdit, onExport, onAssetSelectionChange, refresh }: Props) {
+export function AssetBoard({ project, presets, state, inspectedId, tileSize = 'md', unseenAssetIds, onMarkAssetSeen, syncedPresetIds, onPresetSelectionChange, onRequestGenerate, onInspect, onEdit, onExport, onAssetSelectionChange, refresh }: Props) {
   const grid = useRef<HTMLDivElement>(null), selection = useRef(new Set<string>()), anchor = useRef<string | null>(null);
   const drag = useRef<Drag | null>(null), suppressClickUntil = useRef(0);
   const [selected, setSelected] = useState<Set<string>>(new Set()), [marquee, setMarquee] = useState<SelectionRect | null>(null), [menu, setMenu] = useState<QuickMenu | null>(null);
@@ -34,7 +32,6 @@ export function AssetBoard({ project, presets, state, inspectedId, tileSize = 'm
   const [lightboxPresetId, setLightboxPresetId] = useState<string | null>(null);
   const [notice, setNotice] = useState(''); const task = useTask(refresh);
   const [confirmDeletePresets, setConfirmDeletePresets] = useState<string[] | null>(null);
-  const [copyFallback, setCopyFallback] = useState<string | null>(null), [copying, setCopying] = useState(false);
   const onSelection = useRef(onAssetSelectionChange); onSelection.current = onAssetSelectionChange;
   const onPresetSel = useRef(onPresetSelectionChange); onPresetSel.current = onPresetSelectionChange;
   const displayedIds = presets.map(preset => preset.id), displayedKey = displayedIds.join(',');
@@ -147,17 +144,6 @@ export function AssetBoard({ project, presets, state, inspectedId, tileSize = 'm
   }
   function exportImages(ids: string[]) { setMenu(null); onExport(ids); }
   function editImage(assetId: string) { const asset = assetMap.get(assetId); setMenu(null); if (asset) onEdit(asset); }
-  async function requestCodex(ids: string[]) {
-    setMenu(null); setNotice(''); setCopying(true);
-    try {
-      const request = makeCodexRepairRequest(project, state.assets, ids);
-      try {
-        await navigator.clipboard.writeText(request.text);
-        setNotice(`이미지 ${request.count}개의 수정 요청을 복사했어요. Codex 채팅에 붙여넣어 보내세요.`);
-      } catch { setCopyFallback(request.text); }
-    } catch (error) { task.setError(error instanceof Error ? error.message : '수정 요청문을 만들지 못했어요.'); }
-    finally { setCopying(false); }
-  }
   return <div className="asset-board">
     {selected.size > 0 && <div className="selection-actions" role="toolbar" aria-label="선택한 에셋 작업">
       <div className="selection-summary">
@@ -167,10 +153,8 @@ export function AssetBoard({ project, presets, state, inspectedId, tileSize = 'm
       </div>
       <div className="selection-buttons">
         <Button variant="ghost" busy={task.busy} disabled={!generatable([...selected])} onClick={() => void generate([...selected])}><Play size={14} />선택 생성</Button>
-        <Button variant="ghost" busy={task.busy} disabled={!selected.size} onClick={() => onOpenExternalGenerate([...selected])}><Sparkles size={14} />GPT / Gemini 생성</Button>
         <Button variant="ghost" busy={task.busy} disabled={!selectedAssetIds.length} onClick={() => void addToReferences(selectedAssetIds)}><ImagePlus size={14} />레퍼런스에 추가</Button>
         <Button variant="ghost" disabled={!selectedAssetIds.length} onClick={() => exportImages(selectedAssetIds)}><ArrowDownToLine size={14} />WebP 내보내기</Button>
-        <Button variant="ghost" busy={copying} disabled={!selectedAssetIds.length || task.busy} title="선택한 이미지의 수정 요청문을 복사해요. Codex 채팅에 붙여넣어 보내세요." onClick={() => void requestCodex(selectedAssetIds)}><Copy size={14} />Codex 수정</Button>
         <Button variant="danger" busy={task.busy} disabled={!selectedAssetIds.length} onClick={() => void removeImages(selectedAssetIds)}><Trash2 size={14} />이미지 삭제</Button>
         <Button variant="danger" busy={task.busy} disabled={!selected.size} onClick={() => setConfirmDeletePresets([...selected])}><Trash2 size={14} />선택 프리셋 삭제 ({selected.size})</Button>
       </div>
@@ -190,9 +174,7 @@ export function AssetBoard({ project, presets, state, inspectedId, tileSize = 'm
       {menu.presetIds.length === 1 && menu.assetIds.length === 1 && <button role="menuitem" onClick={() => { setLightboxPresetId(menu.presetIds[0]!); setMenu(null); }}><ZoomIn size={16} />이미지 크게 보기</button>}
       {menu.presetIds.length === 1 && <button role="menuitem" onClick={() => { setHistoryPresetId(menu.presetIds[0]!); setMenu(null); }}><History size={16} />이전 이미지 기록 보기</button>}
       <button role="menuitem" disabled={task.busy || !menu.assetIds.length} onClick={() => void addToReferences(menu.assetIds)}><ImagePlus size={16} />{menu.assetIds.length > 1 ? `선택 이미지 ${menu.assetIds.length}개를 레퍼런스에 추가` : '이 이미지를 레퍼런스에 추가'}</button>
-      <button role="menuitem" disabled={copying || task.busy || !menu.assetIds.length} onClick={() => void requestCodex(menu.assetIds)}><Copy size={16} />Codex에 수정 요청 복사</button>
       <button role="menuitem" disabled={task.busy || !generatable(menu.presetIds)} onClick={() => void generate(menu.presetIds)}><Play size={16} />선택 프리셋 생성·재생성</button>
-      <button role="menuitem" disabled={task.busy || !menu.presetIds.length} onClick={() => { const ids = [...menu.presetIds]; setMenu(null); onOpenExternalGenerate(ids); }}><Sparkles size={16} />GPT / Gemini로 생성 ({menu.presetIds.length})</button>
       {menu.presetIds.length > 0 && !generatable(menu.presetIds) && <p className="quick-menu-hint">외형·감정 태그가 있고 활성화된 프리셋만 생성할 수 있어요.</p>}
       <button role="menuitem" disabled={menu.presetIds.length !== 1} onClick={() => { onInspect(menu.presetIds[0]!); setMenu(null); }}><SlidersHorizontal size={16} />프리셋 편집</button>
       <button role="menuitem" disabled={menu.presetIds.length !== 1 || menu.assetIds.length !== 1} onClick={() => editImage(menu.assetIds[0]!)}><Paintbrush size={16} />이미지 편집</button>
@@ -208,9 +190,6 @@ export function AssetBoard({ project, presets, state, inspectedId, tileSize = 'm
     </AssetQuickMenu>}
     {confirmDeletePresets && <Dialog title="프리셋 슬롯 삭제" subtitle={`선택한 프리셋 ${confirmDeletePresets.length}개의 슬롯과 프롬프트를 삭제할까요?`} onClose={() => setConfirmDeletePresets(null)} footer={<><Button onClick={() => setConfirmDeletePresets(null)}>취소</Button><Button variant="danger" busy={task.busy} onClick={() => void removePresets(confirmDeletePresets)}><Trash2 size={15} />프리셋 {confirmDeletePresets.length}개 삭제</Button></>}>
       <p className="field-hint">삭제 직전 상태는 자동으로 롤백 스냅샷에 저장되므로, 실수해도 상단 ‘롤백’ 버튼에서 언제든 복원할 수 있어요.</p>
-    </Dialog>}
-    {copyFallback !== null && <Dialog title="Codex에 요청" subtitle="클립보드에 접근할 수 없어 요청문을 표시했어요. 복사해서 Codex 채팅에 붙여넣어 보내세요." onClose={() => setCopyFallback(null)} footer={<><Button onClick={() => setCopyFallback(null)}>닫기</Button></>}>
-      <label className="field"><span className="field-label">이미지 수정 요청문 · Ctrl/⌘+A 후 복사</span><textarea aria-label="Codex 이미지 수정 요청문" readOnly rows={14} value={copyFallback} onFocus={event => event.currentTarget.select()} /></label>
     </Dialog>}
     {historyPresetId && project.presets.some(p => p.id === historyPresetId) && (
       <HistoryModal
