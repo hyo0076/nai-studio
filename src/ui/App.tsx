@@ -45,6 +45,13 @@ export function App() {
   const [modal, setModal] = useState<Modal>(null); const [editingAsset, setEditingAsset] = useState<Asset | null>(null);
   const [pendingGenerate, setPendingGenerate] = useState<{ payload: GeneratePayload; activeRefCount: number; onQueued?: (result: { queued: number; batchId: string | null }) => void } | null>(null);
   const [projectMenu, setProjectMenu] = useState<ProjectMenuPosition | null>(null);
+  const [confirmDeleteProject, setConfirmDeleteProject] = useState<Project | null>(null);
+  const [deletedUndoToast, setDeletedUndoToast] = useState<{ trashId: string; name: string } | null>(null);
+  useEffect(() => {
+    if (!deletedUndoToast) return;
+    const timer = window.setTimeout(() => setDeletedUndoToast(null), 15_000);
+    return () => window.clearTimeout(timer);
+  }, [deletedUndoToast]);
   const [search, setSearch] = useState(''); const [filter, setFilter] = useState<'all' | 'ready' | 'empty' | 'new'>('all');
   const [sidebarOpen, setSidebarOpen] = useState(false); const [inspectorOpen, setInspectorOpen] = useState(() => window.matchMedia('(min-width: 80rem)').matches);
   const [inspectorWidth, setInspectorWidth] = useState<number>(() => {
@@ -238,10 +245,29 @@ export function App() {
   const chooseProject = (id: string, folderId?: string | null) => { const next = state?.projects.find(item => item.id === id); setSelectedFolderId(folderId === undefined ? next?.folderId ?? null : folderId); setSelectedProjectId(id); setSidebarOpen(false); setProjectMenu(null); };
   const chooseFolder = (id: string | null) => { setSelectedFolderId(id); setSelectedProjectId(state?.projects.find(item => (item.folderId ?? null) === id)?.id ?? ''); setProjectMenu(null); };
   const openExport = (folder = false) => { setExportFolder(folder); setModal('export'); };
-  const deleteProject = (id: string) => {
+  const requestDeleteProject = (id: string) => {
     setProjectMenu(null);
-    void task.run(async () => { await api(`/api/projects/${id}`, 'DELETE'); setSelectedProjectId(current => current === id ? '' : current); });
+    const target = state?.projects.find(item => item.id === id) ?? null;
+    if (target) setConfirmDeleteProject(target);
   };
+  const confirmAndDeleteProject = (target: Project) => {
+    void task.run(async () => {
+      const res = await api<{ ok: true; trashId: string; projectId: string; name: string }>(`/api/projects/${target.id}`, 'DELETE');
+      setConfirmDeleteProject(null);
+      setSelectedProjectId(current => current === target.id ? '' : current);
+      setDeletedUndoToast({ trashId: res.trashId, name: res.name });
+    });
+  };
+  const restoreFromUndoToast = () => {
+    if (!deletedUndoToast) return;
+    const target = deletedUndoToast;
+    void task.run(async () => {
+      const restored = await api<Project>(`/api/trash/projects/${target.trashId}/restore`, 'POST', {});
+      setDeletedUndoToast(null);
+      chooseProject(restored.id, restored.folderId ?? null);
+    });
+  };
+  const trashedCount = state?.trashedProjectCount ?? 0;
   const requestGenerate: RequestGenerateFn = async (payload, onQueued) => {
     if (!state) return;
     const targets = payload.projectIds ? state.projects.filter(p => payload.projectIds!.includes(p.id)) : state.projects;
@@ -269,6 +295,11 @@ export function App() {
       <div className="sidebar-search"><Search size={15} /><input aria-label="캐릭터 검색" value={search} onChange={event => setSearch(event.target.value)} placeholder="모든 폴더에서 찾기" /></div>
       <FolderSidebar state={state} search={search} selectedFolderId={selectedFolderId} selectedProjectId={selectedProjectId} unseenProjectIds={unseenProjectIds} projectMenu={projectMenu} onFolder={chooseFolder} onProject={chooseProject} onManage={setFolderEditor} onProjectMenu={setProjectMenu} />
       <Button className="add-character" onClick={() => setModal('new-project')}><Plus size={17} />캐릭터 추가</Button>
+      {trashedCount > 0 && (
+        <button type="button" className="sidebar-trash-btn" onClick={() => openRollback('trash')} title="삭제된 캐릭터를 확인하고 복구할 수 있어요">
+          <Trash2 size={14} /><span>휴지통 (복구)</span><span className="count">{trashedCount}</span>
+        </button>
+      )}
       <div className="sidebar-bottom"><button className="account-indicator" onClick={() => setModal('accounts')}><span className={`connection-dot ${connectedAccount?.status === 'ready' ? 'ready' : ''}`} /><span><strong>{connectedAccount?.name || '계정 연결하기'}</strong><small>{connectedAccount?.quota != null ? `무료 생성량 ${connectedAccount.quota}%` : 'NovelAI API'}</small></span><ChevronRight size={14} /></button></div>
     </aside>
     <main className="main-workspace"><header className="topbar"><div className="topbar-left"><IconButton className="mobile-menu" label="캐릭터 목록 열기" onClick={() => setSidebarOpen(true)}><Menu size={20} /></IconButton></div><div className="topbar-actions"><button className="topbar-btn" onClick={() => setModal('import')}><FolderInput size={15} /><span>파일 가져오기</span></button><span className="topbar-divider" aria-hidden="true" /><button className={`topbar-btn ${activeRefCount > 0 ? 'has-refs' : ''}`} disabled={!project} aria-label="레퍼런스 관리 열기" onClick={() => setModal('references')}><Images size={15} /><span>레퍼런스</span>{activeRefCount > 0 && <span className="count">{activeRefCount}</span>}</button><button className="topbar-btn agent-btn" aria-label="내장 AI 에이전트 열기" onClick={() => setModal('agent')}><Bot size={15} /><span>AI 에이전트</span></button><button className="topbar-btn" aria-label="가이드 모듈 열기" onClick={() => setModal('modules')}><BookOpen size={15} /><span>모듈</span></button><button className="topbar-btn" aria-label="스튜디오 설정 열기" onClick={() => setModal('settings')}><SlidersHorizontal size={15} /><span>설정</span></button></div></header>
@@ -298,10 +329,7 @@ export function App() {
       </div>
       <footer className="workspace-bottom-bar">
         <div className="workspace-bottom-meta">
-          {project ? <>
-            <span><strong>{readyCount}</strong> / {project.presets.length} 완성</span>
-            <button className="bottom-delete-btn" disabled={task.busy} onClick={() => deleteProject(project.id)}><Trash2 size={13} />캐릭터 삭제</button>
-          </> : <span>{folderName} · 캐릭터 {folderProjects.length}명</span>}
+          {project ? <span><strong>{readyCount}</strong> / {project.presets.length} 완성</span> : <span>{folderName} · 캐릭터 {folderProjects.length}명</span>}
         </div>
         <div className="workspace-bottom-actions">
           {project && selectedPresetIds.length > 0 && <Button variant="primary" busy={task.busy} onClick={() => void requestGenerate({ projectIds: [project.id], presetIds: selectedPresetIds, force: true })}><Play size={15} />선택 재생성 ({selectedPresetIds.length})</Button>}
@@ -312,6 +340,15 @@ export function App() {
           {project && <Button variant={selectedPresetIds.length > 0 ? 'default' : 'primary'} busy={task.busy} disabled={!preparedCount} onClick={() => generate()}><Play size={15} />작성된 프리셋 생성{preparedCount > 0 ? ` (${preparedCount})` : ''}</Button>}
         </div>
       </footer>
+      {deletedUndoToast && (
+        <div className="undo-toast" role="status" aria-live="polite">
+          <Trash2 size={16} />
+          <span><strong>‘{deletedUndoToast.name}’</strong> 캐릭터를 휴지통으로 옮겼어요.</span>
+          <Button variant="primary" busy={task.busy} onClick={restoreFromUndoToast}><RotateCcw size={14} />실행 취소 (복구)</Button>
+          <Button variant="ghost" disabled={task.busy} onClick={() => { setDeletedUndoToast(null); openRollback('trash'); }}>휴지통</Button>
+          <IconButton label="알림 닫기" onClick={() => setDeletedUndoToast(null)}><X size={15} /></IconButton>
+        </div>
+      )}
       {runningJob && <button className="queue-dock" onClick={() => setModal('queue')}><span className="queue-dock-icon">{state.paused ? <Pause size={17} /> : <LoaderCircle size={17} className="spin" />}</span><span className="grow"><strong>{state.paused ? '생성을 잠시 멈췄어요' : `${runningJob.projectName} · ${runningJob.presetLabel}`}</strong><small>{state.paused ? '대기열에서 이어서 생성할 수 있어요.' : `${jobLabels[runningJob.status]} · 남은 작업 ${activeJobs.length}개`}</small></span><span>대기열 보기</span><ChevronRight size={16} /></button>}
     </main>
     {project && inspectorOpen && <><button className="inspector-backdrop" aria-label="편집 패널 닫기" onClick={() => setInspectorOpen(false)} /><Inspector project={project} preset={preset} state={state} refresh={refresh} onResizeWidth={setInspectorWidth} onResetWidth={() => setInspectorWidth(360)} onRequestGenerate={requestGenerate} onOpenReferences={() => setModal('references')} onOpenRollback={openRollback} onEdit={asset => setEditingAsset(asset)} onPresetDeleted={() => setSelectedPresetId('')} onClose={() => setInspectorOpen(false)} /></>}
@@ -324,7 +361,7 @@ export function App() {
     {modal === 'new-preset' && project && <NewPresetDialog project={project} refresh={refresh} onClose={() => setModal(null)} onCreated={item => { setSelectedPresetId(item.id); setInspectorOpen(true); setModal(null); }} />}
     {modal === 'worldcup' && project && <ReviewWorldcupModal project={project} assets={state.assets} initialRejectedIds={selectedPresetIds} onSyncRejected={ids => { setSelectedPresetIds(ids); setSyncedPresetIds([...ids]); }} onMarkAssetSeen={markAssetSeen} onRequestGenerate={requestGenerate} onClose={() => setModal(null)} refresh={refresh} />}
     {modal === 'references' && project && <ReferenceDialog project={project} state={state} refresh={refresh} onClose={() => setModal(null)} />}
-    {modal === 'rollback' && <RollbackDialog state={state} project={project} preset={preset} folderId={selectedFolderId ?? null} folderName={folderName} initialTab={rollbackTab} refresh={refresh} onClose={() => setModal(null)} />}
+    {modal === 'rollback' && <RollbackDialog state={state} project={project} preset={preset} folderId={selectedFolderId ?? null} folderName={folderName} initialTab={rollbackTab} refresh={refresh} onRestoredProject={restored => { chooseProject(restored.id, restored.folderId ?? null); }} onClose={() => setModal(null)} />}
     {changelogOpen && (
       <ChangelogDialog
         currentVersion={appVersion}
@@ -357,7 +394,31 @@ export function App() {
     {editingAsset && <ImageEditor asset={editingAsset} presetId={editingAsset.presetId || preset?.id} onClose={() => setEditingAsset(null)} onSaved={refresh} />}
     {folderEditor && <FolderDialog folder={folderEditor === 'new' ? undefined : folderEditor} count={folderEditor === 'new' ? 0 : state.projects.filter(item => item.folderId === folderEditor.id).length} styles={state.styles} onOpenRollback={folderEditor === 'new' ? undefined : () => { setSelectedFolderId(folderEditor.id); setFolderEditor(null); openRollback('folder'); }} refresh={refresh} onClose={() => setFolderEditor(null)} onSaved={folder => { if (folderEditor === 'new') { setSelectedFolderId(folder.id); setSelectedProjectId(''); } setFolderEditor(null); }} onRemoved={id => { if (selectedFolderId === id) setSelectedFolderId(null); setFolderEditor(null); }} />}
     {movingProject && <MoveProjectDialog project={movingProject.project} folders={state.folders ?? []} refresh={refresh} onClose={() => setMovingProject(null)} onMoved={folderId => { if (movingProject.wasSelected) { setSelectedFolderId(folderId); setSelectedProjectId(movingProject.project.id); } setMovingProject(null); }} />}
-    {projectMenu && menuProject && <ProjectContextMenu target={projectMenu} name={menuProject.name} busy={task.busy} onClose={() => setProjectMenu(null)} onDelete={deleteProject} onMove={id => { const target = state.projects.find(item => item.id === id); setMovingProject(target ? { project: target, wasSelected: selectedProjectId === id } : null); setProjectMenu(null); }} />}
+    {confirmDeleteProject && (() => {
+      const targetImages = confirmDeleteProject.presets.filter(p => Boolean(p.resultAssetId)).length;
+      const targetFolder = confirmDeleteProject.folderId ? (state.folders?.find(f => f.id === confirmDeleteProject.folderId)?.name ?? '미분류') : '미분류';
+      return (
+        <Dialog
+          title="캐릭터를 휴지통으로 삭제할까요?"
+          subtitle={`‘${confirmDeleteProject.name}’ (${targetFolder})`}
+          onClose={() => setConfirmDeleteProject(null)}
+          footer={<>
+            <Button disabled={task.busy} onClick={() => setConfirmDeleteProject(null)}>취소</Button>
+            <Button variant="danger" busy={task.busy} onClick={() => confirmAndDeleteProject(confirmDeleteProject)}><Trash2 size={15} />휴지통으로 삭제</Button>
+          </>}
+        >
+          <div className="stack">
+            <p style={{ margin: 0 }}>
+              감정 프리셋 <strong>{confirmDeleteProject.presets.length}개</strong> · 완성 이미지 <strong>{targetImages}장</strong> · 레퍼런스 <strong>{confirmDeleteProject.references.length}장</strong>이 포함된 캐릭터예요.
+            </p>
+            <p className="field-hint" style={{ margin: 0 }}>
+              삭제해도 즉시 영구 삭제되지 않고 <strong>휴지통</strong>에 안전하게 보관돼요. 삭제 직후 <strong>[실행 취소]</strong>하거나 좌측 <strong>[휴지통]</strong>·<strong>[롤백]</strong>에서 이미지까지 그대로 복구할 수 있어요.
+            </p>
+          </div>
+        </Dialog>
+      );
+    })()}
+    {projectMenu && menuProject && <ProjectContextMenu target={projectMenu} name={menuProject.name} busy={task.busy} onClose={() => setProjectMenu(null)} onDelete={requestDeleteProject} onMove={id => { const target = state.projects.find(item => item.id === id); setMovingProject(target ? { project: target, wasSelected: selectedProjectId === id } : null); setProjectMenu(null); }} />}
   </div>;
 }
 

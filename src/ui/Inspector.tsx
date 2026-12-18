@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, Download, ImagePlus, Images, Link2, LoaderCircle, LockKeyhole, Paintbrush, Play, RotateCcw, Sparkles, Trash2, Upload, UserPlus, Users, X } from 'lucide-react';
+import { ArrowUpToLine, Check, Download, ImagePlus, Images, Link2, LoaderCircle, LockKeyhole, Paintbrush, Play, RotateCcw, Sparkles, Trash2, Upload, UserPlus, Users, X } from 'lucide-react';
 import type { Asset, CharacterPosition, CompanionCharacter, Model, Preset, PresetCharacterSlot, Project, Reference, StudioState } from '../shared/types';
 import { api, bytes, dateTime } from './api';
 import type { RequestGenerateFn } from './App';
@@ -188,6 +188,8 @@ function PresetForm({ project, preset, state, effectiveModel, refresh, onRequest
   const auto = useAutoSave(pick, preset.revision, async payload => { await api(`/api/projects/${project.id}/presets/${preset.id}`, 'PATCH', payload); }, refresh);
   const { draft } = auto;
   const [activePosKey, setActivePosKey] = useState<string>('char1');
+  const [confirmDeletePreset, setConfirmDeletePreset] = useState(false);
+  useEffect(() => { setConfirmDeletePreset(false); }, [preset.id]);
   const task = useTask(refresh); const input = useRef<HTMLInputElement>(null);
   const asset = state.assets.find(item => item.id === preset.resultAssetId);
   const oldAssets = state.assets.filter(item => item.projectId === project.id && (item.presetId === preset.id || !item.presetId) && item.id !== asset?.id && item.kind !== 'reference');
@@ -520,12 +522,25 @@ function PresetForm({ project, preset, state, effectiveModel, refresh, onRequest
       </section>
     )}
     <Toggle label="일괄 생성에 포함" checked={draft.enabled} onChange={enabled => change('enabled', enabled, true)} /><div className="protected-note"><LockKeyhole size={13} /><span>공통 화풍과 퀄리티는 설정(또는 캐릭터별 화풍 지정)에서 관리해요.</span></div><ErrorNotice message={auto.error || task.error} onDismiss={() => { auto.clearError(); task.setError(null); }} />
-    {(!draft.prompt.trim() || (!draft.detachCharacterDesign && !project.characterTags.trim())) && <p className="design-notice">외형과 이 감정의 프롬프트를 먼저 작성하세요. (또는 위 ‘공통 캐릭터 디자인에서 분리’를 켜고 단독 프롬프트로 생성할 수 있어요.)</p>}<div className="button-row"><Button variant="primary" busy={task.busy} disabled={!!activeJob || !draft.prompt.trim() || (!draft.detachCharacterDesign && !project.characterTags.trim())} onClick={() => void task.run(async () => { const ok = await auto.flush(); if (!ok) return; await onRequestGenerate({ projectIds: [project.id], presetIds: [preset.id], force: true }); })}><Play size={15} />{activeJob ? '대기열에 있음' : asset ? '다시 생성' : '생성'}</Button>{auto.status === 'saving' && <span className="save-indicator"><LoaderCircle size={13} className="spin" />저장 중…</span>}{auto.status === 'saved' && <span className="save-indicator"><Check size={13} />자동 적용됨</span>}</div>
+    {(!draft.prompt.trim() || (!draft.detachCharacterDesign && !project.characterTags.trim())) && <p className="design-notice">외형과 이 감정의 프롬프트를 먼저 작성하세요. (또는 위 ‘공통 캐릭터 디자인에서 분리’를 켜고 단독 프롬프트로 생성할 수 있어요.)</p>}<div className="button-row"><Button variant="primary" busy={task.busy} disabled={!!activeJob || !draft.prompt.trim() || (!draft.detachCharacterDesign && !project.characterTags.trim())} onClick={() => void task.run(async () => { const ok = await auto.flush(); if (!ok) return; await onRequestGenerate({ projectIds: [project.id], presetIds: [preset.id], force: true }); })}><Play size={15} />{activeJob ? '대기열에 있음' : asset ? '다시 생성' : '생성'}</Button>{activeJob && activeJob.status !== 'running' && <Button variant="ghost" busy={task.busy} title="이 프리셋 이미지를 대기열 1순위로 올려요" onClick={() => void task.run(() => api('/api/queue/prioritize', 'POST', { scope: 'job', jobId: activeJob.id }))}><ArrowUpToLine size={14} />1순위로 올리기</Button>}{auto.status === 'saving' && <span className="save-indicator"><LoaderCircle size={13} className="spin" />저장 중…</span>}{auto.status === 'saved' && <span className="save-indicator"><Check size={13} />자동 적용됨</span>}</div>
     <input className="visually-hidden" ref={input} type="file" accept="image/png,image/jpeg,image/webp" onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; if (file) void task.run(async () => { const form = new FormData(); form.append('file', file); form.append('kind', 'imported'); form.append('presetId', preset.id); await api(`/api/projects/${project.id}/assets`, 'POST', form); }); }} /><div className="button-row"><Button onClick={() => input.current?.click()} busy={task.busy}><Upload size={15} />이미지 직접 가져오기</Button><Button variant="ghost" onClick={() => onOpenRollback('preset')}><RotateCcw size={15} />이 프리셋 롤백</Button></div>
     {preset.suppressed && <p className="field-hint">삭제한 이미지는 자동 생성에서 제외돼요. ‘생성’을 누르면 다시 만들 수 있어요.</p>}
     {asset?.generation && <details className="metadata-details"><summary>생성에 사용한 설정</summary><dl><dt>생성 시각</dt><dd>{dateTime(asset.createdAt)}</dd><dt>Seed</dt><dd>{asset.generation.seed}</dd><dt>모델</dt><dd>{asset.generation.settings.model}</dd></dl><pre>{asset.generation.prompt}</pre><p className="field-label">네거티브</p><pre>{asset.generation.negativePrompt}</pre></details>}
     {oldAssets.length > 0 && <details className="metadata-details"><summary>이전·가져온 이미지 {oldAssets.length}개</summary><div className="history-images">{oldAssets.map(old => <div key={old.id}><button onClick={() => onEdit(old)} title="이 이미지 편집"><img loading="lazy" src={old.url} alt={`${preset.label} 이전 이미지`} width={old.width} height={old.height} /></button><Button busy={task.busy} onClick={() => void task.run(async () => { if (old.presetId) await api(`/api/assets/${old.id}/select`, 'POST'); else { const response = await fetch(old.url); if (!response.ok) throw new Error('원본 이미지를 읽지 못했어요.'); const blob = await response.blob(); const form = new FormData(); form.append('file', blob, old.filename); form.append('kind', 'imported'); form.append('presetId', preset.id); await api(`/api/projects/${project.id}/assets`, 'POST', form); } })}>결과로 사용</Button><div className="button-row"><a href={old.url} download={old.filename}>원본 저장</a><IconButton label="이전 이미지 삭제" onClick={() => void task.run(() => api(`/api/assets/${old.id}`, 'DELETE'))}><Trash2 size={14} /></IconButton></div></div>)}</div></details>}
-    <div className="danger-zone"><Button variant="danger" busy={task.busy} onClick={() => void task.run(async () => { await api(`/api/projects/${project.id}/presets/${preset.id}`, 'DELETE'); onDeleted(); })}><Trash2 size={15} />프리셋 삭제</Button></div>
+    <div className="danger-zone">
+      {!confirmDeletePreset ? (
+        <Button variant="danger" disabled={task.busy} onClick={() => setConfirmDeletePreset(true)}>
+          <Trash2 size={15} />프리셋 삭제
+        </Button>
+      ) : (
+        <div className="button-row">
+          <Button variant="danger" busy={task.busy} onClick={() => void task.run(async () => { await api(`/api/projects/${project.id}/presets/${preset.id}`, 'DELETE'); setConfirmDeletePreset(false); onDeleted(); })}>
+            <Trash2 size={15} />정말 ‘{preset.label}’ 삭제
+          </Button>
+          <Button variant="ghost" disabled={task.busy} onClick={() => setConfirmDeletePreset(false)}>취소</Button>
+        </div>
+      )}
+    </div>
   </div>;
 }
 

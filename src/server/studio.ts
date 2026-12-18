@@ -1,10 +1,11 @@
 import { randomInt } from 'node:crypto';
+import { rmSync } from 'node:fs';
 import { readFile, writeFile, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import AdmZip from 'adm-zip';
 import sharp from 'sharp';
 import { Store, id, now } from './store.js';
-import { EMOTIONS, type CharacterPosition, type CharacterPromptEntry, type CompanionCharacter, type PresetCharacterSlot, type Project, type ProjectFolder, type ProjectSnapshot, type SnapshotSource, type Preset, type Settings, type Asset, type Job, type Reference, type ExportOptions, type Account, type StylePreset, type GuideModule } from '../shared/types.js';
+import { EMOTIONS, type CharacterPosition, type CharacterPromptEntry, type CompanionCharacter, type PresetCharacterSlot, type Project, type ProjectFolder, type ProjectSnapshot, type SnapshotSource, type Preset, type Settings, type Asset, type Job, type Reference, type ExportOptions, type Account, type StylePreset, type GuideModule, type TrashedProject, type TrashedProjectSummary } from '../shared/types.js';
 import { BUILTIN_PRESET_CATALOG_MODULE_ID, getPresetPack } from './preset-catalog.js';
 import { addPresetPackSchema } from './validation.js';
 import { settingsSchema, projectCreateSchema, projectPatchSchema, presetSchema, batchSchema, uiBatchSchema, addReferencesFromAssetsSchema, manageReferencesSchema, exportSchema, agentPlanSchema, renamePresetsSchema, setPresetSeedSchema, updateStylePromptsSchema, folderStyleSchema, readModuleSchema, checkpointSchema, rollbackProjectSchema, rollbackFolderSchema, validateAgentTags, folderSchema, folderIdSchema, moveProjectsSchema } from './validation.js';
@@ -808,10 +809,100 @@ export class Studio {
     return { ok: true as const, action: data.action, updated: summary.length, targets: summary };
   }
   deleteProject(projectId: string) {
-    this.project(projectId);
-    for (const j of this.store.list<Job>('jobs')) if (j.projectId === projectId && ['queued','waiting','running'].includes(j.status)) this.cancelJob(j.id);
-    this.store.remove('projects', projectId);
-    this.store.deleteProjectSnapshots(projectId);
+    return this.store.transaction(() => {
+      const proj = this.project(projectId);
+      for (const j of this.store.list<Job>('jobs')) if (j.projectId === projectId && ['queued','waiting','running'].includes(j.status)) this.cancelJob(j.id);
+      const snapshots = this.store.listProjectSnapshots(projectId);
+      const folderName = proj.folderId ? (this.store.get<ProjectFolder>('folders', proj.folderId)?.name ?? null) : null;
+      const assetIds = new Set(this.store.list<Asset>('assets').map(a => a.id));
+      const imageCount = proj.presets.filter(p => Boolean(p.resultAssetId && assetIds.has(p.resultAssetId))).length;
+      const trashId = id();
+      const entry: TrashedProject = {
+        id: trashId,
+        projectId: proj.id,
+        name: proj.name,
+        folderId: proj.folderId ?? null,
+        folderName,
+        presetCount: proj.presets.length,
+        imageCount,
+        referenceCount: proj.references.length,
+        deletedAt: now(),
+        project: structuredClone(proj),
+        snapshots,
+      };
+      this.store.saveTrashedProject(entry);
+      this.store.remove('projects', projectId);
+      this.store.deleteProjectSnapshots(projectId);
+      return { ok: true as const, trashId, projectId: proj.id, name: proj.name };
+    });
+  }
+  listTrashedProjects(): TrashedProjectSummary[] {
+    return this.store.listTrashedProjects().map(({ project: _p, snapshots: _s, ...summary }) => summary);
+  }
+  restoreTrashedProject(trashId: string): Project {
+    return this.store.transaction(() => {
+      const entry = this.store.getTrashedProject(trashId);
+      if (!entry) throw new StudioError('휴지통에서 해당 캐릭터를 찾을 수 없습니다.', 404);
+      const folderExists = entry.project.folderId ? Boolean(this.store.get<ProjectFolder>('folders', entry.project.folderId)) : false;
+      const restored: Project = {
+        ...structuredClone(entry.project),
+        folderId: folderExists ? entry.project.folderId : null,
+        updatedAt: now(),
+      };
+      if (this.store.get<Project>('projects', restored.id)) {
+        throw new StudioError('같은 ID의 캐릭터가 이미 작업실에 존재합니다.', 409);
+      }
+      this.store.put('projects', restored);
+      for (const snap of [...(entry.snapshots ?? [])].reverse()) {
+        this.store.addSnapshot({ ...snap, folderId: restored.folderId ?? null });
+      }
+      this.store.removeTrashedProject(trashId);
+      return restored;
+    });
+  }
+  private purgeTrashedEntryInternal(entry: TrashedProject, keepAssetIds: Set<string>) {
+    const projectAssets = this.store.list<Asset>('assets').filter(a => a.projectId === entry.projectId);
+    for (const asset of projectAssets) {
+      if (keepAssetIds.has(asset.id)) continue;
+      const filePath = this.assetPath(asset.id);
+      this.store.remove('assets', asset.id);
+      try { rmSync(filePath, { force: true }); } catch { /* ignore */ }
+    }
+    this.store.removeTrashedProject(entry.id);
+  }
+  private collectProtectedAssetIds(excludeTrashIds: Set<string>): Set<string> {
+    const keep = new Set<string>();
+    for (const proj of this.store.list<Project>('projects')) {
+      for (const p of proj.presets) if (p.resultAssetId) keep.add(p.resultAssetId);
+      for (const r of proj.references ?? []) if (r.assetId) keep.add(r.assetId);
+    }
+    for (const trashed of this.store.listTrashedProjects()) {
+      if (excludeTrashIds.has(trashed.id)) continue;
+      for (const p of trashed.project.presets) if (p.resultAssetId) keep.add(p.resultAssetId);
+      for (const r of trashed.project.references ?? []) if (r.assetId) keep.add(r.assetId);
+    }
+    for (const j of this.store.list<Job>('jobs')) {
+      if (j.assetId && ['queued', 'waiting', 'running'].includes(j.status)) keep.add(j.assetId);
+    }
+    return keep;
+  }
+  purgeTrashedProject(trashId: string) {
+    return this.store.transaction(() => {
+      const entry = this.store.getTrashedProject(trashId);
+      if (!entry) throw new StudioError('휴지통에서 해당 캐릭터를 찾을 수 없습니다.', 404);
+      const keep = this.collectProtectedAssetIds(new Set([trashId]));
+      this.purgeTrashedEntryInternal(entry, keep);
+      return { ok: true as const, purged: 1 };
+    });
+  }
+  emptyTrash() {
+    return this.store.transaction(() => {
+      const entries = this.store.listTrashedProjects();
+      if (!entries.length) return { ok: true as const, purged: 0 };
+      const keep = this.collectProtectedAssetIds(new Set(entries.map(e => e.id)));
+      for (const entry of entries) this.purgeTrashedEntryInternal(entry, keep);
+      return { ok: true as const, purged: entries.length };
+    });
   }
   addPreset(projectId: string, input: unknown) {
     const { characters: rawChars, ...data } = presetSchema.parse(input), p = this.project(projectId);
@@ -1122,24 +1213,25 @@ export class Studio {
     this.store.remove('jobs', jobId);
     return { ok: true as const, deleted: 1 };
   }
-  clearJobs(options: { scope: 'all' | 'active' | 'history' | 'project' | 'folder'; projectId?: string; folderId?: string | null }) {
+  clearJobs(options: { scope: 'all' | 'active' | 'history' | 'project' | 'folder'; projectId?: string; folderId?: string | null; activeOnly?: boolean }) {
     return this.store.transaction(() => {
       const allJobs = this.store.list<Job>('jobs');
+      const isActive = (j: Job) => ['queued', 'waiting', 'running'].includes(j.status);
       let targets: Job[] = [];
       if (options.scope === 'all') {
         targets = allJobs;
       } else if (options.scope === 'active') {
-        targets = allJobs.filter(j => ['queued', 'waiting', 'running'].includes(j.status));
+        targets = allJobs.filter(isActive);
       } else if (options.scope === 'history') {
         targets = allJobs.filter(j => ['completed', 'failed', 'cancelled', 'uncertain'].includes(j.status));
       } else if (options.scope === 'project') {
         if (!options.projectId) throw new StudioError('삭제할 캐릭터 ID를 지정하세요.');
-        targets = allJobs.filter(j => j.projectId === options.projectId);
+        targets = allJobs.filter(j => j.projectId === options.projectId && (!options.activeOnly || isActive(j)));
       } else if (options.scope === 'folder') {
         const targetFolder = options.folderId ?? null;
         if (targetFolder !== null) this.folder(targetFolder);
         const folderProjectIds = new Set(this.store.list<Project>('projects').filter(p => (p.folderId ?? null) === targetFolder).map(p => p.id));
-        targets = allJobs.filter(j => folderProjectIds.has(j.projectId));
+        targets = allJobs.filter(j => folderProjectIds.has(j.projectId) && (!options.activeOnly || isActive(j)));
       }
       let abortRunning = false;
       for (const job of targets) {
@@ -1149,6 +1241,40 @@ export class Studio {
       if (abortRunning) this.abort?.abort();
       return { ok: true as const, deleted: targets.length };
     });
+  }
+  prioritizeJobs(options: { scope: 'job' | 'project'; jobId?: string; projectId?: string }) {
+    return this.store.transaction(() => {
+      const allJobs = this.store.list<Job>('jobs');
+      const promotable = allJobs.filter(j => j.status === 'queued' || j.status === 'waiting');
+      const maxPriority = promotable.reduce((max, j) => Math.max(max, j.priority ?? 0), 0);
+      const nextPriority = maxPriority + 1;
+
+      if (options.scope === 'job') {
+        if (!options.jobId) throw new StudioError('우선순위를 올릴 작업 ID를 지정하세요.');
+        const target = allJobs.find(j => j.id === options.jobId);
+        if (!target) throw new StudioError('작업을 찾을 수 없습니다.', 404);
+        if (target.status === 'running') return { ok: true as const, updated: 0, priority: target.priority ?? 0 };
+        if (target.status !== 'queued' && target.status !== 'waiting') {
+          throw new StudioError('대기 중인 작업만 1순위로 올릴 수 있습니다.');
+        }
+        this.store.put('jobs', { ...target, priority: nextPriority });
+        return { ok: true as const, updated: 1, priority: nextPriority };
+      }
+
+      if (!options.projectId) throw new StudioError('우선순위를 올릴 캐릭터 ID를 지정하세요.');
+      const targets = promotable.filter(j => j.projectId === options.projectId);
+      if (!targets.length) return { ok: true as const, updated: 0, priority: maxPriority };
+      for (const target of targets) {
+        this.store.put('jobs', { ...target, priority: nextPriority });
+      }
+      return { ok: true as const, updated: targets.length, priority: nextPriority };
+    });
+  }
+  private pruneOldFinishedJobs(maxFinished = 150) {
+    const finished = this.store.list<Job>('jobs').filter(j => j.status === 'completed' || j.status === 'cancelled');
+    if (finished.length <= maxFinished) return;
+    const excess = finished.slice(0, finished.length - maxFinished);
+    for (const j of excess) this.store.remove('jobs', j.id);
   }
   retryJob(jobId: string) { const j = this.store.get<Job>('jobs',jobId); if (!j) throw new StudioError('작업을 찾을 수 없습니다.',404); if (['running','queued','waiting'].includes(j.status)) throw new StudioError('이미 대기 중이거나 실행 중입니다.'); return this.enqueue({projectIds:[j.projectId],presetIds:[j.presetId],force:true,confirmReferenceAnlas:j.references.length>0}); }
   async checkAccount(accountId: string) {
@@ -1174,7 +1300,9 @@ export class Studio {
   }
   async tick() {
     if (this.closed || this.busy || this.store.paused || Date.now() < this.nextRun) return;
-    const job = this.store.list<Job>('jobs').find(j=>j.status==='queued'); if (!job) return;
+    const queuedJobs = this.store.list<Job>('jobs').filter(j => j.status === 'queued');
+    queuedJobs.sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
+    const job = queuedJobs[0]; if (!job) return;
     this.busy=true;
     try {
       const project = this.store.get<Project>('projects',job.projectId), preset = project?.presets.find(p=>p.id===job.presetId);
@@ -1198,6 +1326,7 @@ export class Studio {
       const afterSave = this.store.get<Job>('jobs',job.id);
       if(!afterSave || afterSave.status==='cancelled')return;
       this.store.put('jobs',{...afterSave,status:'completed',assetId:asset.id,completedAt:now(),...(asset.stale?{error:'생성 중 수동 수정이 있어 이전 결과를 기록에만 보관했습니다.'}:{})});
+      this.pruneOldFinishedJobs();
     } catch(e) {
       const currentJob = this.store.get<Job>('jobs',job.id);
       if (!this.closed && currentJob && currentJob.status!=='cancelled') {

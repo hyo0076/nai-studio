@@ -93,7 +93,11 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.post('/api/projects',(req,res)=>res.status(201).json(studio.createProject(req.body)));
   app.patch('/api/projects/:id',(req,res)=>res.json(studio.updateProject(String(req.params.id),req.body)));
   app.post('/api/projects/:id/references/from-assets',async(req,res)=>res.status(201).json(await studio.addReferencesFromAssets(String(req.params.id),req.body)));
-  app.delete('/api/projects/:id',(req,res)=>{studio.deleteProject(String(req.params.id));res.json({ok:true});});
+  app.delete('/api/projects/:id',(req,res)=>res.json(studio.deleteProject(String(req.params.id))));
+  app.get('/api/trash/projects',(_req,res)=>res.json(studio.listTrashedProjects()));
+  app.post('/api/trash/projects/:id/restore',(req,res)=>res.json(studio.restoreTrashedProject(String(req.params.id))));
+  app.delete('/api/trash/projects/:id',(req,res)=>res.json(studio.purgeTrashedProject(String(req.params.id))));
+  app.post('/api/trash/projects/empty',(_req,res)=>res.json(studio.emptyTrash()));
   app.post('/api/projects/:id/presets',(req,res)=>res.status(201).json(studio.addPreset(String(req.params.id),req.body)));
   app.post('/api/projects/:id/presets/delete',(req,res)=>{const spec=z.object({all:z.boolean().optional(),presetIds:z.array(name).min(1).max(1000).optional()}).strict().refine(v=>v.all===true||(v.presetIds&&v.presetIds.length>0),'삭제할 프리셋을 지정하세요.').parse(req.body);res.json(studio.deletePresets(String(req.params.id),spec));});
   app.patch('/api/projects/:id/presets/:presetId',(req,res)=>res.json(studio.updatePreset(String(req.params.id),String(req.params.presetId),req.body)));
@@ -101,7 +105,8 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.post('/api/generate',(req,res)=>res.json(studio.enqueue(req.body)));
   app.post('/api/queue/pause',(_req,res)=>res.json(studio.pause()));
   app.post('/api/queue/resume',(_req,res)=>res.json(studio.resume()));
-  app.post('/api/queue/clear',(req,res)=>{const spec=z.object({scope:z.enum(['all','active','history','project','folder']),projectId:name.optional(),folderId:folderIdSchema.optional()}).strict().parse(req.body);res.json(studio.clearJobs(spec));});
+  app.post('/api/queue/clear',(req,res)=>{const spec=z.object({scope:z.enum(['all','active','history','project','folder']),projectId:name.optional(),folderId:folderIdSchema.optional(),activeOnly:z.boolean().optional()}).strict().parse(req.body);res.json(studio.clearJobs(spec));});
+  app.post('/api/queue/prioritize',(req,res)=>{const spec=z.object({scope:z.enum(['job','project']),jobId:name.optional(),projectId:name.optional()}).strict().parse(req.body);res.json(studio.prioritizeJobs(spec));});
   app.post('/api/queue/:id/cancel',(req,res)=>res.json(studio.cancelJob(String(req.params.id))));
   app.delete('/api/queue/:id',(req,res)=>res.json(studio.deleteJob(String(req.params.id))));
   app.post('/api/queue/:id/retry',(req,res)=>res.json(studio.retryJob(String(req.params.id))));

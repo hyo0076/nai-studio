@@ -37,6 +37,6 @@ export function ProjectContextMenu({ target, name, busy, onClose, onDelete, onMo
     <div className="project-menu-name" title={name}>{name}</div>
     <button role="menuitem" disabled={busy} onClick={() => onMove(target.projectId)}><FolderInput size={16} />폴더 이동</button>
     <button role="menuitem" className="danger" disabled={busy} onClick={() => onDelete(target.projectId)}><Trash2 size={16} />캐릭터 삭제</button>
-    <p>캐릭터 작업 공간과 감정 프리셋을 삭제해요.</p>
+    <p>삭제 확인 후 휴지통으로 이동해요. 언제든 복구할 수 있어요.</p>
   </div>, document.body);
 }

@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react';
-import { BookmarkPlus, Check, FolderSync, History, RotateCcw, Sparkles, User } from 'lucide-react';
-import type { Preset, Project, ProjectSnapshot, SnapshotSource, StudioState } from '../shared/types';
+import { BookmarkPlus, Check, FolderSync, History, RotateCcw, Sparkles, Trash2, User } from 'lucide-react';
+import type { Preset, Project, ProjectSnapshot, SnapshotSource, StudioState, TrashedProjectSummary } from '../shared/types';
 import { api, dateTime } from './api';
 import { Button, Dialog, EmptyState, ErrorNotice, Field, Toggle, useTask } from './components';
 
-export type RollbackTab = 'character' | 'preset' | 'folder';
+export type RollbackTab = 'character' | 'preset' | 'folder' | 'trash';
 
 interface FolderRollbackSummary {
   projectCount: number;
@@ -20,7 +20,7 @@ const sourceBadge: Record<SnapshotSource, string> = {
   'pre-rollback': '롤백 직전 백업',
 };
 
-export function RollbackDialog({ state, project, preset, folderId, folderName, initialTab = 'character', refresh, onClose }: {
+export function RollbackDialog({ state, project, preset, folderId, folderName, initialTab = 'character', refresh, onRestoredProject, onClose }: {
   state: StudioState;
   project?: Project;
   preset?: Preset;
@@ -28,15 +28,20 @@ export function RollbackDialog({ state, project, preset, folderId, folderName, i
   folderName: string;
   initialTab?: RollbackTab;
   refresh: () => Promise<void>;
+  onRestoredProject?: (restored: Project) => void;
   onClose: () => void;
 }) {
   const [tab, setTab] = useState<RollbackTab>(() => {
+    if (initialTab === 'trash') return 'trash';
     if (initialTab === 'preset' && (!project || !preset)) return project ? 'character' : 'folder';
     if (initialTab === 'character' && !project) return 'folder';
     return initialTab;
   });
   const [snapshots, setSnapshots] = useState<ProjectSnapshot[]>([]);
   const [folderSummary, setFolderSummary] = useState<FolderRollbackSummary | null>(null);
+  const [trashed, setTrashed] = useState<TrashedProjectSummary[]>([]);
+  const [confirmPurgeId, setConfirmPurgeId] = useState<string | null>(null);
+  const [confirmEmptyTrash, setConfirmEmptyTrash] = useState(false);
   const [loading, setLoading] = useState(true);
   const [restoreImages, setRestoreImages] = useState(false);
   const [checkpointLabel, setCheckpointLabel] = useState('');
@@ -48,12 +53,14 @@ export function RollbackDialog({ state, project, preset, folderId, folderName, i
   async function loadAll() {
     setLoading(true);
     try {
-      const [projSnaps, foldSum] = await Promise.all([
+      const [projSnaps, foldSum, trashedList] = await Promise.all([
         project ? api<ProjectSnapshot[]>(`/api/projects/${project.id}/snapshots`) : Promise.resolve([]),
         api<FolderRollbackSummary>(`/api/folders/${folderRouteKey}/snapshots`),
+        api<TrashedProjectSummary[]>('/api/trash/projects'),
       ]);
       setSnapshots(projSnaps);
       setFolderSummary(foldSum);
+      setTrashed(trashedList);
     } catch (error) {
       task.setError(error instanceof Error ? error.message : '롤백 기록을 불러오지 못했어요.');
     } finally {
@@ -76,15 +83,18 @@ export function RollbackDialog({ state, project, preset, folderId, folderName, i
       <button type="button" role="tab" aria-selected={tab === 'character'} disabled={!project} className={tab === 'character' ? 'active' : ''} onClick={() => { setTab('character'); setNotice(''); }}><User size={15} />캐릭터 롤백</button>
       <button type="button" role="tab" aria-selected={tab === 'preset'} disabled={!project || !preset} className={tab === 'preset' ? 'active' : ''} onClick={() => { setTab('preset'); setNotice(''); }}><History size={15} />프리셋 롤백{preset ? ` (${preset.label})` : ''}</button>
       <button type="button" role="tab" aria-selected={tab === 'folder'} className={tab === 'folder' ? 'active' : ''} onClick={() => { setTab('folder'); setNotice(''); }}><FolderSync size={15} />폴더 전체 롤백</button>
+      <button type="button" role="tab" aria-selected={tab === 'trash'} className={tab === 'trash' ? 'active' : ''} onClick={() => { setTab('trash'); setNotice(''); setConfirmPurgeId(null); setConfirmEmptyTrash(false); }}><Trash2 size={15} />휴지통{trashed.length > 0 ? ` (${trashed.length})` : ''}</button>
     </div>
 
     <div className="settings-content">
-      <Toggle
-        label="당시 채택되어 있던 이미지 선택도 함께 복원"
-        hint="꺼두면(기본) 현재 뽑아둔 에셋 이미지는 그대로 두고, 시트·외형 태그·감정 프롬프트·화풍 지정만 롤백해요."
-        checked={restoreImages}
-        onChange={setRestoreImages}
-      />
+      {tab !== 'trash' && (
+        <Toggle
+          label="당시 채택되어 있던 이미지 선택도 함께 복원"
+          hint="꺼두면(기본) 현재 뽑아둔 에셋 이미지는 그대로 두고, 시트·외형 태그·감정 프롬프트·화풍 지정만 롤백해요."
+          checked={restoreImages}
+          onChange={setRestoreImages}
+        />
+      )}
 
       <ErrorNotice message={task.error} onDismiss={() => task.setError(null)} />
       {notice && <div className="inline-note"><Check size={18} /><p>{notice}</p></div>}
@@ -253,6 +263,77 @@ export function RollbackDialog({ state, project, preset, folderId, folderName, i
                 ))}
               </div>
             </section>
+          )}
+        </div>
+      )}
+
+      {!loading && tab === 'trash' && (
+        <div className="stack">
+          <div className="section-heading">
+            <p className="field-hint" style={{ margin: 0 }}>삭제된 캐릭터는 이미지·프리셋·레퍼런스·롤백 기록까지 그대로 이곳에 보관돼요. 복구하면 원래 폴더(폴더가 삭제된 경우 미분류)로 바로 돌아가요.</p>
+            {trashed.length > 0 && (!confirmEmptyTrash ? (
+              <Button variant="ghost" disabled={task.busy} onClick={() => { setConfirmPurgeId(null); setConfirmEmptyTrash(true); }}>
+                <Trash2 size={14} />휴지통 비우기
+              </Button>
+            ) : (
+              <div className="button-row">
+                <Button variant="danger" busy={task.busy} onClick={() => void task.run(async () => {
+                  const res = await api<{ purged: number }>('/api/trash/projects/empty', 'POST', {});
+                  setConfirmEmptyTrash(false);
+                  setNotice(`휴지통의 캐릭터 ${res.purged}명을 영구 삭제했어요.`);
+                  await loadAll();
+                })}>정말 {trashed.length}명 영구 삭제</Button>
+                <Button variant="ghost" disabled={task.busy} onClick={() => setConfirmEmptyTrash(false)}>취소</Button>
+              </div>
+            ))}
+          </div>
+
+          {trashed.length === 0 ? (
+            <EmptyState icon={<Trash2 size={26} />} title="휴지통이 비어 있어요">
+              실수로 캐릭터를 삭제하면 이곳에 보관되며 언제든 이미지까지 그대로 복구할 수 있어요.
+            </EmptyState>
+          ) : (
+            <div className="rollback-list">
+              {trashed.map(item => (
+                <div className="rollback-card" key={item.id}>
+                  <div className="rollback-card-head">
+                    <div>
+                      <span className="tag">{item.folderName ?? '미분류'}</span>
+                      <strong>{item.name}</strong>
+                    </div>
+                    <small className="mono muted">삭제: {dateTime(item.deletedAt)}</small>
+                  </div>
+                  <div className="rollback-meta">
+                    <span>프리셋 {item.presetCount}개</span>
+                    <span>완성 이미지 {item.imageCount}장</span>
+                    <span>레퍼런스 {item.referenceCount}장</span>
+                  </div>
+                  <div className="button-row end">
+                    <Button variant="primary" busy={task.busy} onClick={() => void task.run(async () => {
+                      const restored = await api<Project>(`/api/trash/projects/${item.id}/restore`, 'POST', {});
+                      setNotice(`‘${restored.name}’ 캐릭터를 원래 모습 그대로 복구했어요!`);
+                      await loadAll();
+                      onRestoredProject?.(restored);
+                    })}><RotateCcw size={14} />복구</Button>
+                    {confirmPurgeId === item.id ? (
+                      <>
+                        <Button variant="danger" busy={task.busy} onClick={() => void task.run(async () => {
+                          await api(`/api/trash/projects/${item.id}`, 'DELETE');
+                          setConfirmPurgeId(null);
+                          setNotice(`‘${item.name}’ 캐릭터를 영구 삭제했어요.`);
+                          await loadAll();
+                        })}>정말 영구 삭제</Button>
+                        <Button variant="ghost" disabled={task.busy} onClick={() => setConfirmPurgeId(null)}>취소</Button>
+                      </>
+                    ) : (
+                      <Button variant="ghost" disabled={task.busy} onClick={() => { setConfirmEmptyTrash(false); setConfirmPurgeId(item.id); }}>
+                        <Trash2 size={14} />영구 삭제
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
           )}
         </div>
       )}

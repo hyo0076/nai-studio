@@ -3,7 +3,7 @@ import { randomUUID, randomBytes, createCipheriv, createDecipheriv } from 'node:
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_SETTINGS, type Settings, type Account, type Project, type ProjectFolder, type ProjectSnapshot, type LlmProfile, type LlmProviderKind, type VertexAuthMode, type LlmServiceTier, type LlmReasoningEffort, type GeminiSafetyThreshold, type LlmRunState, type RisuPromptPreset, type RisuPromptPresetSummary, type Asset, type Job, type StylePreset, type GuideModule, type StudioState } from '../shared/types.js';
+import { DEFAULT_SETTINGS, type Settings, type Account, type Project, type ProjectFolder, type ProjectSnapshot, type LlmProfile, type LlmProviderKind, type VertexAuthMode, type LlmServiceTier, type LlmReasoningEffort, type GeminiSafetyThreshold, type LlmRunState, type RisuPromptPreset, type RisuPromptPresetSummary, type Asset, type Job, type StylePreset, type GuideModule, type StudioState, type TrashedProject } from '../shared/types.js';
 import { DEFAULT_GUIDE_MODULES } from './design-workflow.js';
 import { BUILTIN_RISU_PRESET_ID, loadBuiltinRisuPreset } from './risup.js';
 
@@ -54,6 +54,7 @@ export class Store {
   readonly importsDir: string;
   stateVersion = 1;
   private cachedStateJson: string | null = null;
+  private txDepth = 0;
   private readonly key: Buffer;
   constructor(readonly dataDir: string, key?: Buffer) {
     mkdirSync(dataDir, { recursive: true });
@@ -69,7 +70,9 @@ export class Store {
       CREATE TABLE IF NOT EXISTS llm_profiles (id TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS llm_runs (id TEXT PRIMARY KEY, started_at TEXT NOT NULL, value TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS idx_llm_runs_started ON llm_runs(started_at DESC);
-      CREATE TABLE IF NOT EXISTS risu_presets (id TEXT PRIMARY KEY, value TEXT NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS risu_presets (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS deleted_projects (id TEXT PRIMARY KEY, deleted_at TEXT NOT NULL, value TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS idx_deleted_projects_at ON deleted_projects(deleted_at DESC);`);
     if (!this.meta('settings')) this.setMeta('settings', DEFAULT_SETTINGS);
     if (this.meta('paused') === undefined) this.setMeta('paused', true);
     if (!this.meta<boolean>('removedObsoleteTagGuideModuleV1')) {
@@ -163,7 +166,24 @@ export class Store {
   get<T>(table: Table, key: string): T | undefined { const row = this.db.prepare(`SELECT value FROM ${table} WHERE id=?`).get(key) as { value: string } | undefined; return row ? JSON.parse(row.value) as T : undefined; }
   put<T extends { id: string }>(table: Table, value: T) { this.db.prepare(`INSERT INTO ${table}(id,value) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value`).run(value.id, JSON.stringify(value)); this.bumpVersion(); return value; }
   remove(table: Table, key: string) { this.db.prepare(`DELETE FROM ${table} WHERE id=?`).run(key); this.bumpVersion(); }
-  transaction<T>(fn: () => T): T { this.db.exec('BEGIN IMMEDIATE'); try { const v = fn(); this.db.exec('COMMIT'); return v; } catch (e) { this.db.exec('ROLLBACK'); throw e; } }
+  transaction<T>(fn: () => T): T {
+    if (this.txDepth > 0) {
+      this.txDepth++;
+      try { return fn(); } finally { this.txDepth--; }
+    }
+    this.db.exec('BEGIN IMMEDIATE');
+    this.txDepth = 1;
+    try {
+      const v = fn();
+      this.db.exec('COMMIT');
+      return v;
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    } finally {
+      this.txDepth = 0;
+    }
+  }
   get settings(): Settings { return { ...DEFAULT_SETTINGS, ...this.meta<Settings>('settings') }; }
   get paused() { return this.meta<boolean>('paused') ?? true; }
   set paused(value: boolean) { this.setMeta('paused', value); }
@@ -231,7 +251,33 @@ export class Store {
       alertKeys,
     };
   }
-  state(): StudioState { return { settings: this.settings, projects: this.list<Project>('projects'), folders: this.list<ProjectFolder>('folders'), assets: this.list<Asset>('assets'), jobs: this.list<Job>('jobs'), accounts: this.accounts(), styles: this.list<StylePreset>('styles').map(({ raw: _, ...s }) => s), modules: this.list<GuideModule>('modules'), paused: this.paused, activeAccountId: this.meta<string>('activeAccountId') ?? null, seenAssetIds: this.seenAssetIds() }; }
+  trashedProjectCount(): number {
+    const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM deleted_projects').get() as { cnt: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+  saveTrashedProject(entry: TrashedProject, maxItems = 100) {
+    this.db.prepare('INSERT INTO deleted_projects(id,deleted_at,value) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET deleted_at=excluded.deleted_at, value=excluded.value')
+      .run(entry.id, entry.deletedAt, JSON.stringify(entry));
+    const rows = this.db.prepare('SELECT id FROM deleted_projects ORDER BY deleted_at DESC, rowid DESC').all() as { id: string }[];
+    if (rows.length > maxItems) {
+      for (const row of rows.slice(maxItems)) this.db.prepare('DELETE FROM deleted_projects WHERE id=?').run(row.id);
+    }
+    this.bumpVersion();
+    return entry;
+  }
+  listTrashedProjects(): TrashedProject[] {
+    return (this.db.prepare('SELECT value FROM deleted_projects ORDER BY deleted_at DESC, rowid DESC').all() as { value: string }[])
+      .map(r => JSON.parse(r.value) as TrashedProject);
+  }
+  getTrashedProject(trashId: string): TrashedProject | undefined {
+    const row = this.db.prepare('SELECT value FROM deleted_projects WHERE id=?').get(trashId) as { value: string } | undefined;
+    return row ? JSON.parse(row.value) as TrashedProject : undefined;
+  }
+  removeTrashedProject(trashId: string) {
+    this.db.prepare('DELETE FROM deleted_projects WHERE id=?').run(trashId);
+    this.bumpVersion();
+  }
+  state(): StudioState { return { settings: this.settings, projects: this.list<Project>('projects'), folders: this.list<ProjectFolder>('folders'), assets: this.list<Asset>('assets'), jobs: this.list<Job>('jobs'), accounts: this.accounts(), styles: this.list<StylePreset>('styles').map(({ raw: _, ...s }) => s), modules: this.list<GuideModule>('modules'), paused: this.paused, activeAccountId: this.meta<string>('activeAccountId') ?? null, seenAssetIds: this.seenAssetIds(), trashedProjectCount: this.trashedProjectCount() }; }
   serializedState(): string { if (!this.cachedStateJson) this.cachedStateJson = JSON.stringify(this.state()); return this.cachedStateJson; }
   addSnapshot(snap: ProjectSnapshot, maxPerProject = 25) {
     this.db.prepare('INSERT INTO snapshots(id,project_id,folder_id,batch_id,source,created_at,value) VALUES(?,?,?,?,?,?,?)')

@@ -106,12 +106,15 @@ interface ClassifiedAssets {
 
 function classifyStudioAssets(studio: Studio): ClassifiedAssets {
   const projects = studio.store.list<Project>('projects');
+  const trashedProjects = studio.store.listTrashedProjects();
   const assets = studio.store.list<Asset>('assets');
   const jobs = studio.store.list<Job>('jobs');
 
   const projectIds = new Set<string>();
+  const trashedProjectIds = new Set<string>();
   const selectedIds = new Set<string>();
   const referenceIds = new Set<string>();
+  const trashedProtectedIds = new Set<string>();
   const inFlightAssetIds = new Set<string>();
 
   for (const proj of projects) {
@@ -123,13 +126,22 @@ function classifyStudioAssets(studio: Studio): ClassifiedAssets {
       if (ref.assetId) referenceIds.add(ref.assetId);
     }
   }
+  for (const trashed of trashedProjects) {
+    trashedProjectIds.add(trashed.projectId);
+    for (const preset of trashed.project.presets) {
+      if (preset.resultAssetId) trashedProtectedIds.add(preset.resultAssetId);
+    }
+    for (const ref of trashed.project.references ?? []) {
+      if (ref.assetId) trashedProtectedIds.add(ref.assetId);
+    }
+  }
   for (const job of jobs) {
     if (job.assetId && (job.status === 'running' || job.status === 'queued' || job.status === 'waiting')) {
       inFlightAssetIds.add(job.assetId);
     }
   }
 
-  const protectedIds = new Set<string>([...selectedIds, ...referenceIds, ...inFlightAssetIds]);
+  const protectedIds = new Set<string>([...selectedIds, ...referenceIds, ...trashedProtectedIds, ...inFlightAssetIds]);
   const dbAssetIds = new Set<string>(assets.map(a => a.id));
 
   const diskFileByAssetId = new Map<string, { fullPath: string; size: number }>();
@@ -189,10 +201,10 @@ function classifyStudioAssets(studio: Studio): ClassifiedAssets {
         convertibleToWebp.reference.count++;
         convertibleToWebp.reference.bytes += diskSize;
       }
-    } else if (inFlightAssetIds.has(asset.id)) {
+    } else if (inFlightAssetIds.has(asset.id) || trashedProtectedIds.has(asset.id)) {
       selectedInfo.count++;
       selectedInfo.bytes += diskSize;
-    } else if (!projectIds.has(asset.projectId)) {
+    } else if (!projectIds.has(asset.projectId) && !trashedProjectIds.has(asset.projectId)) {
       orphanDb.push(asset);
       orphanInfo.count++;
       orphanInfo.bytes += diskSize;

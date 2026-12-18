@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { Archive, Download, FileText, FolderInput, ImagePlus, Pause, Play, Plus, RotateCcw, Trash2, Upload, X } from 'lucide-react';
+import { Archive, ArrowUpToLine, ChevronsUp, Download, FileText, FolderInput, ImagePlus, Pause, Play, Plus, RotateCcw, Trash2, Upload, X } from 'lucide-react';
 import type { ExportResult, JobStatus, Project, ProjectFolder, StudioState } from '../shared/types';
 import { api, bytes, dateTime } from './api';
 import { FolderSelect } from './FolderDialogs';
@@ -14,7 +14,7 @@ export function NewProjectDialog({ folders, defaultFolderId, onClose, onCreated,
     <form className="stack" onSubmit={event => { event.preventDefault(); if (!validFolder) return; void task.run(async () => { const project = await api<Project>('/api/projects', 'POST', { name: name.trim(), exportName: exportName.trim() || undefined, sheet, characterTags, folderId }); await refresh(); onCreated(project); }); }}>
       <div className="form-grid"><Field label="캐릭터 이름"><input required autoFocus value={name} onChange={event => setName(event.target.value)} placeholder="캐릭터 이름" /></Field><Field label="내보내기 이름" hint="비워 두면 캐릭터 이름을 사용해요."><input value={exportName} onChange={event => setExportName(event.target.value)} placeholder="파일명에 사용할 이름" /></Field></div>
       <FolderSelect folders={folders} value={folderId} onChange={setFolderId} />
-      <Field label="캐릭터 시트"><textarea rows={10} value={sheet} onChange={event => setSheet(event.target.value)} placeholder="외형, 성격, 배경 등 캐릭터 설명을 붙여 넣으세요." /></Field><Field label="외형 태그 (선택)"><textarea rows={3} value={characterTags} onChange={event => setCharacterTags(event.target.value)} placeholder="이미 정해 둔 NAI 외형 태그" spellCheck={false} /></Field><p className="field-hint">공통 감정 이름 16개가 비어 있는 슬롯으로 만들어져요. Codex에 시트 해석·캐릭터 디자인·감정별 표현 작성을 요청하거나 직접 태그를 입력하세요.</p><ErrorNotice message={task.error} /><div className="button-row end"><Button onClick={onClose}>취소</Button><Button type="submit" busy={task.busy} variant="primary" disabled={!validFolder}><Plus size={16} />캐릭터 만들기</Button></div>
+      <Field label="캐릭터 시트"><textarea rows={10} value={sheet} onChange={event => setSheet(event.target.value)} placeholder="외형, 성격, 배경 등 캐릭터 설명을 붙여 넣으세요." /></Field><Field label="외형 태그 (선택)"><textarea rows={3} value={characterTags} onChange={event => setCharacterTags(event.target.value)} placeholder="이미 정해 둔 NAI 외형 태그" spellCheck={false} /></Field><p className="field-hint">공통 감정 이름 16개가 비어 있는 슬롯으로 만들어져요. 내장 AI 에이전트나 연결한 MCP AI에게 시트 해석·캐릭터 디자인·감정별 표현 작성을 맡기거나 직접 태그를 입력하세요.</p><ErrorNotice message={task.error} /><div className="button-row end"><Button onClick={onClose}>취소</Button><Button type="submit" busy={task.busy} variant="primary" disabled={!validFolder}><Plus size={16} />캐릭터 만들기</Button></div>
     </form>
   </Dialog>;
 }
@@ -30,7 +30,7 @@ export function ImportDialog({ folders, defaultFolderId, onClose, refresh, onImp
     <input ref={input} type="file" className="visually-hidden" multiple accept=".png,.charx,.json,.txt,.md,.tar,.zip" onChange={event => { addFiles(event.target.files); event.target.value = ''; }} />
     <button className={`dropzone ${drag ? 'dragging' : ''}`} onClick={() => input.current?.click()} onDragOver={event => { event.preventDefault(); setDrag(true); }} onDragLeave={() => setDrag(false)} onDrop={event => { event.preventDefault(); setDrag(false); addFiles(event.dataTransfer.files); }}><Upload size={30} /><strong>파일을 놓거나 선택하세요</strong><span>PNG · CHARX · JSON · TXT · MD · TAR · ZIP</span></button>
     <div className="import-file-list">{files.map((file, index) => <div className="compact-row" key={`${file.name}-${index}`}><FileText size={17} /><span className="grow truncate">{file.name}</span><small>{bytes(file.size)}</small><IconButton label={`${file.name} 목록에서 제외`} disabled={task.busy} onClick={() => setFiles(current => current.filter((_, i) => i !== index))}><X size={15} /></IconButton></div>)}</div>
-    <ErrorNotice message={task.error} />{result && <div className="import-result"><strong>캐릭터 {result.projects.length}개 · 화풍 프리셋 {result.styles.length}개를 가져왔어요.</strong>{result.warnings.length > 0 && <ul>{result.warnings.map((warning, i) => <li key={i}>{warning}</li>)}</ul>}<p>캐릭터의 ‘디자인 요청 복사’로 시트 해석과 감정 표현 작성을 Codex에 맡길 수 있어요. 가져온 화풍 프리셋은 설정의 ‘화풍·퀄리티’에서 직접 적용하세요.</p></div>}
+    <ErrorNotice message={task.error} />{result && <div className="import-result"><strong>캐릭터 {result.projects.length}개 · 화풍 프리셋 {result.styles.length}개를 가져왔어요.</strong>{result.warnings.length > 0 && <ul>{result.warnings.map((warning, i) => <li key={i}>{warning}</li>)}</ul>}<p>상단 ‘AI 에이전트’나 연결한 MCP AI에게 시트 해석과 감정 표현 작성을 맡길 수 있어요. 가져온 화풍 프리셋은 설정의 ‘화풍·퀄리티’에서 직접 적용하세요.</p></div>}
   </Dialog>;
 }
 
@@ -56,29 +56,84 @@ export const jobLabels: Record<JobStatus, string> = { queued: '대기', running:
 
 export function QueueDialog({ state, currentProjectId, currentFolderId, onClose, refresh }: { state: StudioState; currentProjectId?: string; currentFolderId?: string | null; onClose: () => void; refresh: () => Promise<void> }) {
   const [filter, setFilter] = useState<'active' | 'all' | 'errors'>('active');
-  const [targetProjectId, setTargetProjectId] = useState<string>(() => currentProjectId || state.projects[0]?.id || '');
+  const isActiveJob = (status: JobStatus) => status === 'queued' || status === 'running' || status === 'waiting';
+  const activeJobs = state.jobs
+    .filter(job => isActiveJob(job.status))
+    .sort((a, b) => {
+      if (a.status === 'running' && b.status !== 'running') return -1;
+      if (b.status === 'running' && a.status !== 'running') return 1;
+      return (b.priority ?? 0) - (a.priority ?? 0);
+    });
+  const activeCountByProject = new Map<string, number>();
+  for (const job of activeJobs) {
+    activeCountByProject.set(job.projectId, (activeCountByProject.get(job.projectId) ?? 0) + 1);
+  }
+  const activeProjects = state.projects.filter(p => (activeCountByProject.get(p.id) ?? 0) > 0);
+  const [targetProjectId, setTargetProjectId] = useState<string>(() => {
+    if (currentProjectId && (activeCountByProject.get(currentProjectId) ?? 0) > 0) return currentProjectId;
+    return activeProjects[0]?.id || currentProjectId || state.projects[0]?.id || '';
+  });
   const [targetFolderKey, setTargetFolderKey] = useState<string>(() => currentFolderId === null || currentFolderId === undefined ? 'unfiled' : currentFolderId);
   const task = useTask(refresh);
-  const jobs = [...state.jobs].filter(job => filter === 'all' || (filter === 'errors' ? ['failed', 'uncertain'].includes(job.status) : ['queued', 'running', 'waiting'].includes(job.status))).reverse();
-  const active = state.jobs.filter(job => ['queued', 'running', 'waiting'].includes(job.status)).length;
+  const errorJobs = [...state.jobs].filter(job => job.status === 'failed' || job.status === 'uncertain').reverse();
+  const allJobsOrdered = [...activeJobs, ...state.jobs.filter(job => !isActiveJob(job.status)).reverse()];
+  const jobs = filter === 'active' ? activeJobs : filter === 'errors' ? errorJobs : allJobsOrdered;
+  const active = activeJobs.length;
   const historyCount = state.jobs.length - active;
-  const projectJobCount = targetProjectId ? state.jobs.filter(j => j.projectId === targetProjectId).length : 0;
+  const activeProjectJobCount = targetProjectId ? (activeCountByProject.get(targetProjectId) ?? 0) : 0;
+  const activeProjectPromotableCount = targetProjectId ? activeJobs.filter(j => j.projectId === targetProjectId && j.status !== 'running').length : 0;
   const resolvedFolderId = targetFolderKey === 'unfiled' ? null : targetFolderKey;
   const folderProjectIds = new Set(state.projects.filter(p => (p.folderId ?? null) === resolvedFolderId).map(p => p.id));
-  const folderJobCount = state.jobs.filter(j => folderProjectIds.has(j.projectId)).length;
-  return <Dialog className="queue-dialog" title="생성 대기열" subtitle={`${active}개 작업이 대기·진행 중이에요 (전체 ${state.jobs.length}개). 완료한 결과는 각 캐릭터에 저장돼요.`} onClose={onClose} footer={<><span className="muted">{state.paused ? '일시정지 상태' : '순서대로 작업 중'}</span>{historyCount > 0 && <Button busy={task.busy} onClick={() => void task.run(() => api('/api/queue/clear', 'POST', { scope: 'history' }))}><Trash2 size={15} />기록 정리 ({historyCount})</Button>}{state.jobs.length > 0 && <Button variant="danger" busy={task.busy} onClick={() => void task.run(() => api('/api/queue/clear', 'POST', { scope: 'all' }))}><Trash2 size={15} />전체 대기열 삭제 ({state.jobs.length})</Button>}<Button busy={task.busy} variant="primary" onClick={() => void task.run(() => api(`/api/queue/${state.paused ? 'resume' : 'pause'}`, 'POST'))}>{state.paused ? <Play size={16} /> : <Pause size={16} />}{state.paused ? '계속 생성' : '일시정지'}</Button></>}>
-    <div className="filter-tabs" role="tablist" aria-label="대기열 필터">{([['active', `진행·대기 (${active})`], ['errors', '확인 필요'], ['all', `전체 (${state.jobs.length})`]] as const).map(([value, label]) => <button key={value} role="tab" aria-selected={filter === value} className={filter === value ? 'active' : ''} onClick={() => setFilter(value)}>{label}</button>)}</div>
-    {state.jobs.length > 0 && <div className="queue-clear-panel">
+  const activeFolderJobCount = activeJobs.filter(j => folderProjectIds.has(j.projectId)).length;
+  const firstQueuedId = activeJobs.find(j => j.status === 'queued' || j.status === 'waiting')?.id ?? null;
+  const queuedRankById = new Map<string, number>();
+  let rank = 1;
+  for (const job of activeJobs) {
+    if (job.status !== 'running') queuedRankById.set(job.id, rank++);
+  }
+  const orderedProjectsForSelect = [
+    ...activeProjects,
+    ...state.projects.filter(p => !activeCountByProject.has(p.id)),
+  ];
+  return <Dialog className="queue-dialog" title="생성 대기열" subtitle={`${active}개 작업이 대기·진행 중이에요${historyCount > 0 ? ` (완료·이전 기록 ${historyCount}개 별도)` : ''}. 완료한 결과는 각 캐릭터에 저장돼요.`} onClose={onClose} footer={<><span className="muted">{state.paused ? '일시정지 상태' : '순서대로 작업 중'}</span>{historyCount > 0 && <Button busy={task.busy} onClick={() => void task.run(() => api('/api/queue/clear', 'POST', { scope: 'history' }))}><Trash2 size={15} />완료 기록 정리 ({historyCount})</Button>}{active > 0 && <Button variant="danger" busy={task.busy} onClick={() => void task.run(() => api('/api/queue/clear', 'POST', { scope: 'active' }))}><Trash2 size={15} />대기 작업 전체 삭제 ({active})</Button>}<Button busy={task.busy} variant="primary" onClick={() => void task.run(() => api(`/api/queue/${state.paused ? 'resume' : 'pause'}`, 'POST'))}>{state.paused ? <Play size={16} /> : <Pause size={16} />}{state.paused ? '계속 생성' : '일시정지'}</Button></>}>
+    <div className="filter-tabs" role="tablist" aria-label="대기열 필터">{([['active', `진행·대기 (${active})`], ['errors', `확인 필요${errorJobs.length ? ` (${errorJobs.length})` : ''}`], ['all', `전체 기록 (${state.jobs.length})`]] as const).map(([value, label]) => <button key={value} role="tab" aria-selected={filter === value} className={filter === value ? 'active' : ''} onClick={() => setFilter(value)}>{label}</button>)}</div>
+    {active > 0 && <div className="queue-clear-panel">
       <div className="queue-clear-row">
-        <select aria-label="삭제할 캐릭터 선택" value={targetProjectId} onChange={e => setTargetProjectId(e.target.value)}><option value="">캐릭터 선택</option>{state.projects.map(p => <option key={p.id} value={p.id}>{p.name} ({state.jobs.filter(j => j.projectId === p.id).length}개)</option>)}</select>
-        <Button variant="danger" busy={task.busy} disabled={!targetProjectId || projectJobCount === 0} onClick={() => void task.run(() => api('/api/queue/clear', 'POST', { scope: 'project', projectId: targetProjectId }))}><Trash2 size={14} />캐릭터 대기열 삭제 ({projectJobCount})</Button>
+        <select aria-label="대상 캐릭터 선택" value={targetProjectId} onChange={e => setTargetProjectId(e.target.value)}><option value="">캐릭터 선택</option>{orderedProjectsForSelect.map(p => <option key={p.id} value={p.id}>{p.name} (대기 {activeCountByProject.get(p.id) ?? 0}개)</option>)}</select>
+        <Button busy={task.busy} disabled={!targetProjectId || activeProjectPromotableCount === 0} title="이 캐릭터의 대기 이미지를 전부 1순위로 올려요" onClick={() => void task.run(() => api('/api/queue/prioritize', 'POST', { scope: 'project', projectId: targetProjectId }))}><ChevronsUp size={14} />이 캐릭터 1순위</Button>
+        <Button variant="danger" busy={task.busy} disabled={!targetProjectId || activeProjectJobCount === 0} onClick={() => void task.run(() => api('/api/queue/clear', 'POST', { scope: 'project', projectId: targetProjectId, activeOnly: true }))}><Trash2 size={14} />캐릭터 대기 삭제 ({activeProjectJobCount})</Button>
       </div>
       <div className="queue-clear-row">
-        <select aria-label="삭제할 폴더 선택" value={targetFolderKey} onChange={e => setTargetFolderKey(e.target.value)}><option value="unfiled">미분류 ({state.jobs.filter(j => state.projects.some(p => p.id === j.projectId && !p.folderId)).length}개)</option>{(state.folders ?? []).map(f => { const fIds = new Set(state.projects.filter(p => p.folderId === f.id).map(p => p.id)); return <option key={f.id} value={f.id}>{f.name} ({state.jobs.filter(j => fIds.has(j.projectId)).length}개)</option>; })}</select>
-        <Button variant="danger" busy={task.busy} disabled={folderJobCount === 0} onClick={() => void task.run(() => api('/api/queue/clear', 'POST', { scope: 'folder', folderId: resolvedFolderId }))}><Trash2 size={14} />폴더 대기열 삭제 ({folderJobCount})</Button>
+        <select aria-label="삭제할 폴더 선택" value={targetFolderKey} onChange={e => setTargetFolderKey(e.target.value)}><option value="unfiled">미분류 (대기 {activeJobs.filter(j => state.projects.some(p => p.id === j.projectId && !p.folderId)).length}개)</option>{(state.folders ?? []).map(f => { const fIds = new Set(state.projects.filter(p => p.folderId === f.id).map(p => p.id)); return <option key={f.id} value={f.id}>{f.name} (대기 {activeJobs.filter(j => fIds.has(j.projectId)).length}개)</option>; })}</select>
+        <Button variant="danger" busy={task.busy} disabled={activeFolderJobCount === 0} onClick={() => void task.run(() => api('/api/queue/clear', 'POST', { scope: 'folder', folderId: resolvedFolderId, activeOnly: true }))}><Trash2 size={14} />폴더 대기 삭제 ({activeFolderJobCount})</Button>
       </div>
     </div>}
     <ErrorNotice message={task.error} />
-    {jobs.length === 0 ? <EmptyState icon={<ImagePlus size={28} />} title={filter === 'active' ? '기다리는 생성 작업이 없어요' : '해당 작업이 없어요'}>캐릭터나 프리셋의 생성 버튼으로 작업을 추가할 수 있어요.</EmptyState> : <div className="queue-list">{jobs.map(job => <div className="queue-row" key={job.id}><div className={`job-marker ${job.status}`} /><div className="grow"><strong>{job.projectName}<span className="separator">/</span>{job.presetLabel}</strong><small>{dateTime(job.createdAt)} · {jobLabels[job.status]}</small>{job.error && <p className="error-text">{job.error}</p>}{job.status === 'uncertain' && <p className="field-hint">서버에서 생성됐을 수 있어요. 다시 시도하면 추가 생성량이 사용될 수 있어요.</p>}</div>{['queued', 'waiting', 'running'].includes(job.status) && <IconButton label="작업 취소" disabled={task.busy} onClick={() => void task.run(() => api(`/api/queue/${job.id}/cancel`, 'POST'))}><X size={17} /></IconButton>}{['failed', 'uncertain', 'cancelled'].includes(job.status) && <Button busy={task.busy} onClick={() => void task.run(() => api(`/api/queue/${job.id}/retry`, 'POST'))}><RotateCcw size={15} />다시 시도</Button>}<IconButton label="대기열에서 삭제" disabled={task.busy} onClick={() => void task.run(() => api(`/api/queue/${job.id}`, 'DELETE'))}><Trash2 size={15} /></IconButton></div>)}</div>}
+    {jobs.length === 0 ? <EmptyState icon={<ImagePlus size={28} />} title={filter === 'active' ? '기다리는 생성 작업이 없어요' : '해당 작업이 없어요'}>캐릭터나 프리셋의 생성 버튼으로 작업을 추가할 수 있어요.</EmptyState> : <div className="queue-list">{jobs.map(job => {
+      const jobRank = queuedRankById.get(job.id);
+      const canPromote = job.status === 'queued' || job.status === 'waiting';
+      const isNextUp = job.id === firstQueuedId;
+      return <div className="queue-row" key={job.id}>
+        <div className={`job-marker ${job.status}`} />
+        <div className="grow">
+          <strong>
+            {job.status === 'running' && <span className="queue-rank running">실행 중</span>}
+            {jobRank !== undefined && <span className={`queue-rank ${isNextUp ? 'next' : ''}`}>#{jobRank}{isNextUp ? ' 다음' : ''}</span>}
+            {(job.priority ?? 0) > 0 && canPromote && <span className="queue-rank boosted">우선</span>}
+            {job.projectName}<span className="separator">/</span>{job.presetLabel}
+          </strong>
+          <small>{dateTime(job.createdAt)} · {jobLabels[job.status]}</small>
+          {job.error && <p className="error-text">{job.error}</p>}
+          {job.status === 'uncertain' && <p className="field-hint">서버에서 생성됐을 수 있어요. 다시 시도하면 추가 생성량이 사용될 수 있어요.</p>}
+        </div>
+        <div className="queue-row-actions">
+          {canPromote && <Button variant="ghost" busy={task.busy} disabled={isNextUp} title="이 이미지를 1순위로 올리기" onClick={() => void task.run(() => api('/api/queue/prioritize', 'POST', { scope: 'job', jobId: job.id }))}><ArrowUpToLine size={14} />1순위</Button>}
+          {canPromote && <Button variant="ghost" busy={task.busy} title={`‘${job.projectName}’ 캐릭터의 대기 작업을 전부 1순위로 올리기`} onClick={() => void task.run(() => api('/api/queue/prioritize', 'POST', { scope: 'project', projectId: job.projectId }))}><ChevronsUp size={14} />캐릭터 1순위</Button>}
+          {isActiveJob(job.status) && <IconButton label="작업 취소" disabled={task.busy} onClick={() => void task.run(() => api(`/api/queue/${job.id}/cancel`, 'POST'))}><X size={17} /></IconButton>}
+          {['failed', 'uncertain', 'cancelled'].includes(job.status) && <Button busy={task.busy} onClick={() => void task.run(() => api(`/api/queue/${job.id}/retry`, 'POST'))}><RotateCcw size={15} />다시 시도</Button>}
+          <IconButton label="대기열에서 삭제" disabled={task.busy} onClick={() => void task.run(() => api(`/api/queue/${job.id}`, 'DELETE'))}><Trash2 size={15} /></IconButton>
+        </div>
+      </div>;
+    })}</div>}
   </Dialog>;
 }

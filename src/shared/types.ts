@@ -74,6 +74,21 @@ export interface ProjectSnapshot {
   createdAt: string;
   project: Project;
 }
+export interface TrashedProjectSummary {
+  id: string;
+  projectId: string;
+  name: string;
+  folderId: string | null;
+  folderName: string | null;
+  presetCount: number;
+  imageCount: number;
+  referenceCount: number;
+  deletedAt: string;
+}
+export interface TrashedProject extends TrashedProjectSummary {
+  project: Project;
+  snapshots: ProjectSnapshot[];
+}
 export type LlmProviderKind = 'openai-compatible' | 'gemini' | 'vertex' | 'anthropic';
 export type VertexAuthMode = 'api-key' | 'service-account';
 export type LlmServiceTier = 'auto' | 'flex';
@@ -181,7 +196,7 @@ export interface Asset {
 export type JobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'uncertain' | 'waiting';
 export interface Job {
   id: string; batchId: string; projectId: string; presetId: string; projectName: string; presetLabel: string;
-  status: JobStatus; error?: string; createdAt: string; startedAt?: string; completedAt?: string;
+  status: JobStatus; priority?: number; error?: string; createdAt: string; startedAt?: string; completedAt?: string;
   projectRevision: number; presetRevision: number; settings: Settings; prompt: string; negativePrompt: string;
   basePrompt?: string; baseNegativePrompt?: string; characterPrompts?: CharacterPromptEntry[]; useCoords?: boolean;
   references: Reference[]; seed: number; accountId?: string; assetId?: string;
@@ -194,7 +209,7 @@ export interface Account {
 export type StyleGenerationSettings = Omit<Settings, 'stylePrompt' | 'qualityPrompt' | 'suffixPrompt' | 'negativePrompt'>;
 export interface StylePreset { id: string; name: string; stylePrompt: string; qualityPrompt: string; suffixPrompt: string; negativePrompt: string; generation?: Partial<StyleGenerationSettings>; source?: string; raw?: unknown }
 export interface GuideModule { id: string; name: string; description: string; content: string; enabled: boolean; builtin?: boolean; createdAt: string; updatedAt: string }
-export interface StudioState { settings: Settings; projects: Project[]; folders: ProjectFolder[]; assets: Asset[]; jobs: Job[]; accounts: Account[]; styles: StylePreset[]; modules: GuideModule[]; paused: boolean; activeAccountId: string | null; seenAssetIds?: string[] | null }
+export interface StudioState { settings: Settings; projects: Project[]; folders: ProjectFolder[]; assets: Asset[]; jobs: Job[]; accounts: Account[]; styles: StylePreset[]; modules: GuideModule[]; paused: boolean; activeAccountId: string | null; seenAssetIds?: string[] | null; trashedProjectCount?: number }
 export interface ExportOptions { projectIds?: string[]; presetIds?: string[]; presetKeys?: string[]; assetIds?: string[]; quality?: number; maxSide?: number; folders?: boolean }
 export interface ExportFile { name: string; size: number; assetId: string }
 export interface ExportResult { id: string; files: ExportFile[]; totalBytes: number; downloadUrl: string; folderPath?: string }
