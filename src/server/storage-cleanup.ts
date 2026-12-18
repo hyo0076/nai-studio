@@ -1,5 +1,6 @@
 import { type Dirent, existsSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import sharp from 'sharp';
 import type {
@@ -341,12 +342,30 @@ export function cleanupStudioStorage(studio: Studio, rawTargets: StorageCleanupT
   };
 }
 
+interface PendingWebpCommit {
+  id: string;
+  oldPath: string;
+  newPath: string;
+  width: number;
+  height: number;
+  origSize: number;
+  webpSize: number;
+}
+
+function isValidWebpBuffer(buf: Buffer): boolean {
+  return (
+    buf.length >= 12 &&
+    buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 && // RIFF
+    buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50 // WEBP
+  );
+}
+
 /**
  * Safely converts stored non-WebP assets (PNG/JPEG) to WebP in-place with integrity verification:
- *   1. Encode to WebP (preserving full alpha channel)
- *   2. Verify decodable metadata & exact dimensions
+ *   1. Parallel multi-core WebP encoding (effort: 2, alphaQuality: 100, sharp.concurrency(1))
+ *   2. Verify RIFF/WEBP signature & output dimensions from encoder info
  *   3. Skip if WebP is not smaller than original
- *   4. Write <id>.webp -> update DB asset record -> remove old <id>.<ext>
+ *   4. Write <id>.webp -> batched atomic SQLite transaction -> delete old <id>.<ext> in parallel
  */
 export class WebpCompressionManager {
   private state: WebpCompressJobState = {
@@ -388,10 +407,15 @@ export class WebpCompressionManager {
     const classified = classifyStudioAssets(studio);
     const seenIds = new Set<string>();
     const queue: Asset[] = [];
+    let preSkipped = 0;
     const enqueueList = (list: Asset[]) => {
       for (const asset of list) {
         if (seenIds.has(asset.id)) continue;
         seenIds.add(asset.id);
+        if (isWebpAsset(asset)) {
+          preSkipped++;
+          continue;
+        }
         queue.push(asset);
       }
     };
@@ -407,7 +431,7 @@ export class WebpCompressionManager {
       total: queue.length,
       processed: 0,
       converted: 0,
-      skipped: 0,
+      skipped: preSkipped,
       failed: 0,
       beforeBytes: 0,
       afterBytes: 0,
@@ -424,58 +448,144 @@ export class WebpCompressionManager {
 
   private async runQueue(studio: Studio, queue: Asset[], quality: number, lossless: boolean) {
     let cursor = 0;
-    const concurrency = 4;
+    const cpuCount = typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
+    const concurrency = Math.min(16, Math.max(4, cpuCount || 8));
+    const BATCH_SIZE = 48;
+    const prevSharpConcurrency = sharp.concurrency();
+    // Run 1 libvips thread per image while scaling across all CPU cores via concurrent pipelines
+    sharp.concurrency(1);
+
+    const pendingBatch: PendingWebpCommit[] = [];
+    const deletePromises = new Set<Promise<void>>();
+    let committedAny = false;
+
+    const scheduleDeletes = (paths: string[]) => {
+      if (!paths.length) return;
+      const p = Promise.allSettled(paths.map(target => rm(target, { force: true }))).then(() => {});
+      deletePromises.add(p);
+      void p.finally(() => deletePromises.delete(p));
+    };
+
+    const flushBatch = () => {
+      if (!pendingBatch.length) return;
+      const batch = pendingBatch.splice(0, pendingBatch.length);
+      const oldPathsToRemove: string[] = [];
+      const orphanNewPaths: string[] = [];
+      try {
+        studio.store.transaction(() => {
+          const upsertStmt = studio.store.db.prepare(
+            'INSERT INTO assets(id,value) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value',
+          );
+          for (const item of batch) {
+            const current = studio.store.get<Asset>('assets', item.id);
+            if (!current) {
+              orphanNewPaths.push(item.newPath);
+              this.state.skipped++;
+              this.state.processed++;
+              continue;
+            }
+            if (isWebpAsset(current)) {
+              this.state.skipped++;
+              this.state.processed++;
+              continue;
+            }
+            const updated: Asset = {
+              ...current,
+              filename: replaceExtWithWebp(current.filename),
+              mime: 'image/webp',
+              width: item.width,
+              height: item.height,
+              size: item.webpSize,
+              url: `/assets-store/${item.id}.webp`,
+            };
+            upsertStmt.run(updated.id, JSON.stringify(updated));
+            if (path.resolve(item.oldPath) !== path.resolve(item.newPath)) {
+              oldPathsToRemove.push(item.oldPath);
+            }
+            committedAny = true;
+            this.state.converted++;
+            this.state.beforeBytes += item.origSize;
+            this.state.afterBytes += item.webpSize;
+            this.state.freedBytes += (item.origSize - item.webpSize);
+            this.state.processed++;
+          }
+        });
+        scheduleDeletes([...oldPathsToRemove, ...orphanNewPaths]);
+      } catch {
+        // Transaction rolled back: keep all original files untouched and remove uncommitted .webp files
+        const rollbackPaths = batch
+          .filter(item => path.resolve(item.newPath) !== path.resolve(item.oldPath))
+          .map(item => item.newPath);
+        scheduleDeletes(rollbackPaths);
+        this.state.failed += batch.length;
+        this.state.processed += batch.length;
+      }
+    };
 
     const worker = async () => {
       while (!this.cancelRequested) {
         const idx = cursor++;
         if (idx >= queue.length) break;
         const item = queue[idx]!;
-        await this.convertOne(studio, item.id, quality, lossless);
+        const prepared = await this.encodeAndWriteOne(studio, item.id, quality, lossless);
+        if (prepared) {
+          pendingBatch.push(prepared);
+          if (pendingBatch.length >= BATCH_SIZE) {
+            flushBatch();
+          }
+        }
       }
     };
 
+    let finalStatus: WebpCompressJobState['status'] = 'completed';
+    let finalError: string | undefined;
     try {
       await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, () => worker()));
-      this.state.status = this.cancelRequested ? 'cancelled' : 'completed';
+      finalStatus = this.cancelRequested ? 'cancelled' : 'completed';
     } catch (error) {
-      this.state.status = 'failed';
-      this.state.error = error instanceof Error ? error.message : 'WebP 압축 중 오류가 발생했습니다.';
+      finalStatus = 'failed';
+      finalError = error instanceof Error ? error.message : 'WebP 압축 중 오류가 발생했습니다.';
     } finally {
+      flushBatch();
+      await Promise.allSettled([...deletePromises]);
+      if (committedAny) {
+        studio.store.invalidateStateCache();
+      }
+      sharp.concurrency(prevSharpConcurrency);
+      if (finalError) this.state.error = finalError;
       this.state.completedAt = new Date().toISOString();
+      this.state.status = finalStatus;
     }
   }
 
-  private async convertOne(studio: Studio, assetId: string, quality: number, lossless: boolean) {
+  private async encodeAndWriteOne(
+    studio: Studio,
+    assetId: string,
+    quality: number,
+    lossless: boolean,
+  ): Promise<PendingWebpCommit | null> {
     try {
       const live = studio.store.get<Asset>('assets', assetId);
-      if (!live) {
+      if (!live || isWebpAsset(live)) {
         this.state.skipped++;
         this.state.processed++;
-        return;
-      }
-      if (isWebpAsset(live)) {
-        this.state.skipped++;
-        this.state.processed++;
-        return;
+        return null;
       }
 
       const oldPath = studio.assetPath(live.id);
       if (!existsSync(oldPath)) {
         this.state.skipped++;
         this.state.processed++;
-        return;
+        return null;
       }
 
       const origBuf = await readFile(oldPath);
       const origSize = origBuf.length;
-      const webpBuf = await sharp(origBuf, { limitInputPixels: 40_000_000, animated: false })
-        .webp(lossless ? { lossless: true, effort: 4 } : { quality, alphaQuality: 100, effort: 4 })
-        .toBuffer();
+      const { data: webpBuf, info } = await sharp(origBuf, { limitInputPixels: 40_000_000, animated: false })
+        .webp(lossless ? { lossless: true, effort: 2 } : { quality, alphaQuality: 100, effort: 2 })
+        .toBuffer({ resolveWithObject: true });
 
-      // Integrity verification: decode result and confirm dimensions match
-      const meta = await sharp(webpBuf, { limitInputPixels: 40_000_000 }).metadata();
-      if (!meta.width || !meta.height || meta.format !== 'webp') {
+      if (!isValidWebpBuffer(webpBuf) || info.format !== 'webp' || !info.width || !info.height) {
         throw new Error('변환된 WebP 무결성 검증 실패');
       }
 
@@ -485,44 +595,25 @@ export class WebpCompressionManager {
         this.state.beforeBytes += origSize;
         this.state.afterBytes += origSize;
         this.state.processed++;
-        return;
+        return null;
       }
 
       const newPath = path.join(studio.store.assetsDir, `${live.id}.webp`);
-      // Atomic order: write .webp -> verify asset still exists & update DB -> remove old .png
       await writeFile(newPath, webpBuf);
 
-      const currentAfterEncode = studio.store.get<Asset>('assets', live.id);
-      if (!currentAfterEncode) {
-        await rm(newPath, { force: true }).catch(() => {});
-        this.state.skipped++;
-        this.state.processed++;
-        return;
-      }
-
-      const updated: Asset = {
-        ...currentAfterEncode,
-        filename: replaceExtWithWebp(currentAfterEncode.filename),
-        mime: 'image/webp',
-        width: meta.width,
-        height: meta.height,
-        size: webpBuf.length,
-        url: `/assets-store/${live.id}.webp`,
+      return {
+        id: live.id,
+        oldPath,
+        newPath,
+        width: info.width,
+        height: info.height,
+        origSize,
+        webpSize: webpBuf.length,
       };
-      studio.store.put('assets', updated);
-
-      if (path.resolve(oldPath) !== path.resolve(newPath)) {
-        await rm(oldPath, { force: true }).catch(() => {});
-      }
-
-      this.state.converted++;
-      this.state.beforeBytes += origSize;
-      this.state.afterBytes += webpBuf.length;
-      this.state.freedBytes += (origSize - webpBuf.length);
-      this.state.processed++;
     } catch {
       this.state.failed++;
       this.state.processed++;
+      return null;
     }
   }
 }

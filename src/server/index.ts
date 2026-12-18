@@ -1,3 +1,4 @@
+import './uv-bootstrap.js';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import multer from 'multer';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
@@ -222,6 +223,14 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.post('/api/seen-assets',(req,res)=>{const input=z.object({assetIds:z.array(z.string().min(1).max(120)).max(50000),replace:z.boolean().optional()}).strict().parse(req.body);res.json({seenAssetIds:studio.store.updateSeenAssetIds(input.assetIds,Boolean(input.replace))});});
   app.get('/api/exports/:id/download',(req,res)=>{const eid=String(req.params.id);if(!uuid.test(eid))throw new StudioError('잘못된 내보내기 ID입니다.');res.download(path.join(studio.store.exportsDir,eid,'assets.zip'),'NAI-Studio-assets.zip');});
   app.use('/assets-store',express.static(studio.store.assetsDir,{dotfiles:'deny',maxAge:86400000,immutable:true}));
+  // Seamless fallback while/after in-place WebP compression replaces <id>.png with <id>.webp
+  app.get('/assets-store/:file',(req,res,next)=>{
+    const file=String(req.params.file||'');
+    if(!/^[a-f0-9-]{36}\.(png|jpe?g)$/i.test(file))return next();
+    const webpPath=path.join(studio.store.assetsDir,file.replace(/\.[^.]+$/,'.webp'));
+    if(existsSync(webpPath))return res.sendFile(webpPath);
+    next();
+  });
   app.post('/automation/:tool',async(req,res)=>{
     if(!sameSecret((req.get('authorization')??'').replace(/^Bearer /,''),automationToken))return res.status(403).json({error:'MCP 연결 인증이 필요합니다.'});
     res.json(await runAutomation(studio,String(req.params.tool),req.body,llmAgent));

@@ -178,10 +178,18 @@ fn boot_and_connect(app: AppHandle, child_slot: Arc<Mutex<Option<Child>>>, port:
             .unwrap_or_else(|_| app_root.join("data"));
 
         let mut cmd = Command::new(&node_bin);
+        let uv_threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(8, 32))
+            .unwrap_or(16)
+            .to_string();
         cmd.arg(&server_entry)
             .current_dir(&app_root)
             .env("NAI_STUDIO_PORT", port.to_string())
             .env("NAI_STUDIO_DATA_DIR", &data_dir)
+            .env(
+                "UV_THREADPOOL_SIZE",
+                std::env::var("UV_THREADPOOL_SIZE").unwrap_or(uv_threads),
+            )
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());

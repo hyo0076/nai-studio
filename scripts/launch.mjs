@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, writeSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { configuration, probe, report, wait } from './launcher-common.mjs';
 
@@ -49,7 +50,12 @@ async function main() {
     child = await spawnDetached(process.execPath, [server], {
       cwd: config.root,
       stdio: ['ignore', descriptor, descriptor],
-      env: { ...process.env, NAI_STUDIO_PORT: String(config.port), NAI_STUDIO_DATA_DIR: config.dataDir },
+      env: {
+        ...process.env,
+        NAI_STUDIO_PORT: String(config.port),
+        NAI_STUDIO_DATA_DIR: config.dataDir,
+        UV_THREADPOOL_SIZE: process.env.UV_THREADPOOL_SIZE || String(Math.min(32, Math.max(8, os.availableParallelism?.() ?? os.cpus().length ?? 8))),
+      },
     });
   } finally { closeSync(descriptor); }
   let exited = false;

@@ -185,6 +185,12 @@ test('In-place WebP compression replaces PNGs with smaller verified WebPs, prese
     assert.equal(meta.height, 256);
     assert.equal(meta.hasAlpha, true);
 
+    // Legacy cached .png URL seamlessly falls back to .webp (no 404 flicker mid/post compression)
+    const fallbackServed = await fetch(`${baseUrl}/assets-store/${pngAsset.id}.png`);
+    assert.equal(fallbackServed.status, 200);
+    const fallbackMeta = await sharp(Buffer.from(await fallbackServed.arrayBuffer())).metadata();
+    assert.equal(fallbackMeta.format, 'webp');
+
     // Reference PNG must remain untouched because includeReferences=false
     const untouchedRef = store.get<Asset>('assets', refAsset.id)!;
     assert.equal(untouchedRef.mime, 'image/png');

@@ -281,6 +281,15 @@ function StoragePanel({ refresh }: { refresh: () => Promise<void> }) {
     : 0;
   const compressing = webpJob?.status === 'running';
   const compressPct = webpJob && webpJob.total > 0 ? Math.min(100, Math.round((webpJob.processed / webpJob.total) * 100)) : 0;
+  const compressStats = (() => {
+    if (!compressing || !webpJob?.startedAt || webpJob.processed < 5) return null;
+    const elapsedSec = Math.max(0.5, (Date.now() - Date.parse(webpJob.startedAt)) / 1000);
+    const rate = webpJob.processed / elapsedSec;
+    const remaining = Math.max(0, webpJob.total - webpJob.processed);
+    const etaSec = rate > 0 ? Math.ceil(remaining / rate) : 0;
+    const etaText = etaSec >= 60 ? `약 ${Math.floor(etaSec / 60)}분 ${etaSec % 60}초 남음` : `약 ${etaSec}초 남음`;
+    return `${rate.toFixed(1)}장/초 · ${etaText}`;
+  })();
 
   return <div className="settings-content">
     <div className="inline-note">
@@ -368,8 +377,8 @@ function StoragePanel({ refresh }: { refresh: () => Promise<void> }) {
           </div>
           {compressing && webpJob ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px' }}>
-                <strong>변환 중… {webpJob.processed.toLocaleString()} / {webpJob.total.toLocaleString()} ({compressPct}%)</strong>
+              <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px', fontSize: '12px' }}>
+                <strong>변환 중… {webpJob.processed.toLocaleString()} / {webpJob.total.toLocaleString()} ({compressPct}%){compressStats ? ` · ${compressStats}` : ''}</strong>
                 <span>변환 {webpJob.converted.toLocaleString()}장 · 현재까지 <strong>{formatBytes(webpJob.freedBytes)}</strong> 절감</span>
               </div>
               <div style={{ width: '100%', height: '8px', borderRadius: '999px', background: 'var(--color-rule)', overflow: 'hidden' }}>
