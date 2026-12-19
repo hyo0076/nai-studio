@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
-import { Eraser, FlipHorizontal2, Paintbrush, RotateCcw, Save, Square, Trash2, Undo2 } from 'lucide-react';
+import { Eraser, FlipHorizontal2, Grid3x3, Hand, Maximize2, Paintbrush, Redo2, RotateCcw, Save, Square, Trash2, Undo2, ZoomIn, ZoomOut } from 'lucide-react';
 import type { InpaintMask } from '../shared/types';
 import { api } from './api';
 import { Button, Dialog, ErrorNotice, Field, useTask } from './components';
 
-type MaskTool = 'brush' | 'eraser' | 'rect';
+type MaskTool = 'brush' | 'eraser' | 'rect' | 'pan';
 const MASK_GRID = 8;
+const MAX_UNDO_STEPS = 40;
+const ZOOM_STEPS = [0.75, 1, 1.5, 2, 3, 4] as const;
+const BRUSH_PRESETS = [8, 16, 32, 64, 128] as const;
 
 function distSqToSegment(px: number, py: number, x1: number, y1: number, x2: number, y2: number): number {
   const dx = x2 - x1;
@@ -94,26 +97,45 @@ export function InpaintMaskEditor({
   onClose: () => void;
 }) {
   const [tool, setTool] = useState<MaskTool>('brush');
-  const [brushSize, setBrushSize] = useState<number>(64);
+  const [brushSize, setBrushSize] = useState<number>(32);
+  const [zoom, setZoom] = useState<number | null>(null); // null = fit to stage
+  const [showGrid, setShowGrid] = useState<boolean>(false);
+  const [maskOpacity, setMaskOpacity] = useState<number>(58);
+  const [spacePanning, setSpacePanning] = useState<boolean>(false);
   const [maskName, setMaskName] = useState<string>(() => initialMask?.name || '새 인페인트 마스크');
   const [dims, setDims] = useState<{ w: number; h: number }>({
     w: initialMask?.width || baseWidth || 832,
     h: initialMask?.height || baseHeight || 1216,
   });
   const [undoCount, setUndoCount] = useState(0);
+  const [redoCount, setRedoCount] = useState(0);
   const [rectPreview, setRectPreview] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
   const [cursorPos, setCursorPos] = useState<{ x: number; y: number } | null>(null);
+  const [rightErasing, setRightErasing] = useState(false);
   const task = useTask(refresh);
 
+  const stageRef = useRef<HTMLDivElement>(null);
   const displayRef = useRef<HTMLCanvasElement>(null);
   const maskCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const bgImgRef = useRef<HTMLImageElement | null>(null);
   const undoStackRef = useRef<ImageData[]>([]);
+  const redoStackRef = useRef<ImageData[]>([]);
   const drawingRef = useRef(false);
+  const activeEraseRef = useRef(false);
   const lastPtRef = useRef<{ x: number; y: number } | null>(null);
+  const lastCommittedPtRef = useRef<{ x: number; y: number } | null>(null);
   const rectStartRef = useRef<{ x: number; y: number } | null>(null);
   const rectCurrentRef = useRef<{ x: number; y: number; w: number; h: number } | null>(null);
+  const panRef = useRef<{ startX: number; startY: number; scrollLeft: number; scrollTop: number } | null>(null);
+  const spaceDownRef = useRef(false);
+  const opacityRef = useRef(maskOpacity);
+  const showGridRef = useRef(showGrid);
+  const brushSizeRef = useRef(brushSize);
+
+  opacityRef.current = maskOpacity;
+  showGridRef.current = showGrid;
+  brushSizeRef.current = brushSize;
 
   const ensureMaskCanvas = (w: number, h: number) => {
     let mc = maskCanvasRef.current;
@@ -175,12 +197,13 @@ export function InpaintMaskEditor({
     const overlay = ctx.createImageData(w, h);
     const s = src.data;
     const o = overlay.data;
+    const alphaByte = Math.round((opacityRef.current / 100) * 255);
     for (let i = 0; i < s.length; i += 4) {
       if (s[i]! >= 128) {
         o[i] = 236;
         o[i + 1] = 72;
         o[i + 2] = 153;
-        o[i + 3] = 148;
+        o[i + 3] = alphaByte;
       }
     }
     let tmp = overlayCanvasRef.current;
@@ -195,10 +218,28 @@ export function InpaintMaskEditor({
     tmp.getContext('2d')!.putImageData(overlay, 0, 0);
     ctx.drawImage(tmp, 0, 0);
 
-    const activeRect = previewRect !== undefined ? previewRect : rectPreview;
+    // Optional 8×8 latent grid guide (visual overlay only; never saved into mask)
+    if (showGridRef.current) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let x = MASK_GRID; x < w; x += MASK_GRID) {
+        ctx.moveTo(x + 0.5, 0);
+        ctx.lineTo(x + 0.5, h);
+      }
+      for (let y = MASK_GRID; y < h; y += MASK_GRID) {
+        ctx.moveTo(0, y + 0.5);
+        ctx.lineTo(w, y + 0.5);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    const activeRect = previewRect !== undefined ? previewRect : rectCurrentRef.current;
     if (activeRect) {
       ctx.save();
-      ctx.fillStyle = 'rgba(236, 72, 153, 0.45)';
+      ctx.fillStyle = `rgba(236, 72, 153, ${Math.min(0.65, opacityRef.current / 100)})`;
       ctx.strokeStyle = '#ffffff';
       ctx.lineWidth = Math.max(2, Math.round(w / 300));
       ctx.setLineDash([8, 6]);
@@ -208,22 +249,56 @@ export function InpaintMaskEditor({
     }
   };
 
+  useEffect(() => {
+    renderComposite();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [maskOpacity, showGrid]);
+
   const pushUndo = () => {
     const mc = maskCanvasRef.current;
     if (!mc) return;
     const snap = mc.getContext('2d')!.getImageData(0, 0, mc.width, mc.height);
     undoStackRef.current.push(snap);
-    if (undoStackRef.current.length > 20) undoStackRef.current.shift();
+    if (undoStackRef.current.length > MAX_UNDO_STEPS) undoStackRef.current.shift();
+    redoStackRef.current = [];
     setUndoCount(undoStackRef.current.length);
+    setRedoCount(0);
   };
 
   const undo = () => {
     const mc = maskCanvasRef.current;
     const snap = undoStackRef.current.pop();
     if (!mc || !snap) return;
+    const current = mc.getContext('2d')!.getImageData(0, 0, mc.width, mc.height);
+    redoStackRef.current.push(current);
+    if (redoStackRef.current.length > MAX_UNDO_STEPS) redoStackRef.current.shift();
     mc.getContext('2d')!.putImageData(snap, 0, 0);
     setUndoCount(undoStackRef.current.length);
+    setRedoCount(redoStackRef.current.length);
     renderComposite();
+  };
+
+  const redo = () => {
+    const mc = maskCanvasRef.current;
+    const snap = redoStackRef.current.pop();
+    if (!mc || !snap) return;
+    const current = mc.getContext('2d')!.getImageData(0, 0, mc.width, mc.height);
+    undoStackRef.current.push(current);
+    if (undoStackRef.current.length > MAX_UNDO_STEPS) undoStackRef.current.shift();
+    mc.getContext('2d')!.putImageData(snap, 0, 0);
+    setUndoCount(undoStackRef.current.length);
+    setRedoCount(redoStackRef.current.length);
+    renderComposite();
+  };
+
+  const stepZoom = (delta: 1 | -1) => {
+    setZoom(prev => {
+      if (prev === null) return delta > 0 ? 1.5 : 0.75;
+      const idx = ZOOM_STEPS.findIndex(z => z >= prev - 0.001);
+      const cur = idx === -1 ? ZOOM_STEPS.length - 1 : idx;
+      const next = Math.max(0, Math.min(ZOOM_STEPS.length - 1, cur + delta));
+      return ZOOM_STEPS[next]!;
+    });
   };
 
   const loadMaskUrl = (url: string, recordUndo = false) => {
@@ -284,24 +359,86 @@ export function InpaintMaskEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [baseImageUrl, initialMask?.id]);
 
+  // Keyboard shortcuts: Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z, [ / ] brush size, B / E / R tools, Space pan
   useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') {
+    const isTyping = (target: EventTarget | null) => {
+      const el = target as HTMLElement | null;
+      return Boolean(el && ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      const key = event.key.toLowerCase();
+      if ((event.ctrlKey || event.metaKey) && key === 'z') {
         event.preventDefault();
-        undo();
+        if (event.shiftKey) redo();
+        else undo();
+        return;
+      }
+      if ((event.ctrlKey || event.metaKey) && key === 'y') {
+        event.preventDefault();
+        redo();
+        return;
+      }
+      if (isTyping(event.target)) return;
+      if (event.code === 'Space') {
+        event.preventDefault();
+        if (!spaceDownRef.current) {
+          spaceDownRef.current = true;
+          setSpacePanning(true);
+        }
+      } else if (event.key === '[') {
+        event.preventDefault();
+        setBrushSize(prev => Math.max(MASK_GRID, prev - MASK_GRID));
+      } else if (event.key === ']') {
+        event.preventDefault();
+        setBrushSize(prev => Math.min(240, prev + MASK_GRID));
+      } else if (key === 'b') {
+        setTool('brush');
+      } else if (key === 'e') {
+        setTool('eraser');
+      } else if (key === 'r') {
+        setTool('rect');
+      } else if (key === 'g') {
+        setShowGrid(prev => !prev);
+      } else if (event.key === '0' && (event.ctrlKey || event.metaKey)) {
+        event.preventDefault();
+        setZoom(null);
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.code === 'Space') {
+        spaceDownRef.current = false;
+        setSpacePanning(false);
+        panRef.current = null;
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Ctrl + Wheel zoom inside canvas stage
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const onWheel = (event: WheelEvent) => {
+      if (!event.ctrlKey && !event.metaKey) return;
+      event.preventDefault();
+      stepZoom(event.deltaY < 0 ? 1 : -1);
+    };
+    stage.addEventListener('wheel', onWheel, { passive: false });
+    return () => stage.removeEventListener('wheel', onWheel);
   }, []);
 
   const toCanvasPoint = (event: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = displayRef.current!;
     const rect = canvas.getBoundingClientRect();
     return {
-      x: ((event.clientX - rect.left) / rect.width) * canvas.width,
-      y: ((event.clientY - rect.top) / rect.height) * canvas.height,
+      x: Math.max(0, Math.min(canvas.width - 0.001, ((event.clientX - rect.left) / rect.width) * canvas.width)),
+      y: Math.max(0, Math.min(canvas.height - 0.001, ((event.clientY - rect.top) / rect.height) * canvas.height)),
     };
   };
 
@@ -309,17 +446,38 @@ export function InpaintMaskEditor({
     const mc = maskCanvasRef.current;
     if (!mc) return;
     const ctx = mc.getContext('2d')!;
-    // Quantize directly onto NovelAI's 8×8 latent grid so the canvas matches what NAI receives
-    // and never leaves partial 8×8 boundary cells (which cause an olive-green border halo).
-    const radius = Math.max(MASK_GRID / 2, brushSize / 2);
-    const rSq = radius * radius;
+    const size = brushSizeRef.current;
     const maxGridX = Math.max(0, Math.ceil(mc.width / MASK_GRID) - 1);
     const maxGridY = Math.max(0, Math.ceil(mc.height / MASK_GRID) - 1);
+    ctx.fillStyle = erase ? '#000000' : '#ffffff';
+
+    // Exact 1-cell precision mode (8px): paint ONLY the single 8×8 cells traversed by the stroke
+    if (size <= MASK_GRID) {
+      const dist = Math.hypot(to.x - from.x, to.y - from.y);
+      const steps = Math.max(1, Math.ceil(dist / (MASK_GRID / 2)));
+      for (let i = 0; i <= steps; i++) {
+        const t = steps === 0 ? 1 : i / steps;
+        const x = from.x + (to.x - from.x) * t;
+        const y = from.y + (to.y - from.y) * t;
+        const cx = Math.max(0, Math.min(maxGridX, Math.floor(x / MASK_GRID)));
+        const cy = Math.max(0, Math.min(maxGridY, Math.floor(y / MASK_GRID)));
+        ctx.fillRect(
+          cx * MASK_GRID,
+          cy * MASK_GRID,
+          Math.min(MASK_GRID, mc.width - cx * MASK_GRID),
+          Math.min(MASK_GRID, mc.height - cy * MASK_GRID),
+        );
+      }
+      return;
+    }
+
+    // Circular brush quantized cleanly onto NovelAI's 8×8 latent grid
+    const radius = size / 2;
+    const rSq = radius * radius;
     const minCellX = Math.max(0, Math.floor((Math.min(from.x, to.x) - radius) / MASK_GRID));
     const maxCellX = Math.min(maxGridX, Math.floor((Math.max(from.x, to.x) + radius) / MASK_GRID));
     const minCellY = Math.max(0, Math.floor((Math.min(from.y, to.y) - radius) / MASK_GRID));
     const maxCellY = Math.min(maxGridY, Math.floor((Math.max(from.y, to.y) + radius) / MASK_GRID));
-    ctx.fillStyle = erase ? '#000000' : '#ffffff';
     let painted = false;
     for (let cy = minCellY; cy <= maxCellY; cy++) {
       const py = cy * MASK_GRID + MASK_GRID / 2;
@@ -347,10 +505,29 @@ export function InpaintMaskEditor({
 
   const handlePointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
     event.currentTarget.setPointerCapture(event.pointerId);
+    // Pan with Space+drag, middle click, or Pan tool
+    if (tool === 'pan' || spaceDownRef.current || event.button === 1) {
+      const stage = stageRef.current;
+      if (stage) {
+        panRef.current = {
+          startX: event.clientX,
+          startY: event.clientY,
+          scrollLeft: stage.scrollLeft,
+          scrollTop: stage.scrollTop,
+        };
+      }
+      return;
+    }
+
     const pt = toCanvasPoint(event);
+    const isRightClick = event.button === 2;
+    const isErase = isRightClick || tool === 'eraser';
+    activeEraseRef.current = isErase;
+    if (isRightClick) setRightErasing(true);
     drawingRef.current = true;
     pushUndo();
-    if (tool === 'rect') {
+
+    if (tool === 'rect' && !isRightClick) {
       rectStartRef.current = pt;
       const mc = maskCanvasRef.current;
       const r = snapRectToGrid(pt, pt, mc?.width ?? dims.w, mc?.height ?? dims.h);
@@ -358,17 +535,24 @@ export function InpaintMaskEditor({
       setRectPreview(r);
       renderComposite(r);
     } else {
+      const startPt = event.shiftKey && lastCommittedPtRef.current ? lastCommittedPtRef.current : pt;
       lastPtRef.current = pt;
-      paintStroke(pt, pt, tool === 'eraser');
+      lastCommittedPtRef.current = pt;
+      paintStroke(startPt, pt, isErase);
       renderComposite(null);
     }
   };
 
   const handlePointerMove = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    if (panRef.current && stageRef.current) {
+      stageRef.current.scrollLeft = panRef.current.scrollLeft - (event.clientX - panRef.current.startX);
+      stageRef.current.scrollTop = panRef.current.scrollTop - (event.clientY - panRef.current.startY);
+      return;
+    }
     const pt = toCanvasPoint(event);
     setCursorPos(pt);
     if (!drawingRef.current) return;
-    if (tool === 'rect' && rectStartRef.current) {
+    if (tool === 'rect' && rectStartRef.current && !activeEraseRef.current) {
       const s = rectStartRef.current;
       const mc = maskCanvasRef.current;
       const r = snapRectToGrid(s, pt, mc?.width ?? dims.w, mc?.height ?? dims.h);
@@ -376,17 +560,23 @@ export function InpaintMaskEditor({
       setRectPreview(r);
       renderComposite(r);
     } else if (lastPtRef.current) {
-      paintStroke(lastPtRef.current, pt, tool === 'eraser');
+      paintStroke(lastPtRef.current, pt, activeEraseRef.current);
       lastPtRef.current = pt;
+      lastCommittedPtRef.current = pt;
       renderComposite(null);
     }
   };
 
   const handlePointerUp = () => {
+    if (panRef.current) {
+      panRef.current = null;
+      return;
+    }
+    setRightErasing(false);
     if (!drawingRef.current) return;
     drawingRef.current = false;
     const activeRect = rectCurrentRef.current;
-    if (tool === 'rect' && activeRect && maskCanvasRef.current) {
+    if (tool === 'rect' && activeRect && !activeEraseRef.current && maskCanvasRef.current) {
       const ctx = maskCanvasRef.current.getContext('2d')!;
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(activeRect.x, activeRect.y, activeRect.w, activeRect.h);
@@ -396,6 +586,7 @@ export function InpaintMaskEditor({
       renderComposite(null);
     }
     lastPtRef.current = null;
+    activeEraseRef.current = false;
   };
 
   const invertMask = () => {
@@ -473,30 +664,47 @@ export function InpaintMaskEditor({
     });
   };
 
+  const isPanMode = tool === 'pan' || spacePanning;
   const brushCursorStyle = (() => {
-    const canvas = displayRef.current;
-    if (!canvas || !cursorPos || tool === 'rect') return undefined;
-    const rect = canvas.getBoundingClientRect();
-    if (!rect.width || !canvas.width) return undefined;
-    const scale = rect.width / canvas.width;
-    const diameter = Math.max(6, brushSize * scale);
+    if (!cursorPos || isPanMode || (tool === 'rect' && !rightErasing)) return undefined;
+    if (!dims.w || !dims.h) return undefined;
+    if (brushSize <= MASK_GRID) {
+      const cellX = Math.floor(cursorPos.x / MASK_GRID) * MASK_GRID;
+      const cellY = Math.floor(cursorPos.y / MASK_GRID) * MASK_GRID;
+      return {
+        width: `${(MASK_GRID / dims.w) * 100}%`,
+        height: `${(MASK_GRID / dims.h) * 100}%`,
+        left: `${(cellX / dims.w) * 100}%`,
+        top: `${(cellY / dims.h) * 100}%`,
+        transform: 'none',
+        borderRadius: '0px',
+      };
+    }
     return {
-      width: `${diameter}px`,
-      height: `${diameter}px`,
-      left: `${(cursorPos.x / canvas.width) * 100}%`,
-      top: `${(cursorPos.y / canvas.height) * 100}%`,
+      width: `${(brushSize / dims.w) * 100}%`,
+      height: `${(brushSize / dims.h) * 100}%`,
+      left: `${(cursorPos.x / dims.w) * 100}%`,
+      top: `${(cursorPos.y / dims.h) * 100}%`,
     };
   })();
+
+  const canvasZoomStyle = zoom !== null
+    ? {
+        width: `${Math.round(dims.w * zoom)}px`,
+        height: `${Math.round(dims.h * zoom)}px`,
+        imageRendering: (zoom >= 2 ? 'pixelated' : 'auto') as React.CSSProperties['imageRendering'],
+      }
+    : undefined;
 
   return (
     <Dialog
       className="mask-editor-dialog"
       title={initialMask ? `마스크 편집 · ${initialMask.name}` : '인페인트 마스크 그리기'}
-      subtitle="분홍색으로 칠한 영역만 AI가 새로 그려요. 칠하지 않은 영역(예: 인물 B·배경)은 원본 그대로 유지돼요."
+      subtitle="분홍색으로 칠한 영역만 AI가 새로 그려요. 확대해서 8px(1칸) 브러시와 우클릭 지우개로 세밀하게 다듬을 수 있어요."
       onClose={onClose}
       footer={
         <>
-          <span className="muted mono">{dims.w} × {dims.h} · 8×8 격자 정렬</span>
+          <span className="muted mono">{dims.w} × {dims.h} · 8×8 격자 정렬{rectPreview ? ` · 선택 ${rectPreview.w}×${rectPreview.h}` : ''}</span>
           <Button disabled={task.busy} onClick={onClose}>취소</Button>
           {initialMask && (
             <Button busy={task.busy} onClick={() => saveMask(initialMask.id)}>
@@ -510,24 +718,64 @@ export function InpaintMaskEditor({
       }
     >
       <div className="stack">
-        <div className="mask-toolbar">
-          <div className="button-row">
-            <Button variant={tool === 'brush' ? 'primary' : 'default'} onClick={() => setTool('brush')}><Paintbrush size={14} />브러시</Button>
-            <Button variant={tool === 'rect' ? 'primary' : 'default'} onClick={() => setTool('rect')}><Square size={14} />사각형</Button>
-            <Button variant={tool === 'eraser' ? 'primary' : 'default'} onClick={() => setTool('eraser')}><Eraser size={14} />지우개</Button>
+        <div className="mask-toolbar-stack">
+          <div className="mask-toolbar">
+            <div className="button-row">
+              <Button variant={tool === 'brush' ? 'primary' : 'default'} onClick={() => setTool('brush')} title="브러시 (단축키 B)"><Paintbrush size={14} />브러시</Button>
+              <Button variant={tool === 'eraser' ? 'primary' : 'default'} onClick={() => setTool('eraser')} title="지우개 (단축키 E · 우클릭 드래그로 즉시 지우기)"><Eraser size={14} />지우개</Button>
+              <Button variant={tool === 'rect' ? 'primary' : 'default'} onClick={() => setTool('rect')} title="사각형 영역 채우기 (단축키 R)"><Square size={14} />사각형</Button>
+              <Button variant={tool === 'pan' ? 'primary' : 'default'} onClick={() => setTool('pan')} title="확대 화면 이동 (Space + 드래그 / 휠클릭)"><Hand size={14} />이동</Button>
+            </div>
+            <div className="button-row">
+              <Button disabled={undoCount === 0} onClick={undo} title="되돌리기 (Ctrl+Z)"><Undo2 size={14} />되돌리기{undoCount > 0 ? ` (${undoCount})` : ''}</Button>
+              <Button disabled={redoCount === 0} onClick={redo} title="다시 실행 (Ctrl+Y / Ctrl+Shift+Z)"><Redo2 size={14} />다시 실행{redoCount > 0 ? ` (${redoCount})` : ''}</Button>
+            </div>
+            <div className="button-row">
+              <Button variant="ghost" onClick={invertMask} title="칠한 영역과 안 칠한 영역을 뒤집어요 (A ↔ B)"><RotateCcw size={14} />영역 반전</Button>
+              <Button variant="ghost" onClick={flipHorizontal} title="마스크 좌우 반전"><FlipHorizontal2 size={14} />좌우 반전</Button>
+              <Button variant="ghost" onClick={clearMask} title="칠한 마스크를 모두 비워요 (되돌리기 가능)"><Trash2 size={14} />전체 지우기</Button>
+            </div>
           </div>
-          {tool !== 'rect' && (
-            <label className="mask-brush-slider">
-              <span>크기 {brushSize}px</span>
-              <input type="range" min={8} max={240} step={8} value={brushSize} onChange={e => setBrushSize(Number(e.target.value))} />
-            </label>
-          )}
-          <div className="button-row">
-            <Button variant="ghost" disabled={undoCount === 0} onClick={undo} title="실행 취소 (Ctrl+Z)"><Undo2 size={14} />되돌리기</Button>
-            <Button variant="ghost" onClick={invertMask} title="칠한 영역과 안 칠한 영역을 뒤집어요 (A ↔ B)"><RotateCcw size={14} />영역 반전</Button>
-            <Button variant="ghost" onClick={flipHorizontal} title="마스크 좌우 반전"><FlipHorizontal2 size={14} />좌우 반전</Button>
-            <Button variant="ghost" onClick={clearMask}><Trash2 size={14} />전체 지우기</Button>
+
+          <div className="mask-toolbar mask-toolbar-secondary">
+            <div className="mask-brush-controls">
+              <label className="mask-brush-slider">
+                <span>크기 <strong>{brushSize}px</strong>{brushSize === MASK_GRID ? ' (1칸)' : ''}</span>
+                <input type="range" min={MASK_GRID} max={240} step={MASK_GRID} value={brushSize} onChange={e => setBrushSize(Number(e.target.value))} />
+              </label>
+              <div className="mask-size-chips" aria-label="빠른 브러시 크기">
+                {BRUSH_PRESETS.map(sz => (
+                  <button
+                    key={sz}
+                    type="button"
+                    className={`mask-size-chip ${brushSize === sz ? 'active' : ''}`}
+                    onClick={() => setBrushSize(sz)}
+                    title={sz === MASK_GRID ? 'NovelAI 최소 1칸 (8×8px) 초정밀 브러시' : `${sz}px`}
+                  >
+                    {sz === MASK_GRID ? '1칸(8)' : sz}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="mask-view-controls">
+              <div className="button-row">
+                <Button variant="ghost" onClick={() => stepZoom(-1)} title="축소 (Ctrl+휠 아래)"><ZoomOut size={14} /></Button>
+                <span className="mono mask-zoom-label">{zoom === null ? '맞춤' : `${Math.round(zoom * 100)}%`}</span>
+                <Button variant="ghost" onClick={() => stepZoom(1)} title="확대 (Ctrl+휠 위)"><ZoomIn size={14} /></Button>
+                <Button variant={zoom === null ? 'primary' : 'ghost'} onClick={() => setZoom(null)} title="화면에 맞춤 (Ctrl+0)"><Maximize2 size={13} />맞춤</Button>
+                <Button variant={showGrid ? 'primary' : 'ghost'} onClick={() => setShowGrid(prev => !prev)} title="8×8 격자 가이드 표시 (단축키 G)"><Grid3x3 size={14} />격자</Button>
+              </div>
+              <label className="mask-brush-slider">
+                <span>투명도 {maskOpacity}%</span>
+                <input type="range" min={20} max={85} step={5} value={maskOpacity} onChange={e => setMaskOpacity(Number(e.target.value))} />
+              </label>
+            </div>
           </div>
+
+          <p className="mask-shortcut-hint">
+            좌클릭: 칠하기 · <strong>우클릭 드래그: 즉시 지우개</strong> · <strong>Shift+클릭: 직선</strong> · <code>[</code>/<code>]</code>: 크기(1칸) · <code>Ctrl+휠</code>: 확대 · <code>Space+드래그</code>: 화면 이동 · <code>Ctrl+Z</code>/<code>Y</code>: 되돌리기/다시 실행
+          </p>
         </div>
 
         <div className="form-grid">
@@ -546,17 +794,19 @@ export function InpaintMaskEditor({
 
         <ErrorNotice message={task.error} onDismiss={() => task.setError(null)} />
 
-        <div className="mask-canvas-stage">
+        <div ref={stageRef} className="mask-canvas-stage">
           <div className="mask-canvas-wrap">
             <canvas
               ref={displayRef}
-              className={`mask-canvas tool-${tool}`}
+              style={canvasZoomStyle}
+              className={`mask-canvas ${zoom !== null ? 'zoomed' : 'fit'} ${isPanMode ? 'tool-pan' : `tool-${tool}`}`}
+              onContextMenu={e => e.preventDefault()}
               onPointerDown={handlePointerDown}
               onPointerMove={handlePointerMove}
               onPointerUp={handlePointerUp}
               onPointerLeave={() => { setCursorPos(null); handlePointerUp(); }}
             />
-            {brushCursorStyle && <span className={`mask-cursor ${tool === 'eraser' ? 'eraser' : ''}`} style={brushCursorStyle} />}
+            {brushCursorStyle && <span className={`mask-cursor ${tool === 'eraser' || rightErasing ? 'eraser' : ''}`} style={brushCursorStyle} />}
           </div>
         </div>
       </div>

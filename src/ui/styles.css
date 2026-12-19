@@ -553,7 +553,7 @@ details[open] > summary { color: var(--color-ink); }
 .inpaint-status-meta { display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--color-muted); }
 .inpaint-status-meta small { font-size: 11px; color: var(--color-dim); }
 .dialog.inpaint-batch-dialog { width: min(820px, calc(100% - 24px)); }
-.dialog.mask-editor-dialog { width: min(960px, calc(100% - 24px)); }
+.dialog.mask-editor-dialog { width: min(1140px, calc(100% - 24px)); }
 .inpaint-mode-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .inpaint-output-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 @media (max-width: 680px) { .inpaint-mode-cards, .inpaint-output-cards { grid-template-columns: minmax(0, 1fr); } }
@@ -575,15 +575,29 @@ details[open] > summary { color: var(--color-ink); }
 .mask-card-thumb img { width: 100%; height: 100%; object-fit: contain; display: block; }
 .mask-card-actions { display: flex; align-items: center; justify-content: space-between; gap: 4px; padding: 0 6px 6px; }
 .mask-card-actions .button { min-height: 26px; padding: 2px 7px; font-size: 11px; }
+.mask-toolbar-stack { display: flex; flex-direction: column; gap: 6px; }
 .mask-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 8px 10px; border: 1px solid var(--color-rule); border-radius: var(--radius-sm); background: var(--color-surface); }
-.mask-brush-slider { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--color-muted); }
-.mask-canvas-stage { display: flex; justify-content: center; align-items: center; padding: 12px; border: 1px solid var(--color-rule); border-radius: var(--radius-sm); background: #0f172a; max-height: 58vh; overflow: auto; }
-.mask-canvas-wrap { position: relative; display: inline-block; line-height: 0; max-width: 100%; }
-.mask-canvas { display: block; max-width: 100%; max-height: 52vh; width: auto; height: auto; touch-action: none; border-radius: 4px; }
+.mask-toolbar-secondary { padding: 6px 10px; }
+.mask-brush-controls, .mask-view-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.mask-brush-slider { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--color-muted); }
+.mask-brush-slider input[type="range"] { width: 108px; }
+.mask-size-chips { display: inline-flex; align-items: center; gap: 4px; }
+.mask-size-chip { border: 1px solid var(--color-rule); background: var(--color-canvas); color: var(--color-muted); border-radius: 6px; padding: 3px 7px; font-size: 11px; font-weight: 600; cursor: pointer; line-height: 1.2; }
+.mask-size-chip.active { border-color: var(--color-accent); background: var(--color-accent); color: #fff; }
+.mask-zoom-label { min-width: 44px; text-align: center; font-size: 12px; color: var(--color-ink); }
+.mask-shortcut-hint { margin: 0; font-size: 11px; color: var(--color-muted); line-height: 1.45; }
+.mask-shortcut-hint code { padding: 1px 4px; border-radius: 4px; background: var(--color-surface); border: 1px solid var(--color-rule); font-size: 10.5px; }
+.mask-canvas-stage { display: flex; align-items: flex-start; justify-content: flex-start; padding: 12px; border: 1px solid var(--color-rule); border-radius: var(--radius-sm); background: #0f172a; max-height: 66vh; overflow: auto; }
+.mask-canvas-wrap { position: relative; display: inline-block; line-height: 0; margin: auto; flex-shrink: 0; }
+.mask-canvas { display: block; touch-action: none; border-radius: 4px; }
+.mask-canvas.fit { max-width: 100%; max-height: 62vh; width: auto; height: auto; }
+.mask-canvas.zoomed { max-width: none; max-height: none; }
 .mask-canvas.tool-brush, .mask-canvas.tool-eraser { cursor: none; }
 .mask-canvas.tool-rect { cursor: crosshair; }
-.mask-cursor { position: absolute; pointer-events: none; transform: translate(-50%, -50%); border-radius: 999px; border: 2px solid #ec4899; background: rgba(236, 72, 153, 0.2); box-shadow: 0 0 0 1px rgba(255,255,255,0.8); }
-.mask-cursor.eraser { border-color: #ffffff; background: rgba(255, 255, 255, 0.15); }
+.mask-canvas.tool-pan { cursor: grab; }
+.mask-canvas.tool-pan:active { cursor: grabbing; }
+.mask-cursor { position: absolute; pointer-events: none; transform: translate(-50%, -50%); border-radius: 999px; border: 2px solid #ec4899; background: rgba(236, 72, 153, 0.2); box-shadow: 0 0 0 1px rgba(255,255,255,0.85); box-sizing: border-box; }
+.mask-cursor.eraser { border-color: #ffffff; background: rgba(255, 255, 255, 0.18); box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.85); }
 .workspace-bottom-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .workspace-bottom-actions .button { min-height: 42px; padding: 9px 16px; }
 
