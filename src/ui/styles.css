@@ -555,7 +555,8 @@ details[open] > summary { color: var(--color-ink); }
 .dialog.inpaint-batch-dialog { width: min(820px, calc(100% - 24px)); }
 .dialog.mask-editor-dialog { width: min(960px, calc(100% - 24px)); }
 .inpaint-mode-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-@media (max-width: 620px) { .inpaint-mode-cards { grid-template-columns: minmax(0, 1fr); } }
+.inpaint-output-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+@media (max-width: 680px) { .inpaint-mode-cards, .inpaint-output-cards { grid-template-columns: minmax(0, 1fr); } }
 .inpaint-mode-card { text-align: left; padding: 12px 14px; border-radius: var(--radius-sm); border: 1px solid var(--color-rule); background: var(--color-surface); color: var(--color-ink); display: flex; flex-direction: column; align-items: flex-start; gap: 5px; cursor: pointer; white-space: normal; word-break: keep-all; overflow-wrap: break-word; min-width: 0; max-width: 100%; }
 .inpaint-mode-card strong { font-size: 13px; line-height: 1.35; }
 .inpaint-mode-card span { font-size: 12px; color: var(--color-muted); line-height: 1.5; }

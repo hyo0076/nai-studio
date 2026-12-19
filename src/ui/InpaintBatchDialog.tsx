@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import { Check, Layers, Paintbrush, Search, Trash2, Upload, X } from 'lucide-react';
-import type { Asset, InpaintMask, InpaintSourceMode, Project, StudioState } from '../shared/types';
+import type { Asset, InpaintMask, InpaintOutputMode, InpaintSourceMode, Project, StudioState } from '../shared/types';
 import { api } from './api';
 import { Button, Dialog, EmptyState, ErrorNotice, Field, Toggle, useTask } from './components';
 import { InpaintMaskEditor } from './InpaintMaskEditor';
@@ -27,6 +27,8 @@ export function InpaintBatchDialog({
   const [maskId, setMaskId] = useState<string>(() => firstInpaint?.maskId || state.masks?.[0]?.id || '');
   const [strength, setStrength] = useState<number>(() => firstInpaint?.strength ?? 0.7);
   const [preserveOutside, setPreserveOutside] = useState<boolean>(() => firstInpaint?.preserveOutside ?? true);
+  const [outputMode, setOutputMode] = useState<InpaintOutputMode>(() => firstInpaint?.outputMode ?? 'full');
+  const [keepFullInHistory, setKeepFullInHistory] = useState<boolean>(() => firstInpaint?.keepFullInHistory ?? true);
   const [maskSearch, setMaskSearch] = useState('');
   const [confirmDeleteMaskId, setConfirmDeleteMaskId] = useState<string | null>(null);
   const [editorTarget, setEditorTarget] = useState<{ initialMask?: InpaintMask | null } | null>(null);
@@ -82,6 +84,8 @@ export function InpaintBatchDialog({
         maskId,
         strength,
         preserveOutside,
+        outputMode,
+        keepFullInHistory,
       });
       onClose();
     });
@@ -279,7 +283,46 @@ export function InpaintBatchDialog({
             checked={preserveOutside}
             onChange={setPreserveOutside}
           />
-          {effectiveModel === 'v5-full' && effectiveBg === 'transparent' && (
+        </section>
+
+        <section className="form-section">
+          <h3>4. 출력 방식 (마스크 영역 파츠 분리)</h3>
+          <div className="inpaint-output-cards">
+            {([
+              ['full', '전체 합성 유지', '마스크 안팎이 합쳐진 전체 이미지를 그대로 저장해요.'],
+              ['cutout_transparent', '마스크 부분만 (바깥 투명)', '칠한 영역만 남기고 바깥을 투명 PNG(alpha=0) 파츠로 저장해요.'],
+              ['cutout_white', '마스크 부분만 (바깥 흰 배경)', '칠한 영역만 남기고 바깥을 순백(#ffffff) 배경으로 채워 저장해요.'],
+            ] as const).map(([mode, title, desc]) => (
+              <button
+                key={mode}
+                type="button"
+                className={`inpaint-mode-card ${outputMode === mode ? 'active' : ''}`}
+                onClick={() => setOutputMode(mode)}
+              >
+                <strong>{title}</strong>
+                <span>{desc}</span>
+              </button>
+            ))}
+          </div>
+          {outputMode !== 'full' && (
+            <>
+              <Toggle
+                label="전체 합성본도 이전 기록(히스토리)에 함께 보관"
+                hint="켜면 더블클릭 기록 창에서 전체 합쳐진 그림을 확인하거나 다음 단계 원본으로 바로 꺼내 쓸 수 있어요."
+                checked={keepFullInHistory}
+                onChange={setKeepFullInHistory}
+              />
+              {sourceMode === 'preset' && (
+                <p className="field-hint">💡 반복 파츠 생성에는 위 1번에서 <strong>원본 이미지 + 마스크 연결</strong> 방식을 쓰면 원본이 손상되지 않고 계속 깔끔하게 뽑혀요.</p>
+              )}
+              {effectiveModel === 'v5-full' && effectiveBg === 'transparent' && outputMode === 'cutout_transparent' ? (
+                <p className="field-hint">✨ V5 Full 투명 배경 + 바깥 투명화 조합이에요! 캐릭터 주변 여백까지 투명하게 빠져서 배경·인물 레이어를 자유롭게 겹칠 수 있어요.</p>
+              ) : outputMode === 'cutout_transparent' ? (
+                <p className="field-hint">💡 일반 배경에서는 마스크 바깥만 투명해지고 안쪽 배경은 유지돼요(원본 위에 덮어쓰는 표정·포즈 패치 용도에 적합). 완전 독립 투명 캐릭터 파츠를 뽑으려면 V5 Full 투명 배경 설정과 함께 사용해 보세요.</p>
+              ) : null}
+            </>
+          )}
+          {effectiveModel === 'v5-full' && effectiveBg === 'transparent' && outputMode === 'full' && (
             <p className="field-hint">✨ V5 Full 투명 배경 모드예요! 원본이 투명 배경 PNG라면 마스크 바깥 알파가 그대로 유지되고 안쪽도 투명 배경으로 생성돼요.</p>
           )}
           {effectiveModel.startsWith('v5') && project.references.some(r => r.enabled) && (

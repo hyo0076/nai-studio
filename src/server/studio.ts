@@ -10,7 +10,7 @@ import { BUILTIN_PRESET_CATALOG_MODULE_ID, getPresetPack } from './preset-catalo
 import { addPresetPackSchema, batchInpaintSchema, maskSaveSchema, maskUpdateSchema } from './validation.js';
 import { settingsSchema, projectCreateSchema, projectPatchSchema, presetSchema, batchSchema, uiBatchSchema, addReferencesFromAssetsSchema, manageReferencesSchema, exportSchema, agentPlanSchema, renamePresetsSchema, setPresetSeedSchema, updateStylePromptsSchema, folderStyleSchema, readModuleSchema, checkpointSchema, rollbackProjectSchema, rollbackFolderSchema, validateAgentTags, folderSchema, folderIdSchema, moveProjectsSchema } from './validation.js';
 import { BUILTIN_DANBOORU_OFFLINE_MODULE_ID, BUILTIN_E621_FURRY_MODULE_ID, BUILTIN_WORKFLOW_MODULE_ID } from './design-workflow.js';
-import { alignToInpaintSize, fetchSubscription, generateImage, NovelAIError, isFreeEligible, modelSupportsReferenceWithInpaint, modelSupportsTransparentInpaint, snapMaskToGrid } from './novelai.js';
+import { alignToInpaintSize, applyInpaintOutputMask, fetchSubscription, generateImage, NovelAIError, isFreeEligible, modelSupportsReferenceWithInpaint, modelSupportsTransparentInpaint, snapMaskToGrid } from './novelai.js';
 import { parseImport } from './imports.js';
 import { createExport } from './exports.js';
 import { compileCharacterTags, designSourceFingerprint, designStatus, IDENTITY_PARTS, promptContextFingerprint, sourceSheetHash } from './design.js';
@@ -1293,6 +1293,8 @@ export class Studio {
             maskId: data.maskId ?? preset.inpaint?.maskId ?? null,
             strength: data.strength ?? preset.inpaint?.strength ?? 0.7,
             preserveOutside: data.preserveOutside ?? preset.inpaint?.preserveOutside ?? true,
+            outputMode: data.outputMode ?? preset.inpaint?.outputMode ?? 'full',
+            keepFullInHistory: data.keepFullInHistory ?? preset.inpaint?.keepFullInHistory ?? true,
           };
           preset.inpaint = nextInpaint;
         }
@@ -1346,6 +1348,8 @@ export class Studio {
             maskId: preset.inpaint.maskId,
             strength: preset.inpaint.strength,
             preserveOutside: preset.inpaint.preserveOutside,
+            outputMode: preset.inpaint.outputMode ?? 'full',
+            keepFullInHistory: preset.inpaint.keepFullInHistory ?? true,
           };
           inpaintSize = alignToInpaintSize(sourceAsset.width, sourceAsset.height);
           if (!modelSupportsReferenceWithInpaint(projectSettings.model)) {
@@ -1499,7 +1503,19 @@ export class Studio {
       const latest = this.store.get<Project>('projects',job.projectId), latestPreset=latest?.presets.find(x=>x.id===job.presetId);
       if (!latest || !latestPreset) return;
       const stale=latest.revision!==job.projectRevision || latestPreset.revision!==job.presetRevision || latestPreset.suppressed;
-      const asset=await this.saveAsset(job.projectId,job.presetId,result.buffer,'generated',`${job.presetLabel}.png`,!stale,{prompt:job.prompt,negativePrompt:job.negativePrompt,seed:job.seed,settings:job.settings,accountId:account.id},stale,{projectRevision:job.projectRevision,presetRevision:job.presetRevision,jobId:job.id});
+      const genMeta = { prompt: job.prompt, negativePrompt: job.negativePrompt, seed: job.seed, settings: job.settings, accountId: account.id };
+      const guard = { projectRevision: job.projectRevision, presetRevision: job.presetRevision, jobId: job.id };
+      const outputMode = job.inpaint?.outputMode ?? 'full';
+      let primaryBuffer = result.buffer;
+      if (job.inpaint && inpaintPayload && outputMode !== 'full') {
+        primaryBuffer = await applyInpaintOutputMask(result.buffer, inpaintPayload.mask, outputMode);
+        const midCheck = this.store.get<Job>('jobs', job.id);
+        if (this.closed || !midCheck || midCheck.status === 'cancelled') return;
+        if (job.inpaint.keepFullInHistory !== false) {
+          await this.saveAsset(job.projectId, job.presetId, result.buffer, 'generated', `${job.presetLabel} (전체합성).png`, false, genMeta, stale, guard);
+        }
+      }
+      const asset=await this.saveAsset(job.projectId,job.presetId,primaryBuffer,'generated',`${job.presetLabel}.png`,!stale,genMeta,stale,guard);
       const afterSave = this.store.get<Job>('jobs',job.id);
       if(!afterSave || afterSave.status==='cancelled')return;
       this.store.put('jobs',{...afterSave,status:'completed',assetId:asset.id,completedAt:now(),...(asset.stale?{error:'생성 중 수동 수정이 있어 이전 결과를 기록에만 보관했습니다.'}:{})});

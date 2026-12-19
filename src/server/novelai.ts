@@ -1,6 +1,6 @@
 import AdmZip from 'adm-zip';
 import sharp from 'sharp';
-import type { CharacterPromptEntry, Model, ReferenceMode, Settings } from '../shared/types.js';
+import type { CharacterPromptEntry, InpaintOutputMode, Model, ReferenceMode, Settings } from '../shared/types.js';
 
 /**
  * Protocol: https://image.novelai.net/docs/doc.json
@@ -381,6 +381,76 @@ async function prepareInpaintMask(data: Buffer, width: number, height: number): 
     if (error instanceof NovelAIError) throw error;
     invalid('인페인트 마스크 형식이 손상되었거나 지원되지 않습니다.');
   }
+}
+
+/**
+ * Post-processes an inpainted image so only the masked region is retained while
+ * pixels outside the 8×8-quantized mask become fully transparent (alpha=0) or pure
+ * white (#ffffff). Uses the exact same `snapMaskToGrid` rule sent to NovelAI so
+ * the cutout aligns pixel-for-pixel with the repainted mask blocks.
+ */
+export async function applyInpaintOutputMask(
+  generatedPng: Buffer,
+  maskPng: Buffer,
+  outputMode: InpaintOutputMode,
+): Promise<Buffer> {
+  if (outputMode === 'full') return generatedPng;
+  const gen = await sharp(generatedPng, { limitInputPixels: 40_000_000, animated: false })
+    .ensureAlpha()
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  const { width, height } = gen.info;
+  const rawMask = await sharp(maskPng, { limitInputPixels: 40_000_000, animated: false })
+    .flatten({ background: '#000000' })
+    .resize(width, height, { fit: 'fill', kernel: 'nearest' })
+    .grayscale()
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  const { rgba: snappedMask } = snapMaskToGrid(rawMask.data, width, height);
+  const src = gen.data;
+  const out = Buffer.alloc(width * height * 4);
+
+  if (outputMode === 'cutout_transparent') {
+    for (let p = 0; p < out.length; p += 4) {
+      if (snappedMask[p]! >= 128) {
+        out[p] = src[p]!;
+        out[p + 1] = src[p + 1]!;
+        out[p + 2] = src[p + 2]!;
+        out[p + 3] = src[p + 3]!;
+      }
+      // Outside mask stays (0, 0, 0, 0) from Buffer.alloc
+    }
+    return sharp(out, { raw: { width, height, channels: 4 } }).png().toBuffer();
+  }
+
+  // cutout_white: outside becomes solid #ffffff, inside alpha-blends cleanly onto #ffffff
+  for (let p = 0; p < out.length; p += 4) {
+    if (snappedMask[p]! >= 128) {
+      const a = src[p + 3]!;
+      if (a === 255) {
+        out[p] = src[p]!;
+        out[p + 1] = src[p + 1]!;
+        out[p + 2] = src[p + 2]!;
+      } else if (a === 0) {
+        out[p] = 255;
+        out[p + 1] = 255;
+        out[p + 2] = 255;
+      } else {
+        const af = a / 255;
+        const inv = 1 - af;
+        out[p] = Math.round(src[p]! * af + 255 * inv);
+        out[p + 1] = Math.round(src[p + 1]! * af + 255 * inv);
+        out[p + 2] = Math.round(src[p + 2]! * af + 255 * inv);
+      }
+      out[p + 3] = 255;
+    } else {
+      out[p] = 255;
+      out[p + 1] = 255;
+      out[p + 2] = 255;
+      out[p + 3] = 255;
+    }
+  }
+  return sharp(out, { raw: { width, height, channels: 4 } }).removeAlpha().png().toBuffer();
 }
 
 export async function buildPayload(input: PayloadInput): Promise<NovelAIPayload> {

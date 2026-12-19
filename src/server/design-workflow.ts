@@ -313,6 +313,8 @@ export function buildDesignBrief(
             maskName: p.inpaint.maskId ? (maskNameMap.get(p.inpaint.maskId) ?? null) : null,
             strength: p.inpaint.strength,
             preserveOutside: p.inpaint.preserveOutside,
+            outputMode: p.inpaint.outputMode ?? 'full',
+            keepFullInHistory: p.inpaint.keepFullInHistory ?? true,
           }
         : null;
       return { id: p.id, key: p.key, label: p.label, existingBasePrompt: p.basePrompt ?? '', existingPrompt: p.prompt, existingFraming: p.framing ?? '', existingBackground: p.background ?? '', existingWidth: p.width ?? null, existingHeight: p.height ?? null, existingSeed: p.seed ?? null, existingNaturalLanguage: p.naturalLanguage ?? '', existingInterpretation: p.interpretation ?? null, detachCharacterDesign: Boolean(p.detachCharacterDesign), characterPosition: p.characterPosition ?? null, useCharacterCoords: p.useCharacterCoords ?? null, existingCharacters: p.characters ?? [], ...(inpaint ? { inpaint } : {}), hasImage: completed, assetStatus: completed ? ('completed' as const) : ('uncreated' as const), hasAlert };

@@ -531,7 +531,7 @@ function PresetForm({ project, preset, state, effectiveModel, refresh, onRequest
           await api(`/api/projects/${project.id}/inpaint/batch`, 'POST', {
             presetIds: [preset.id],
             enabled,
-            ...(enabled && inp ? { sourceMode: inp.sourceMode, sourceAssetId: inp.sourceAssetId ?? null, maskId: inp.maskId ?? null, strength: inp.strength, preserveOutside: inp.preserveOutside } : {}),
+            ...(enabled && inp ? { sourceMode: inp.sourceMode, sourceAssetId: inp.sourceAssetId ?? null, maskId: inp.maskId ?? null, strength: inp.strength, preserveOutside: inp.preserveOutside, outputMode: inp.outputMode ?? 'full', keepFullInHistory: inp.keepFullInHistory ?? true } : {}),
           });
         });
       };
@@ -566,8 +566,15 @@ function PresetForm({ project, preset, state, effectiveModel, refresh, onRequest
                 <span>
                   기준: <strong>{inp.sourceMode === 'asset' ? (baseAsset ? `공통 원본 (${baseAsset.filename})` : '공통 원본 미지정') : '이 프리셋 현재 이미지'}</strong>
                 </span>
-                <span>강도 {inp.strength.toFixed(2)} · {inp.preserveOutside ? '바깥 원본 유지' : '전체 자연 합성'}</span>
-                <small>‘마스크 끄기’를 누르기 전까지 생성 후에도 유지돼요.</small>
+                <span>
+                  강도 {inp.strength.toFixed(2)} · {inp.preserveOutside ? '바깥 원본 유지' : '전체 자연 합성'}
+                  {inp.outputMode === 'cutout_transparent' ? ' · 바깥 투명 파츠' : inp.outputMode === 'cutout_white' ? ' · 바깥 흰 배경 파츠' : ''}
+                </span>
+                <small>
+                  {inp.outputMode && inp.outputMode !== 'full'
+                    ? (inp.keepFullInHistory !== false ? '마스크 영역만 잘라 저장하고 전체 합성본은 히스토리에 보관해요.' : '마스크 영역만 잘라 파츠로 저장해요.')
+                    : '‘마스크 끄기’를 누르기 전까지 생성 후에도 유지돼요.'}
+                </small>
               </div>
             </div>
           )}

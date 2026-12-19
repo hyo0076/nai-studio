@@ -6,7 +6,7 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import sharp from 'sharp';
 import { DEFAULT_SETTINGS, type Asset, type InpaintMask, type Settings } from '../src/shared/types.js';
-import { buildPayload, snapMaskToGrid, type GenerationInpaint } from '../src/server/novelai.js';
+import { applyInpaintOutputMask, buildPayload, snapMaskToGrid, type GenerationInpaint } from '../src/server/novelai.js';
 import { Store } from '../src/server/store.js';
 import { Studio } from '../src/server/studio.js';
 import { createApp } from '../src/server/index.js';
@@ -382,6 +382,134 @@ test('Inpaint masks are quantized to 8x8 latent grid blocks in buildPayload (wit
     });
     const diskBuf = await sharp(studio.maskPath(saved.id)).toBuffer();
     await assertMaskIs8x8AlignedRgba(diskBuf, 128, 128);
+  } finally {
+    await studio.close();
+    store.close();
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('Inpaint cutout output modes (cutout_transparent and cutout_white) isolate masked area cleanly and optionally keep full composite in history', async () => {
+  // Build a 128x128 generated image with distinct RGB & alpha:
+  // left half (x < 64, inside mask): red with half-alpha band at y < 64 and opaque at y >= 64
+  // right half (x >= 64, outside mask): opaque blue
+  const w = 128;
+  const h = 128;
+  const genRaw = Buffer.alloc(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const p = (y * w + x) * 4;
+      if (x < 64) {
+        genRaw[p] = 200;
+        genRaw[p + 1] = 40;
+        genRaw[p + 2] = 60;
+        genRaw[p + 3] = y < 64 ? 128 : 255;
+      } else {
+        genRaw[p] = 30;
+        genRaw[p + 1] = 80;
+        genRaw[p + 2] = 220;
+        genRaw[p + 3] = 255;
+      }
+    }
+  }
+  const genPng = await sharp(genRaw, { raw: { width: w, height: h, channels: 4 } }).png().toBuffer();
+  const leftMask = await makeLeftHalfMask(w, h);
+
+  // 1. cutout_transparent preserves inside alpha (both 128 and 255) and zeroes outside to (0,0,0,0)
+  const transOut = await applyInpaintOutputMask(genPng, leftMask, 'cutout_transparent');
+  const transRaw = await sharp(transOut).raw().toBuffer({ resolveWithObject: true });
+  assert.equal(transRaw.info.channels, 4);
+  const insideSemi = (10 * w + 10) * 4;
+  assert.equal(transRaw.data[insideSemi], 200);
+  assert.equal(transRaw.data[insideSemi + 3], 128);
+  const insideOpaque = (100 * w + 10) * 4;
+  assert.equal(transRaw.data[insideOpaque], 200);
+  assert.equal(transRaw.data[insideOpaque + 3], 255);
+  const outsidePx = (100 * w + 100) * 4;
+  assert.equal(transRaw.data[outsidePx], 0);
+  assert.equal(transRaw.data[outsidePx + 1], 0);
+  assert.equal(transRaw.data[outsidePx + 2], 0);
+  assert.equal(transRaw.data[outsidePx + 3], 0);
+
+  // 2. cutout_white fills outside with solid #ffffff and alpha-blends semi-transparent inside onto #ffffff
+  const whiteOut = await applyInpaintOutputMask(genPng, leftMask, 'cutout_white');
+  const whiteRaw = await sharp(whiteOut).raw().toBuffer({ resolveWithObject: true });
+  assert.equal(whiteRaw.info.channels, 3);
+  const wOutPx = (100 * w + 100) * 3;
+  assert.equal(whiteRaw.data[wOutPx], 255);
+  assert.equal(whiteRaw.data[wOutPx + 1], 255);
+  assert.equal(whiteRaw.data[wOutPx + 2], 255);
+  const wInOpaque = (100 * w + 10) * 3;
+  assert.equal(whiteRaw.data[wInOpaque], 200);
+  assert.equal(whiteRaw.data[wInOpaque + 1], 40);
+  assert.equal(whiteRaw.data[wInOpaque + 2], 60);
+  const wInSemi = (10 * w + 10) * 3;
+  // 200 * (128/255) + 255 * (127/255) ≈ 227
+  assert.ok(Math.abs(whiteRaw.data[wInSemi]! - 227) <= 1);
+
+  // 3. End-to-end Studio tick() with cutout_transparent + keepFullInHistory=true, then cutout_white + keepFullInHistory=false
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'nai-inpaint-cutout-'));
+  const store = new Store(dir);
+  const studio = new Studio(store, {
+    subscription: async () => ({ active: true, tier: 3, quota: 100, unavailable: false, anlas: 1000 }),
+    generate: async () => ({ buffer: genPng, mime: 'image/png' }),
+  });
+  try {
+    store.addAccount('Opus', 'pst-test-token-12345678');
+    studio.saveSettings({ delayMs: 1000, model: 'v5-full', width: w, height: h, steps: 20 });
+    const proj = studio.createProject({ name: '파츠테스트', characterTags: '1girl', includeDefaultPresets: false });
+    const p1 = studio.addPreset(proj.id, { key: 'part_trans', label: '투명파츠', prompt: 'smile' });
+    const p2 = studio.addPreset(proj.id, { key: 'part_white', label: '흰배경파츠', prompt: 'wink' });
+    const baseAsset = await studio.saveAsset(proj.id, null, await makeRgbaImage(w, h, 1), 'imported', 'base.png', false);
+    const mask = await studio.createMask({ name: '왼쪽파츠마스크', pngBase64: `data:image/png;base64,${leftMask.toString('base64')}` });
+
+    studio.applyInpaintBatch(proj.id, {
+      presetIds: [p1.id],
+      enabled: true,
+      sourceMode: 'asset',
+      sourceAssetId: baseAsset.id,
+      maskId: mask.id,
+      strength: 0.7,
+      preserveOutside: true,
+      outputMode: 'cutout_transparent',
+      keepFullInHistory: true,
+    });
+    studio.applyInpaintBatch(proj.id, {
+      presetIds: [p2.id],
+      enabled: true,
+      sourceMode: 'asset',
+      sourceAssetId: baseAsset.id,
+      maskId: mask.id,
+      strength: 0.7,
+      preserveOutside: true,
+      outputMode: 'cutout_white',
+      keepFullInHistory: false,
+    });
+
+    studio.enqueue({ projectIds: [proj.id] });
+    studio.resume();
+    await studio.tick();
+    studio.resume();
+    await studio.tick();
+    studio.pause();
+
+    const updated = studio.project(proj.id);
+    const p1ResId = updated.presets.find(p => p.id === p1.id)!.resultAssetId!;
+    const p1Assets = store.list<Asset>('assets').filter(a => a.presetId === p1.id);
+    assert.equal(p1Assets.length, 2, 'keepFullInHistory=true must save both cutout (selected) and full composite (history)');
+    const p1SelectedBuf = await sharp(studio.assetPath(p1ResId)).raw().toBuffer({ resolveWithObject: true });
+    assert.equal(p1SelectedBuf.data[(100 * w + 100) * 4 + 3], 0, 'Selected p1 asset must have transparent outside');
+    const p1FullAsset = p1Assets.find(a => a.id !== p1ResId)!;
+    assert.ok(p1FullAsset.filename.includes('전체합성'));
+    const p1FullBuf = await sharp(studio.assetPath(p1FullAsset.id)).raw().toBuffer({ resolveWithObject: true });
+    assert.equal(p1FullBuf.data[(100 * w + 100) * 4 + 3], 255, 'History full composite must retain opaque outside');
+
+    const p2ResId = updated.presets.find(p => p.id === p2.id)!.resultAssetId!;
+    const p2Assets = store.list<Asset>('assets').filter(a => a.presetId === p2.id);
+    assert.equal(p2Assets.length, 1, 'keepFullInHistory=false must save only cutout asset');
+    const p2SelectedBuf = await sharp(studio.assetPath(p2ResId)).raw().toBuffer({ resolveWithObject: true });
+    assert.equal(p2SelectedBuf.info.channels, 3);
+    assert.equal(p2SelectedBuf.data[(100 * w + 100) * 3], 255);
   } finally {
     await studio.close();
     store.close();

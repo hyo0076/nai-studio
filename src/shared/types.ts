@@ -56,6 +56,7 @@ export interface InpaintMask {
   updatedAt: string;
 }
 export type InpaintSourceMode = 'preset' | 'asset';
+export type InpaintOutputMode = 'full' | 'cutout_transparent' | 'cutout_white';
 export interface PresetInpaintConfig {
   enabled: boolean;
   sourceMode: InpaintSourceMode;
@@ -63,12 +64,16 @@ export interface PresetInpaintConfig {
   maskId?: string | null;
   strength: number;
   preserveOutside: boolean;
+  outputMode?: InpaintOutputMode;
+  keepFullInHistory?: boolean;
 }
 export interface JobInpaintConfig {
   sourceAssetId: string;
   maskId: string;
   strength: number;
   preserveOutside: boolean;
+  outputMode?: InpaintOutputMode;
+  keepFullInHistory?: boolean;
 }
 export interface Preset {
   id: string; key: string; label: string; prompt: string; negativePrompt: string; enabled: boolean;

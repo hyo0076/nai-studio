@@ -59,6 +59,7 @@ export const addPresetPackSchema = z.object({ projectId: makeName(), packId: mak
 export const checkpointSchema = z.object({ label: z.string().trim().max(160).optional() }).strict();
 export const rollbackProjectSchema = z.object({ snapshotId: makeName(), presetKey: makeEmotionKey().optional(), restoreImageSelections: z.boolean().optional() }).strict();
 export const rollbackFolderSchema = z.object({ mode: z.enum(['last-ai', 'batch']), batchId: makeName().optional(), restoreImageSelections: z.boolean().optional() }).strict();
+export const inpaintOutputModeSchema = z.enum(['full', 'cutout_transparent', 'cutout_white']);
 export const presetInpaintSchema = z.object({
   enabled: z.boolean(),
   sourceMode: z.enum(['preset', 'asset']).default('preset'),
@@ -66,6 +67,8 @@ export const presetInpaintSchema = z.object({
   maskId: makeName().nullable().optional(),
   strength: z.number().min(0.01).max(1).default(0.7),
   preserveOutside: z.boolean().default(true),
+  outputMode: inpaintOutputModeSchema.default('full'),
+  keepFullInHistory: z.boolean().default(true),
 }).strict();
 export const batchInpaintSchema = z.object({
   presetIds: z.array(makeName()).min(1).max(1000),
@@ -75,6 +78,8 @@ export const batchInpaintSchema = z.object({
   maskId: makeName().nullable().optional(),
   strength: z.number().min(0.01).max(1).optional(),
   preserveOutside: z.boolean().optional(),
+  outputMode: inpaintOutputModeSchema.optional(),
+  keepFullInHistory: z.boolean().optional(),
 }).strict();
 export const maskSaveSchema = z.object({
   name: makeName(),
