@@ -147,16 +147,16 @@ export function InpaintBatchDialog({
               className={`inpaint-mode-card ${sourceMode === 'asset' ? 'active' : ''}`}
               onClick={() => setSourceMode('asset')}
             >
-              <strong>공통 원본 1장 공유 (A+B 변주 30장)</strong>
-              <span>원본 그림 1장과 마스크를 선택한 {targetPresets.length}개 프리셋에 연결해요. 생성 후 다시 뽑아도 항상 원본에서 깔끔하게 재생성돼요.</span>
+              <strong>원본 이미지 + 마스크 연결</strong>
+              <span>원본 이미지 1장과 마스크를 선택한 프리셋에 연결해요.</span>
             </button>
             <button
               type="button"
               className={`inpaint-mode-card ${sourceMode === 'preset' ? 'active' : ''}`}
               onClick={() => setSourceMode('preset')}
             >
-              <strong>각 프리셋 현재 이미지 유지 + 마스크만 붙이기</strong>
-              <span>프리셋마다 그림(B 쪽 등)이 달라도 각 프리셋의 현재 이미지를 베이스로 마스크 영역만 수정해요. (현재 이미지 있음 {presetsWithOwnImage}/{targetPresets.length})</span>
+              <strong>이미지에 마스크 프리셋 적용하기</strong>
+              <span>각 프리셋의 현재 이미지를 유지한 채 마스크만 적용해요. (이미지 있음 {presetsWithOwnImage}/{targetPresets.length})</span>
             </button>
           </div>
 
