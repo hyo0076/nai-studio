@@ -5,6 +5,72 @@ import { api } from './api';
 import { Button, Dialog, ErrorNotice, Field, useTask } from './components';
 
 type MaskTool = 'brush' | 'eraser' | 'rect';
+const MASK_GRID = 8;
+
+function distSqToSegment(px: number, py: number, x1: number, y1: number, x2: number, y2: number): number {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq === 0) {
+    const ox = px - x1;
+    const oy = py - y1;
+    return ox * ox + oy * oy;
+  }
+  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
+  const projX = x1 + t * dx;
+  const projY = y1 + t * dy;
+  const ox = px - projX;
+  const oy = py - projY;
+  return ox * ox + oy * oy;
+}
+
+function snapCanvasToGrid(mc: HTMLCanvasElement) {
+  const ctx = mc.getContext('2d')!;
+  const w = mc.width;
+  const h = mc.height;
+  const img = ctx.getImageData(0, 0, w, h);
+  const d = img.data;
+  for (let by = 0; by < h; by += MASK_GRID) {
+    const yEnd = Math.min(by + MASK_GRID, h);
+    for (let bx = 0; bx < w; bx += MASK_GRID) {
+      const xEnd = Math.min(bx + MASK_GRID, w);
+      let any = false;
+      for (let y = by; y < yEnd && !any; y++) {
+        for (let x = bx; x < xEnd; x++) {
+          const p = (y * w + x) * 4;
+          if (d[p]! >= 128 && d[p + 3]! >= 128) {
+            any = true;
+            break;
+          }
+        }
+      }
+      const val = any ? 255 : 0;
+      for (let y = by; y < yEnd; y++) {
+        for (let x = bx; x < xEnd; x++) {
+          const p = (y * w + x) * 4;
+          d[p] = val;
+          d[p + 1] = val;
+          d[p + 2] = val;
+          d[p + 3] = 255;
+        }
+      }
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+function snapRectToGrid(
+  s: { x: number; y: number },
+  pt: { x: number; y: number },
+  w: number,
+  h: number,
+) {
+  const x0 = Math.max(0, Math.floor(Math.min(s.x, pt.x) / MASK_GRID) * MASK_GRID);
+  const y0 = Math.max(0, Math.floor(Math.min(s.y, pt.y) / MASK_GRID) * MASK_GRID);
+  const x1 = Math.min(w, Math.ceil(Math.max(s.x, pt.x) / MASK_GRID) * MASK_GRID);
+  const y1 = Math.min(h, Math.ceil(Math.max(s.y, pt.y) / MASK_GRID) * MASK_GRID);
+  return { x: x0, y: y0, w: Math.max(0, x1 - x0), h: Math.max(0, y1 - y0) };
+}
 
 export function InpaintMaskEditor({
   baseImageUrl,
@@ -41,11 +107,13 @@ export function InpaintMaskEditor({
 
   const displayRef = useRef<HTMLCanvasElement>(null);
   const maskCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const bgImgRef = useRef<HTMLImageElement | null>(null);
   const undoStackRef = useRef<ImageData[]>([]);
   const drawingRef = useRef(false);
   const lastPtRef = useRef<{ x: number; y: number } | null>(null);
   const rectStartRef = useRef<{ x: number; y: number } | null>(null);
+  const rectCurrentRef = useRef<{ x: number; y: number; w: number; h: number } | null>(null);
 
   const ensureMaskCanvas = (w: number, h: number) => {
     let mc = maskCanvasRef.current;
@@ -63,7 +131,9 @@ export function InpaintMaskEditor({
       if (prev) {
         const img = new Image();
         img.onload = () => {
+          ctx.imageSmoothingEnabled = false;
           ctx.drawImage(img, 0, 0, w, h);
+          snapCanvasToGrid(mc!);
           renderComposite();
         };
         img.src = prev;
@@ -113,9 +183,15 @@ export function InpaintMaskEditor({
         o[i + 3] = 148;
       }
     }
-    const tmp = document.createElement('canvas');
-    tmp.width = w;
-    tmp.height = h;
+    let tmp = overlayCanvasRef.current;
+    if (!tmp) {
+      tmp = document.createElement('canvas');
+      overlayCanvasRef.current = tmp;
+    }
+    if (tmp.width !== w || tmp.height !== h) {
+      tmp.width = w;
+      tmp.height = h;
+    }
     tmp.getContext('2d')!.putImageData(overlay, 0, 0);
     ctx.drawImage(tmp, 0, 0);
 
@@ -161,6 +237,7 @@ export function InpaintMaskEditor({
       ctx.fillStyle = '#000000';
       ctx.fillRect(0, 0, mc.width, mc.height);
       ctx.drawImage(img, 0, 0, mc.width, mc.height);
+      snapCanvasToGrid(mc);
       renderComposite();
     };
     img.src = url;
@@ -190,6 +267,7 @@ export function InpaintMaskEditor({
             mctx.fillStyle = '#000000';
             mctx.fillRect(0, 0, nextW, nextH);
             mctx.drawImage(mImg, 0, 0, nextW, nextH);
+            snapCanvasToGrid(resized);
             renderComposite();
           };
           mImg.src = initialMask.url;
@@ -231,20 +309,40 @@ export function InpaintMaskEditor({
     const mc = maskCanvasRef.current;
     if (!mc) return;
     const ctx = mc.getContext('2d')!;
-    ctx.save();
-    ctx.strokeStyle = erase ? '#000000' : '#ffffff';
+    // Quantize directly onto NovelAI's 8×8 latent grid so the canvas matches what NAI receives
+    // and never leaves partial 8×8 boundary cells (which cause an olive-green border halo).
+    const radius = Math.max(MASK_GRID / 2, brushSize / 2);
+    const rSq = radius * radius;
+    const maxGridX = Math.max(0, Math.ceil(mc.width / MASK_GRID) - 1);
+    const maxGridY = Math.max(0, Math.ceil(mc.height / MASK_GRID) - 1);
+    const minCellX = Math.max(0, Math.floor((Math.min(from.x, to.x) - radius) / MASK_GRID));
+    const maxCellX = Math.min(maxGridX, Math.floor((Math.max(from.x, to.x) + radius) / MASK_GRID));
+    const minCellY = Math.max(0, Math.floor((Math.min(from.y, to.y) - radius) / MASK_GRID));
+    const maxCellY = Math.min(maxGridY, Math.floor((Math.max(from.y, to.y) + radius) / MASK_GRID));
     ctx.fillStyle = erase ? '#000000' : '#ffffff';
-    ctx.lineWidth = brushSize;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    ctx.beginPath();
-    ctx.moveTo(from.x, from.y);
-    ctx.lineTo(to.x, to.y);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.arc(to.x, to.y, brushSize / 2, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
+    let painted = false;
+    for (let cy = minCellY; cy <= maxCellY; cy++) {
+      const py = cy * MASK_GRID + MASK_GRID / 2;
+      const cellH = Math.min(MASK_GRID, mc.height - cy * MASK_GRID);
+      for (let cx = minCellX; cx <= maxCellX; cx++) {
+        const px = cx * MASK_GRID + MASK_GRID / 2;
+        if (distSqToSegment(px, py, from.x, from.y, to.x, to.y) <= rSq) {
+          const cellW = Math.min(MASK_GRID, mc.width - cx * MASK_GRID);
+          ctx.fillRect(cx * MASK_GRID, cy * MASK_GRID, cellW, cellH);
+          painted = true;
+        }
+      }
+    }
+    if (!painted) {
+      const cx = Math.max(0, Math.min(maxGridX, Math.floor(to.x / MASK_GRID)));
+      const cy = Math.max(0, Math.min(maxGridY, Math.floor(to.y / MASK_GRID)));
+      ctx.fillRect(
+        cx * MASK_GRID,
+        cy * MASK_GRID,
+        Math.min(MASK_GRID, mc.width - cx * MASK_GRID),
+        Math.min(MASK_GRID, mc.height - cy * MASK_GRID),
+      );
+    }
   };
 
   const handlePointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
@@ -254,7 +352,9 @@ export function InpaintMaskEditor({
     pushUndo();
     if (tool === 'rect') {
       rectStartRef.current = pt;
-      const r = { x: pt.x, y: pt.y, w: 0, h: 0 };
+      const mc = maskCanvasRef.current;
+      const r = snapRectToGrid(pt, pt, mc?.width ?? dims.w, mc?.height ?? dims.h);
+      rectCurrentRef.current = r;
       setRectPreview(r);
       renderComposite(r);
     } else {
@@ -270,12 +370,9 @@ export function InpaintMaskEditor({
     if (!drawingRef.current) return;
     if (tool === 'rect' && rectStartRef.current) {
       const s = rectStartRef.current;
-      const r = {
-        x: Math.min(s.x, pt.x),
-        y: Math.min(s.y, pt.y),
-        w: Math.abs(pt.x - s.x),
-        h: Math.abs(pt.y - s.y),
-      };
+      const mc = maskCanvasRef.current;
+      const r = snapRectToGrid(s, pt, mc?.width ?? dims.w, mc?.height ?? dims.h);
+      rectCurrentRef.current = r;
       setRectPreview(r);
       renderComposite(r);
     } else if (lastPtRef.current) {
@@ -288,10 +385,12 @@ export function InpaintMaskEditor({
   const handlePointerUp = () => {
     if (!drawingRef.current) return;
     drawingRef.current = false;
-    if (tool === 'rect' && rectPreview && maskCanvasRef.current) {
+    const activeRect = rectCurrentRef.current;
+    if (tool === 'rect' && activeRect && maskCanvasRef.current) {
       const ctx = maskCanvasRef.current.getContext('2d')!;
       ctx.fillStyle = '#ffffff';
-      ctx.fillRect(rectPreview.x, rectPreview.y, rectPreview.w, rectPreview.h);
+      ctx.fillRect(activeRect.x, activeRect.y, activeRect.w, activeRect.h);
+      rectCurrentRef.current = null;
       setRectPreview(null);
       rectStartRef.current = null;
       renderComposite(null);
@@ -328,6 +427,7 @@ export function InpaintMaskEditor({
     ctx.scale(-1, 1);
     ctx.drawImage(tmp, 0, 0);
     ctx.restore();
+    snapCanvasToGrid(mc);
     renderComposite();
   };
 
@@ -344,6 +444,7 @@ export function InpaintMaskEditor({
   const exportBase64 = () => {
     const mc = maskCanvasRef.current;
     if (!mc) throw new Error('마스크 캔버스가 준비되지 않았어요.');
+    snapCanvasToGrid(mc);
     return mc.toDataURL('image/png');
   };
 
@@ -395,7 +496,7 @@ export function InpaintMaskEditor({
       onClose={onClose}
       footer={
         <>
-          <span className="muted mono">{dims.w} × {dims.h}</span>
+          <span className="muted mono">{dims.w} × {dims.h} · 8×8 격자 정렬</span>
           <Button disabled={task.busy} onClick={onClose}>취소</Button>
           {initialMask && (
             <Button busy={task.busy} onClick={() => saveMask(initialMask.id)}>
@@ -418,7 +519,7 @@ export function InpaintMaskEditor({
           {tool !== 'rect' && (
             <label className="mask-brush-slider">
               <span>크기 {brushSize}px</span>
-              <input type="range" min={12} max={220} step={4} value={brushSize} onChange={e => setBrushSize(Number(e.target.value))} />
+              <input type="range" min={8} max={240} step={8} value={brushSize} onChange={e => setBrushSize(Number(e.target.value))} />
             </label>
           )}
           <div className="button-row">

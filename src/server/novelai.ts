@@ -314,21 +314,66 @@ async function prepareInpaintImage(data: Buffer, width: number, height: number, 
   }
 }
 
+export const INPAINT_MASK_GRID = 8;
+
+/**
+ * Quantizes a 1-channel grayscale mask (0..255) onto NovelAI's 8×8 latent grid
+ * and outputs a 4-channel RGBA opaque buffer ((0,0,0,255) or (255,255,255,255)).
+ *
+ * NovelAI handles inpainting masks at 1/8 latent resolution; any 8×8 cell that is
+ * only partially painted causes an olive-green halo artifact along the mask border.
+ * Filling the full 8×8 cell whenever any pixel inside it is >= 128 guarantees zero
+ * partial boundary cells (matching NovelAI's official web 8×8 chunk quantization).
+ */
+export function snapMaskToGrid(
+  gray: Uint8Array,
+  width: number,
+  height: number,
+  grid = INPAINT_MASK_GRID,
+): { rgba: Buffer; hasWhite: boolean } {
+  const rgba = Buffer.alloc(width * height * 4);
+  let hasWhite = false;
+  for (let by = 0; by < height; by += grid) {
+    const yEnd = Math.min(by + grid, height);
+    for (let bx = 0; bx < width; bx += grid) {
+      const xEnd = Math.min(bx + grid, width);
+      let cellWhite = false;
+      for (let y = by; y < yEnd && !cellWhite; y++) {
+        const rowOffset = y * width;
+        for (let x = bx; x < xEnd; x++) {
+          if (gray[rowOffset + x]! >= 128) {
+            cellWhite = true;
+            break;
+          }
+        }
+      }
+      if (cellWhite) hasWhite = true;
+      const val = cellWhite ? 255 : 0;
+      for (let y = by; y < yEnd; y++) {
+        let p = (y * width + bx) * 4;
+        for (let x = bx; x < xEnd; x++) {
+          rgba[p++] = val;
+          rgba[p++] = val;
+          rgba[p++] = val;
+          rgba[p++] = 255;
+        }
+      }
+    }
+  }
+  return { rgba, hasWhite };
+}
+
 async function prepareInpaintMask(data: Buffer, width: number, height: number): Promise<string> {
   try {
     const raw = await sharp(data, { limitInputPixels: 40_000_000, animated: false })
+      .flatten({ background: '#000000' })
       .resize(width, height, { fit: 'fill', kernel: 'nearest' })
       .grayscale()
-      .threshold(128)
       .raw()
       .toBuffer({ resolveWithObject: true });
-    let hasWhite = false;
-    for (let i = 0; i < raw.data.length; i++) {
-      if (raw.data[i]! >= 128) { hasWhite = true; break; }
-    }
+    const { rgba, hasWhite } = snapMaskToGrid(raw.data, raw.info.width, raw.info.height);
     if (!hasWhite) invalid('인페인트 마스크에 수정할 영역(흰색 영역)이 칠해져 있지 않습니다.');
-    const pngBuf = await sharp(raw.data, { raw: { width: raw.info.width, height: raw.info.height, channels: 1 } })
-      .toColourspace('srgb')
+    const pngBuf = await sharp(rgba, { raw: { width: raw.info.width, height: raw.info.height, channels: 4 } })
       .png()
       .toBuffer();
     return pngBuf.toString('base64');

@@ -10,7 +10,7 @@ import { BUILTIN_PRESET_CATALOG_MODULE_ID, getPresetPack } from './preset-catalo
 import { addPresetPackSchema, batchInpaintSchema, maskSaveSchema, maskUpdateSchema } from './validation.js';
 import { settingsSchema, projectCreateSchema, projectPatchSchema, presetSchema, batchSchema, uiBatchSchema, addReferencesFromAssetsSchema, manageReferencesSchema, exportSchema, agentPlanSchema, renamePresetsSchema, setPresetSeedSchema, updateStylePromptsSchema, folderStyleSchema, readModuleSchema, checkpointSchema, rollbackProjectSchema, rollbackFolderSchema, validateAgentTags, folderSchema, folderIdSchema, moveProjectsSchema } from './validation.js';
 import { BUILTIN_DANBOORU_OFFLINE_MODULE_ID, BUILTIN_E621_FURRY_MODULE_ID, BUILTIN_WORKFLOW_MODULE_ID } from './design-workflow.js';
-import { alignToInpaintSize, fetchSubscription, generateImage, NovelAIError, isFreeEligible, modelSupportsReferenceWithInpaint, modelSupportsTransparentInpaint } from './novelai.js';
+import { alignToInpaintSize, fetchSubscription, generateImage, NovelAIError, isFreeEligible, modelSupportsReferenceWithInpaint, modelSupportsTransparentInpaint, snapMaskToGrid } from './novelai.js';
 import { parseImport } from './imports.js';
 import { createExport } from './exports.js';
 import { compileCharacterTags, designSourceFingerprint, designStatus, IDENTITY_PARTS, promptContextFingerprint, sourceSheetHash } from './design.js';
@@ -1188,17 +1188,13 @@ export class Studio {
     const inputBuf = Buffer.from(clean, 'base64');
     if (!inputBuf.length || inputBuf.length > 32 * 1024 * 1024) throw new StudioError('마스크 이미지는 32MB 이하의 유효한 파일이어야 합니다.');
     const raw = await sharp(inputBuf, { limitInputPixels: 40_000_000, animated: false })
+      .flatten({ background: '#000000' })
       .grayscale()
-      .threshold(128)
       .raw()
       .toBuffer({ resolveWithObject: true });
-    let hasWhite = false;
-    for (let i = 0; i < raw.data.length; i++) {
-      if (raw.data[i]! >= 128) { hasWhite = true; break; }
-    }
+    const { rgba, hasWhite } = snapMaskToGrid(raw.data, raw.info.width, raw.info.height);
     if (!hasWhite) throw new StudioError('마스크에 수정할 영역을 최소 한 곳 이상 칠해 주세요.');
-    const buffer = await sharp(raw.data, { raw: { width: raw.info.width, height: raw.info.height, channels: 1 } })
-      .toColourspace('srgb')
+    const buffer = await sharp(rgba, { raw: { width: raw.info.width, height: raw.info.height, channels: 4 } })
       .png()
       .toBuffer();
     return { buffer, width: raw.info.width, height: raw.info.height };

@@ -6,7 +6,7 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import sharp from 'sharp';
 import { DEFAULT_SETTINGS, type Asset, type InpaintMask, type Settings } from '../src/shared/types.js';
-import { buildPayload, type GenerationInpaint } from '../src/server/novelai.js';
+import { buildPayload, snapMaskToGrid, type GenerationInpaint } from '../src/server/novelai.js';
 import { Store } from '../src/server/store.js';
 import { Studio } from '../src/server/studio.js';
 import { createApp } from '../src/server/index.js';
@@ -271,6 +271,118 @@ test('Shared mask library supports Scenario 1 (shared base+mask batch), Scenario
     assert.equal(studio.project(char1.id).presets[0]!.inpaint?.enabled, false);
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
+    await studio.close();
+    store.close();
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+async function assertMaskIs8x8AlignedRgba(pngBuf: Buffer, expectedW: number, expectedH: number) {
+  const meta = await sharp(pngBuf).metadata();
+  assert.equal(meta.width, expectedW);
+  assert.equal(meta.height, expectedH);
+  assert.equal(meta.channels, 4, 'Normalized NAI inpaint mask must be 4-channel RGBA PNG');
+  const raw = await sharp(pngBuf).raw().toBuffer({ resolveWithObject: true });
+  const d = raw.data;
+  let partialCells = 0;
+  let whiteCells = 0;
+  for (let by = 0; by < expectedH; by += 8) {
+    for (let bx = 0; bx < expectedW; bx += 8) {
+      let hasW = false;
+      let hasB = false;
+      for (let y = by; y < Math.min(by + 8, expectedH); y++) {
+        for (let x = bx; x < Math.min(bx + 8, expectedW); x++) {
+          const p = (y * expectedW + x) * 4;
+          const r = d[p]!;
+          const g = d[p + 1]!;
+          const b = d[p + 2]!;
+          const a = d[p + 3]!;
+          assert.equal(r, g);
+          assert.equal(r, b);
+          assert.equal(a, 255, 'Mask PNG must be fully opaque');
+          assert.ok(r === 0 || r === 255, `Mask pixel must be 0 or 255, got ${r}`);
+          if (r === 255) hasW = true;
+          else hasB = true;
+        }
+      }
+      if (hasW && hasB) partialCells++;
+      if (hasW && !hasB) whiteCells++;
+    }
+  }
+  assert.equal(partialCells, 0, 'Mask must have 0 partially-filled 8x8 cells (prevents NAI olive-green border halo)');
+  assert.ok(whiteCells > 0, 'Mask must contain at least one white 8x8 cell');
+  return raw.data;
+}
+
+test('Inpaint masks are quantized to 8x8 latent grid blocks in buildPayload (with and without resize) and POST /api/masks', async () => {
+  // Construct a smooth non-8px-aligned circle mask (guarantees many partial 8x8 boundary cells)
+  const w = 128;
+  const h = 128;
+  const circleGray = Buffer.alloc(w * h);
+  const cx = 63.3;
+  const cy = 62.7;
+  const radius = 29.4;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const dist = Math.hypot(x - cx, y - cy);
+      circleGray[y * w + x] = dist <= radius ? 255 : 0;
+    }
+  }
+  const smoothCirclePng = await sharp(circleGray, { raw: { width: w, height: h, channels: 1 } }).toColourspace('srgb').png().toBuffer();
+
+  // Direct unit check on snapMaskToGrid
+  const snapped = snapMaskToGrid(circleGray, w, h, 8);
+  assert.equal(snapped.hasWhite, true);
+  // Every original white pixel must remain white in the 8x8 quantized superset
+  for (let i = 0; i < circleGray.length; i++) {
+    if (circleGray[i]! >= 128) {
+      assert.equal(snapped.rgba[i * 4], 255, 'Snapped mask must cover every original white pixel');
+    }
+  }
+
+  // 1. buildPayload at same size (128x128)
+  const baseImg128 = await makeRgbaImage(128, 128, 1);
+  const payload128 = await buildPayload({
+    settings: { ...DEFAULT_SETTINGS, model: 'v5-full', width: 128, height: 128, steps: 20 },
+    prompt: '1girl, winking',
+    negativePrompt: 'lowres',
+    seed: 123,
+    references: [],
+    inpaint: { image: baseImg128, mask: smoothCirclePng, strength: 0.7, addOriginalImage: true },
+  });
+  const sentMask128 = Buffer.from(payload128.parameters.mask as string, 'base64');
+  const sentRgba128 = await assertMaskIs8x8AlignedRgba(sentMask128, 128, 128);
+  for (let i = 0; i < circleGray.length; i++) {
+    if (circleGray[i]! >= 128) {
+      assert.equal(sentRgba128[i * 4], 255, 'buildPayload mask must cover original white pixels');
+    }
+  }
+
+  // 2. buildPayload with cross-aspect resize (128x128 mask -> 192x256 target)
+  const baseImg256 = await makeRgbaImage(192, 256, 1);
+  const payloadResized = await buildPayload({
+    settings: { ...DEFAULT_SETTINGS, model: 'v5-full', width: 192, height: 256, steps: 20 },
+    prompt: '1girl, smiling',
+    negativePrompt: 'lowres',
+    seed: 456,
+    references: [],
+    inpaint: { image: baseImg256, mask: smoothCirclePng, strength: 0.7, addOriginalImage: true },
+  });
+  const sentMaskResized = Buffer.from(payloadResized.parameters.mask as string, 'base64');
+  await assertMaskIs8x8AlignedRgba(sentMaskResized, 192, 256);
+
+  // 3. Studio.createMask saves 8x8-aligned 4-channel RGBA PNG on disk
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'nai-inpaint-grid-'));
+  const store = new Store(dir);
+  const studio = new Studio(store);
+  try {
+    const saved = await studio.createMask({
+      name: '원형_자동정렬_테스트',
+      pngBase64: `data:image/png;base64,${smoothCirclePng.toString('base64')}`,
+    });
+    const diskBuf = await sharp(studio.maskPath(saved.id)).toBuffer();
+    await assertMaskIs8x8AlignedRgba(diskBuf, 128, 128);
+  } finally {
     await studio.close();
     store.close();
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
