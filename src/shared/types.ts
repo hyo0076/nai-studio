@@ -132,6 +132,7 @@ export interface LlmProfile {
   baseUrl: string;
   model: string;
   keyHint: string;
+  copilotIntegrationId?: string;
   vertexAuthMode?: VertexAuthMode;
   vertexProjectId?: string;
   vertexLocation?: string;

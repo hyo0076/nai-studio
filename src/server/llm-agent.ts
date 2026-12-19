@@ -45,12 +45,15 @@ export function validateServiceAccountJsonText(raw: string): { client_email: str
   return { client_email, private_key, project_id, token_uri, private_key_id };
 }
 
+const copilotIntegrationIdSchema = z.string().max(256).regex(/^[\x20-\x7e]*$/, 'Copilot Integration ID는 줄바꿈 없는 ASCII 문자열이어야 합니다.').transform(value => value.trim());
+
 export const llmProfileCreateSchema = z.object({
   name: z.string().trim().min(1).max(120),
   provider: z.enum(['openai-compatible', 'gemini', 'vertex', 'anthropic']),
   baseUrl: z.string().trim().max(500).default(''),
   model: z.string().trim().min(1).max(200),
   apiKey: z.string().max(16384).default(''),
+  copilotIntegrationId: copilotIntegrationIdSchema.optional(),
   vertexAuthMode: vertexAuthModeSchema.optional(),
   vertexProjectId: z.string().trim().max(160).optional(),
   vertexLocation: z.string().trim().max(64).optional(),
@@ -94,6 +97,7 @@ export const llmProfilePatchSchema = z.object({
   baseUrl: z.string().trim().max(500).optional(),
   model: z.string().trim().min(1).max(200).optional(),
   apiKey: z.string().max(16384).optional(),
+  copilotIntegrationId: copilotIntegrationIdSchema.optional(),
   vertexAuthMode: vertexAuthModeSchema.optional(),
   vertexProjectId: z.string().trim().max(160).optional(),
   vertexLocation: z.string().trim().max(64).optional(),
@@ -161,6 +165,7 @@ export const llmRunUndoSchema = z.object({
 }).strict();
 
 interface TurnTuningOptions {
+  copilotIntegrationId?: string;
   vertexAuthMode?: VertexAuthMode;
   vertexProjectId?: string;
   vertexLocation?: string;
@@ -641,6 +646,8 @@ async function callProviderTurn(
 
   if (provider === 'openai-compatible') {
     const endpoint = root.endsWith('/chat/completions') ? root : `${root}/chat/completions`;
+    const integrationHeaders: Record<string, string> = tuning.copilotIntegrationId
+      ? { 'Copilot-Integration-Id': tuning.copilotIntegrationId } : {};
     const baseBody: Record<string, unknown> = {
       model,
       messages: [{ role: 'system', content: systemPrompt }, ...messages],
@@ -666,6 +673,7 @@ async function callProviderTurn(
         headers: {
           'Content-Type': 'application/json',
           ...(useStreaming ? { Accept: 'text/event-stream, application/json' } : {}),
+          ...integrationHeaders,
           ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
         },
         body: JSON.stringify(body),
@@ -697,6 +705,7 @@ async function callProviderTurn(
           headers: {
             'Content-Type': 'application/json',
             Accept: 'text/event-stream, application/json',
+            ...integrationHeaders,
             ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
           },
           body: JSON.stringify(body),
@@ -1356,6 +1365,7 @@ async function callProviderTurn(
 
 function extractTuning(profile: LlmProfile): TurnTuningOptions {
   return {
+    copilotIntegrationId: profile.copilotIntegrationId,
     vertexAuthMode: profile.vertexAuthMode,
     vertexProjectId: profile.vertexProjectId,
     vertexLocation: profile.vertexLocation,

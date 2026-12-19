@@ -330,7 +330,7 @@ export class Store {
     const stored = JSON.parse(row.value) as StoredLlmProfile;
     return stored.encryptedApiKey ? this.decrypt(stored.encryptedApiKey) : '';
   }
-  addLlmProfile(input: { name: string; provider: LlmProviderKind; baseUrl: string; model: string; apiKey: string; vertexAuthMode?: VertexAuthMode; vertexProjectId?: string; vertexLocation?: string; maxTurns?: number; serviceTier?: LlmServiceTier; temperature?: number | null; topP?: number | null; maxTokens?: number | null; frequencyPenalty?: number | null; presencePenalty?: number | null; reasoningEffort?: LlmReasoningEffort; geminiSafetyThreshold?: GeminiSafetyThreshold; streaming?: boolean; isDefault?: boolean }): LlmProfile {
+  addLlmProfile(input: { name: string; provider: LlmProviderKind; baseUrl: string; model: string; apiKey: string; copilotIntegrationId?: string; vertexAuthMode?: VertexAuthMode; vertexProjectId?: string; vertexLocation?: string; maxTurns?: number; serviceTier?: LlmServiceTier; temperature?: number | null; topP?: number | null; maxTokens?: number | null; frequencyPenalty?: number | null; presencePenalty?: number | null; reasoningEffort?: LlmReasoningEffort; geminiSafetyThreshold?: GeminiSafetyThreshold; streaming?: boolean; isDefault?: boolean }): LlmProfile {
     const existing = this.listLlmProfiles();
     const isDefault = input.isDefault === true || existing.length === 0;
     const ts = now();
@@ -352,6 +352,7 @@ export class Store {
       baseUrl: (input.baseUrl.trim() || (input.provider === 'vertex' ? 'https://aiplatform.googleapis.com/v1' : '')).replace(/\/+$/, ''),
       model: input.model.trim(),
       keyHint: makeLlmKeyHint(key),
+      ...(input.copilotIntegrationId ? { copilotIntegrationId: input.copilotIntegrationId.trim() } : {}),
       ...(vertexAuthMode ? { vertexAuthMode } : {}),
       ...(vertexProjectId ? { vertexProjectId } : {}),
       ...(vertexLocation ? { vertexLocation } : {}),
@@ -382,7 +383,7 @@ export class Store {
     const { encryptedApiKey: _, ...pub } = profile;
     return pub;
   }
-  updateLlmProfile(profileId: string, patch: { name?: string; provider?: LlmProviderKind; baseUrl?: string; model?: string; apiKey?: string; vertexAuthMode?: VertexAuthMode; vertexProjectId?: string; vertexLocation?: string; maxTurns?: number; serviceTier?: LlmServiceTier; temperature?: number | null; topP?: number | null; maxTokens?: number | null; frequencyPenalty?: number | null; presencePenalty?: number | null; reasoningEffort?: LlmReasoningEffort; geminiSafetyThreshold?: GeminiSafetyThreshold; streaming?: boolean; isDefault?: boolean }): LlmProfile {
+  updateLlmProfile(profileId: string, patch: { name?: string; provider?: LlmProviderKind; baseUrl?: string; model?: string; apiKey?: string; copilotIntegrationId?: string; vertexAuthMode?: VertexAuthMode; vertexProjectId?: string; vertexLocation?: string; maxTurns?: number; serviceTier?: LlmServiceTier; temperature?: number | null; topP?: number | null; maxTokens?: number | null; frequencyPenalty?: number | null; presencePenalty?: number | null; reasoningEffort?: LlmReasoningEffort; geminiSafetyThreshold?: GeminiSafetyThreshold; streaming?: boolean; isDefault?: boolean }): LlmProfile {
     const row = this.db.prepare('SELECT value FROM llm_profiles WHERE id=?').get(profileId) as { value: string } | undefined;
     if (!row) throw new Error('AI API 프로필을 찾을 수 없습니다.');
     const cur = JSON.parse(row.value) as StoredLlmProfile;
@@ -398,6 +399,7 @@ export class Store {
       ...(patch.provider !== undefined ? { provider: patch.provider } : {}),
       ...(patch.baseUrl !== undefined ? { baseUrl: (patch.baseUrl.trim() || (nextProvider === 'vertex' ? 'https://aiplatform.googleapis.com/v1' : cur.baseUrl)).replace(/\/+$/, '') } : {}),
       ...(patch.model !== undefined ? { model: patch.model.trim() } : {}),
+      ...(patch.copilotIntegrationId !== undefined ? { copilotIntegrationId: patch.copilotIntegrationId.trim() } : {}),
       ...(patch.vertexAuthMode !== undefined ? { vertexAuthMode: patch.vertexAuthMode } : {}),
       ...(nextProvider === 'vertex' ? { vertexProjectId: nextVertexProjectId, vertexLocation: (patch.vertexLocation !== undefined ? patch.vertexLocation.trim() : cur.vertexLocation) || 'global' } : {}),
       ...(patch.maxTurns !== undefined ? { maxTurns: Math.min(20, Math.max(1, Math.round(patch.maxTurns))) } : {}),
