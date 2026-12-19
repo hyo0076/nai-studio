@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Bot, Check, CheckCircle2, ChevronDown, ChevronUp, FolderKanban, LoaderCircle, MessageSquare, OctagonX, Play, Plus, RotateCcw, Send, Settings2, ShieldCheck, Sparkles, Trash2, Undo2, Wrench, X, XCircle } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Bot, Check, CheckCircle2, ChevronDown, ChevronUp, FolderKanban, LoaderCircle, MessageSquare, OctagonX, Play, Plus, RotateCcw, Send, Settings2, SlidersHorizontal, Sparkles, Trash2, Undo2, Wrench, X, XCircle } from 'lucide-react';
 import type { LlmProfile, LlmReasoningEffort, LlmRunState, LlmServiceTier, Project, StudioState } from '../shared/types';
 import { api, errorMessage } from './api';
 import { Button, Dialog, EmptyState, ErrorNotice, Field, IconButton, Toggle, useTask } from './components';
 import { REASONING_EFFORT_OPTIONS, SERVICE_TIER_OPTIONS, TEMPERATURE_PRESETS } from './LlmSettingsPanel';
 import { RisuPresetPanel } from './RisuPresetPanel';
+
+type AgentDrawer = null | 'tuning' | 'risu' | 'topPrompt';
 
 const CHAT_QUICK_PROMPTS = [
   {
@@ -59,9 +61,8 @@ export function AgentDialog({
   const [temperature, setTemperature] = useState<number | null>(null);
   const [reasoningEffort, setReasoningEffort] = useState<LlmReasoningEffort>('default');
   const [streaming, setStreaming] = useState(true);
-  const [topPromptOpen, setTopPromptOpen] = useState(false);
-  const [risuPanelOpen, setRisuPanelOpen] = useState(false);
-  const [tuningOpen, setTuningOpen] = useState(false);
+  const [activeDrawer, setActiveDrawer] = useState<AgentDrawer>(null);
+  const [stepsOpen, setStepsOpen] = useState(false);
   const [activeRisuInfo, setActiveRisuInfo] = useState<{ name: string; builtin?: boolean } | null>(null);
   const [topPromptDraft, setTopPromptDraft] = useState(() => state.settings.agentSystemPrompt ?? '');
   const [topPromptSaved, setTopPromptSaved] = useState(false);
@@ -71,9 +72,12 @@ export function AgentDialog({
   const prevStatusRef = useRef<string | null>(null);
   const chatScrollRef = useRef<HTMLDivElement>(null);
 
-  const enabledModules = useMemo(() => (state.modules ?? []).filter(m => m.enabled), [state.modules]);
-
   useEffect(() => { setTopPromptDraft(state.settings.agentSystemPrompt ?? ''); }, [state.settings.agentSystemPrompt]);
+  useEffect(() => { setStepsOpen(false); }, [activeRun?.id]);
+
+  const toggleDrawer = (drawer: Exclude<AgentDrawer, null>) => {
+    setActiveDrawer(prev => prev === drawer ? null : drawer);
+  };
 
   const applyProfileTuning = (prof?: LlmProfile) => {
     if (!prof) return;
@@ -156,7 +160,7 @@ export function AgentDialog({
     if (chatScrollRef.current) {
       chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
     }
-  }, [activeRun?.messages?.length, activeRun?.steps.length]);
+  }, [activeRun?.messages?.length, activeRun?.status]);
 
   const isRunning = activeRun?.status === 'running';
   const remainingCount = activeRun ? Math.max(0, activeRun.totalProjects - activeRun.completedProjects) : 0;
@@ -186,6 +190,7 @@ export function AgentDialog({
         });
       }
       setChatInput('');
+      setActiveDrawer(null);
       prevStatusRef.current = next.status;
       setActiveRun(next);
       setRecentRuns(prev => [next, ...prev.filter(r => r.id !== next.id)].slice(0, 15));
@@ -207,6 +212,7 @@ export function AgentDialog({
         reasoningEffort,
         streaming,
       });
+      setActiveDrawer(null);
       prevStatusRef.current = started.status;
       setActiveRun(started);
       setRecentRuns(prev => [started, ...prev.filter(r => r.id !== started.id)].slice(0, 15));
@@ -246,24 +252,12 @@ export function AgentDialog({
     });
   };
 
-  const clearFinishedRuns = async () => {
-    await task.run(async () => {
-      await api('/api/llm/runs', 'DELETE');
-      setRecentRuns(prev => {
-        const runningOnly = prev.filter(r => r.status === 'running');
-        if (activeRun && activeRun.status !== 'running') {
-          setActiveRun(runningOnly[0] ?? null);
-        }
-        return runningOnly;
-      });
-    });
-  };
-
   const startNewChat = () => {
     if (isRunning) return;
     setMode('chat');
     setActiveRun(null);
     setChatInput('');
+    setStepsOpen(false);
   };
 
   const undoChat = async (messageIndex?: number) => {
@@ -302,6 +296,88 @@ export function AgentDialog({
   const tierLabel = SERVICE_TIER_OPTIONS.find(([v]) => v === serviceTier)?.[1] ?? '기본';
   const effortLabel = REASONING_EFFORT_OPTIONS.find(([v]) => v === reasoningEffort)?.[1] ?? '기본';
   const tempLabel = TEMPERATURE_PRESETS.find(([v]) => v === temperature)?.[1] ?? (temperature != null ? String(temperature) : '기본');
+  const tuningSummary = `${tierLabel} · ${effortLabel} · ${tempLabel} · ${streaming ? '스트리밍' : '일반'}`;
+  const hasTopPrompt = Boolean(state.settings.agentSystemPrompt?.trim());
+
+  const renderCollapsibleRunBar = (run: LlmRunState, isFolder: boolean) => {
+    const toolCount = run.steps.filter(s => s.kind === 'tool_call').length;
+    const statusText = run.status === 'running'
+      ? (run.liveStatus || (isFolder ? '작업 진행 중…' : '응답 생성 중…'))
+      : run.status === 'completed'
+        ? (isFolder ? '설계 완료' : '응답 완료')
+        : run.status === 'cancelled'
+          ? '중단됨'
+          : run.status === 'interrupted'
+            ? '절전·재시작으로 중단됨'
+            : '오류 발생';
+    return (
+      <div className={`agent-run-collapse status-${run.status}`} aria-live="polite">
+        <button
+          type="button"
+          className="agent-run-toggle"
+          aria-expanded={stepsOpen}
+          onClick={() => setStepsOpen(v => !v)}
+        >
+          <span className="agent-run-toggle-left">
+            {run.status === 'running'
+              ? <LoaderCircle size={13} className="spin" />
+              : run.status === 'completed'
+                ? <CheckCircle2 size={13} />
+                : <XCircle size={13} />}
+            <strong>{statusText}</strong>
+            {isFolder && (
+              <span className="agent-run-meta">
+                ({run.completedProjects}/{run.totalProjects}명{run.failedProjects > 0 ? ` · 실패 ${run.failedProjects}` : ''})
+              </span>
+            )}
+            {toolCount > 0 && <span className="agent-run-meta">도구 {toolCount}회</span>}
+          </span>
+          <span className="agent-run-toggle-right">
+            {run.usage.totalTokens > 0 && (
+              <span className="agent-run-tokens">{run.usage.totalTokens.toLocaleString()} 토큰</span>
+            )}
+            {stepsOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+          </span>
+        </button>
+
+        {run.error && <p className="error-text agent-run-error">{run.error}</p>}
+
+        {stepsOpen && (
+          <div className="agent-run-details">
+            <div className="agent-usage">
+              <span>입력 {run.usage.inputTokens.toLocaleString()}</span>
+              <span>출력 {run.usage.outputTokens.toLocaleString()}</span>
+              <strong>합계 {run.usage.totalTokens.toLocaleString()} 토큰</strong>
+            </div>
+            {run.steps.length > 0 && (
+              <ol className="agent-steps">
+                {(isFolder ? run.steps : run.steps.slice(-30)).map((step, index) => (
+                  <li key={`${step.at}-${index}`} className={`agent-step kind-${step.kind}`}>
+                    <span className="agent-step-icon">
+                      {step.kind === 'tool_call' || step.kind === 'tool_result'
+                        ? <Wrench size={11} />
+                        : step.kind === 'error'
+                          ? <XCircle size={11} />
+                          : <Sparkles size={11} />}
+                    </span>
+                    {step.projectName && <span className="agent-step-proj">{step.projectName}</span>}
+                    {step.tool && <code>{step.tool}</code>}
+                    <span className="agent-step-text">{step.summary}</span>
+                  </li>
+                ))}
+              </ol>
+            )}
+            {isFolder && run.reply && (
+              <div className="agent-reply">
+                <strong>AI 결과 요약</strong>
+                <pre>{run.reply}</pre>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   return <Dialog
     className="agent-dialog agent-dialog-wide"
@@ -312,80 +388,96 @@ export function AgentDialog({
         <>
           {mode === 'chat' && activeRun.mode === 'chat' && chatMessages.length > 0 && (
             <Button variant="ghost" busy={task.busy} onClick={() => void undoChat()} title="마지막 질문·응답을 취소하고 직전 응답으로 되돌립니다">
-              <Undo2 size={15} />이전 응답으로 (Undo)
+              <Undo2 size={13} />이전 응답으로
             </Button>
           )}
           <Button variant="ghost" onClick={() => onOpenRollback(activeRun.mode === 'folder' ? 'folder' : 'character')}>
-            <RotateCcw size={15} />결과 롤백
+            <RotateCcw size={13} />결과 롤백
           </Button>
           <Button variant="ghost" busy={task.busy} onClick={() => void deleteRun(activeRun.id)}>
-            <Trash2 size={15} />이 기록 삭제
+            <Trash2 size={13} />기록 삭제
           </Button>
         </>
       )}
       {activeRun && activeRun.resumable && !isRunning && (
         <Button busy={task.busy} onClick={() => void resumeRun()}>
-          <Play size={15} />이어서 진행 (남은 {remainingCount}명)
+          <Play size={13} />이어서 진행 ({remainingCount}명)
         </Button>
       )}
       <Button onClick={onClose}>닫기</Button>
       {isRunning ? (
         <Button variant="danger" busy={task.busy} onClick={() => void cancelRun()}>
-          <OctagonX size={15} />즉시 중단
+          <OctagonX size={13} />즉시 중단
         </Button>
       ) : mode === 'folder' ? (
         <Button variant="primary" disabled={profiles.length === 0 || !selectedIds.length || !folderInstruction.trim()} busy={task.busy} onClick={() => void startFolderBatch()}>
-          <Play size={15} />선택 {selectedIds.length}명 일괄 실행
+          <Play size={13} />선택 {selectedIds.length}명 실행
         </Button>
       ) : (
         <Button variant="primary" disabled={profiles.length === 0 || !chatInput.trim()} busy={task.busy} onClick={() => void sendChat()}>
-          <Send size={15} />전송
+          <Send size={13} />전송
         </Button>
       )}
     </>}
   >
-    <ErrorNotice message={task.error} onDismiss={() => task.setError(null)} />
+    {task.error && (
+      <div className="agent-inline-error">
+        <ErrorNotice message={task.error} onDismiss={() => task.setError(null)} />
+      </div>
+    )}
 
     {loading ? (
-      <p className="muted">내장 AI API 설정을 불러오는 중…</p>
+      <div className="agent-loading"><p className="muted">내장 AI API 설정을 불러오는 중…</p></div>
     ) : profiles.length === 0 ? (
-      <EmptyState
-        icon={<Bot size={30} />}
-        title="먼저 내장 AI API를 등록해 주세요"
-        action={<Button variant="primary" onClick={onOpenLlmSettings}><Settings2 size={15} />설정 → 내장 AI API 열기</Button>}
-      >
-        OpenAI·OpenRouter·Gemini·Claude 또는 로컬 LLM API 키를 등록하면 스튜디오 안에서 바로 A to Z 대화형 에이전트를 쓸 수 있어요.
-      </EmptyState>
+      <div className="agent-loading">
+        <EmptyState
+          icon={<Bot size={30} />}
+          title="먼저 내장 AI API를 등록해 주세요"
+          action={<Button variant="primary" onClick={onOpenLlmSettings}><Settings2 size={15} />설정 → 내장 AI API 열기</Button>}
+        >
+          OpenAI·OpenRouter·Gemini·Claude 또는 로컬 LLM API 키를 등록하면 스튜디오 안에서 바로 A to Z 대화형 에이전트를 쓸 수 있어요.
+        </EmptyState>
+      </div>
     ) : (
       <div className="agent-workspace">
-        <aside className="agent-sidebar" aria-label="채팅방 및 실행 목록">
+        <aside className="agent-sidebar" aria-label="채팅방 목록">
           <Button variant="primary" className="agent-new-chat-btn" disabled={isRunning} onClick={startNewChat}>
-            <Plus size={15} />새 채팅
+            <Plus size={14} />새 채팅
           </Button>
           <div className="agent-session-list">
             {recentRuns.length === 0 ? (
-              <p className="agent-sidebar-empty">아직 대화 기록이 없어요.</p>
+              <p className="agent-sidebar-empty">대화 기록이 없어요.</p>
             ) : recentRuns.map(run => {
               const isSelected = activeRun?.id === run.id;
-              const statusText = run.status === 'running' ? '진행 중' : run.status === 'completed' ? '완료' : run.status === 'interrupted' ? '절전·중단' : run.status === 'cancelled' ? '중단됨' : '오류';
               const msgCount = run.mode === 'chat' ? (run.messages?.length ?? 1) : run.totalProjects;
+              const statusBadge = run.status === 'running'
+                ? '진행 중'
+                : run.status === 'failed'
+                  ? '오류'
+                  : run.status === 'interrupted' || run.status === 'cancelled'
+                    ? '중단'
+                    : null;
               return (
-                <div key={run.id} className={`agent-session-card ${isSelected ? 'active' : ''}`}>
+                <div key={run.id} className={`agent-session-item ${isSelected ? 'active' : ''}`}>
                   <button
                     type="button"
-                    className="agent-session-card-btn"
+                    className="agent-session-item-btn"
                     onClick={() => {
                       setActiveRun(run);
                       setMode(run.mode === 'folder' ? 'folder' : 'chat');
                     }}
                   >
-                    <span className="agent-session-card-title">
-                      {run.mode === 'chat' ? <MessageSquare size={13} /> : <FolderKanban size={13} />}
+                    <span className="agent-session-item-title">
+                      {run.status === 'running'
+                        ? <LoaderCircle size={13} className="spin" />
+                        : run.mode === 'chat'
+                          ? <MessageSquare size={13} />
+                          : <FolderKanban size={13} />}
                       <strong>{run.title || run.profileName}</strong>
                     </span>
                     <small>
-                      {run.status === 'running' && <LoaderCircle size={11} className="spin" />}
-                      {statusText} · {run.mode === 'chat' ? `${msgCount}메시지` : `${run.completedProjects}/${run.totalProjects}명`}
+                      {statusBadge ? `${statusBadge} · ` : ''}
+                      {run.mode === 'chat' ? `${msgCount}메시지` : `${run.completedProjects}/${run.totalProjects}명`}
                     </small>
                   </button>
                   {run.status !== 'running' && (
@@ -397,16 +489,11 @@ export function AgentDialog({
               );
             })}
           </div>
-          {recentRuns.some(r => r.status !== 'running') && (
-            <Button variant="ghost" className="agent-clear-runs-btn" busy={task.busy} onClick={() => void clearFinishedRuns()}>
-              <Trash2 size={13} />완료된 기록 비우기
-            </Button>
-          )}
         </aside>
 
         <div className="agent-main">
           <div className="agent-top-bar">
-            <div className="settings-tabs agent-mode-tabs" role="tablist" aria-label="에이전트 모드">
+            <div className="agent-mode-tabs" role="tablist" aria-label="에이전트 모드">
               <button
                 type="button"
                 role="tab"
@@ -415,7 +502,7 @@ export function AgentDialog({
                 disabled={isRunning}
                 onClick={() => { setMode('chat'); if (activeRun?.mode === 'folder') setActiveRun(recentRuns.find(r => r.mode === 'chat') ?? null); }}
               >
-                <MessageSquare size={14} />자유 대화
+                <MessageSquare size={13} />자유 대화
               </button>
               <button
                 type="button"
@@ -425,10 +512,11 @@ export function AgentDialog({
                 disabled={folderProjects.length === 0 || isRunning}
                 onClick={() => setMode('folder')}
               >
-                <FolderKanban size={14} />폴더 일괄 ({folderName} · {folderProjects.length})
+                <FolderKanban size={13} />폴더 일괄 ({folderName} · {folderProjects.length})
               </button>
             </div>
-            <div className="agent-profile-picker">
+
+            <div className="agent-top-right">
               <select aria-label="사용할 AI API 프로필" value={profileId} disabled={isRunning} onChange={event => {
                 const id = event.target.value;
                 setProfileId(id);
@@ -436,34 +524,46 @@ export function AgentDialog({
               }}>
                 {profiles.map(p => <option key={p.id} value={p.id}>{p.name} · {p.model}</option>)}
               </select>
-              <Button variant="ghost" onClick={onOpenLlmSettings}><Settings2 size={14} />API</Button>
+              <Button variant="ghost" className="agent-compact-btn" onClick={onOpenLlmSettings} title="API 프로필 설정">
+                <Settings2 size={13} />API
+              </Button>
             </div>
           </div>
 
-          <div className="agent-context-strip">
-            <span><ShieldCheck size={13} />MCP {state.settings.allowMcpAgentCall ? '허용' : '격리'}</span>
-            <span><Sparkles size={13} />모듈 {enabledModules.length}</span>
-            <span>{folderName}{project ? ` · ${project.name}` : ''}</span>
-            <div className="agent-strip-toggles">
-              <button type="button" className={`agent-top-prompt-toggle ${tuningOpen ? 'active' : ''}`} onClick={() => setTuningOpen(v => !v)}>
-                세부 설정 ({tierLabel} · {effortLabel} · {tempLabel} · {streaming ? '스트리밍' : '일반'})
-                {tuningOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-              </button>
-              <button type="button" className={`agent-top-prompt-toggle ${risuPanelOpen ? 'active' : ''}`} onClick={() => setRisuPanelOpen(v => !v)}>
-                프리셋 {activeRisuInfo ? `(${activeRisuInfo.name})` : state.settings.allowMcpAgentCall ? '(외부 잠김)' : '(미적용)'}
-                {risuPanelOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-              </button>
-              <button type="button" className={`agent-top-prompt-toggle ${topPromptOpen ? 'active' : ''}`} onClick={() => setTopPromptOpen(v => !v)}>
-                최상단 프롬프트 {state.settings.agentSystemPrompt?.trim() ? '(ON)' : ''}
-                {topPromptOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-              </button>
-            </div>
+          <div className="agent-options-row">
+            <button
+              type="button"
+              className={`agent-option-link ${activeDrawer === 'tuning' ? 'active' : ''}`}
+              title={`현재 설정: ${tuningSummary}`}
+              onClick={() => toggleDrawer('tuning')}
+            >
+              <SlidersHorizontal size={12} />
+              <span>세부 설정</span>
+              {activeDrawer === 'tuning' ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+            </button>
+            <button
+              type="button"
+              className={`agent-option-link ${activeDrawer === 'risu' ? 'active' : ''}`}
+              onClick={() => toggleDrawer('risu')}
+            >
+              <span>프리셋{activeRisuInfo ? ` · ${activeRisuInfo.name}` : ''}</span>
+              {activeDrawer === 'risu' ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+            </button>
+            <button
+              type="button"
+              className={`agent-option-link ${activeDrawer === 'topPrompt' ? 'active' : ''}`}
+              onClick={() => toggleDrawer('topPrompt')}
+            >
+              <span>최상단 프롬프트</span>
+              {hasTopPrompt && <span className="agent-option-dot" aria-label="적용 중" />}
+              {activeDrawer === 'topPrompt' ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+            </button>
           </div>
 
-          {tuningOpen && (
-            <div className="agent-tuning-bar">
+          {activeDrawer === 'tuning' && (
+            <div className="agent-drawer-panel">
               <div className="agent-tuning-group">
-                <small>모드:</small>
+                <small>모드</small>
                 {SERVICE_TIER_OPTIONS.map(([val, lbl]) => (
                   <button key={val} type="button" disabled={isRunning} className={`llm-preset-chip ${serviceTier === val ? 'active' : ''}`} onClick={() => setServiceTier(val)}>
                     {lbl}
@@ -471,7 +571,7 @@ export function AgentDialog({
                 ))}
               </div>
               <div className="agent-tuning-group">
-                <small>추론:</small>
+                <small>추론</small>
                 {REASONING_EFFORT_OPTIONS.map(([val, lbl]) => (
                   <button key={val} type="button" disabled={isRunning} className={`llm-preset-chip ${reasoningEffort === val ? 'active' : ''}`} onClick={() => setReasoningEffort(val)}>
                     {lbl}
@@ -479,7 +579,7 @@ export function AgentDialog({
                 ))}
               </div>
               <div className="agent-tuning-group">
-                <small>온도:</small>
+                <small>온도</small>
                 {TEMPERATURE_PRESETS.map(([val, lbl]) => (
                   <button key={lbl} type="button" disabled={isRunning} className={`llm-preset-chip ${temperature === val ? 'active' : ''}`} onClick={() => setTemperature(val)}>
                     {lbl}
@@ -487,7 +587,7 @@ export function AgentDialog({
                 ))}
               </div>
               <div className="agent-tuning-group">
-                <small>스트리밍:</small>
+                <small>스트리밍</small>
                 <button type="button" disabled={isRunning} className={`llm-preset-chip ${streaming ? 'active' : ''}`} onClick={() => setStreaming(true)}>
                   ON (추천)
                 </button>
@@ -504,14 +604,14 @@ export function AgentDialog({
             </div>
           )}
 
-          {risuPanelOpen && (
-            <div className="agent-top-prompt-box">
+          {activeDrawer === 'risu' && (
+            <div className="agent-drawer-panel">
               <RisuPresetPanel compact locked={Boolean(state.settings.allowMcpAgentCall)} onChanged={() => void refreshActiveRisu()} />
             </div>
           )}
 
-          {topPromptOpen && (
-            <div className="agent-top-prompt-box">
+          {activeDrawer === 'topPrompt' && (
+            <div className="agent-drawer-panel">
               <Field label="최상단 시스템 프롬프트 (모든 API 호출 맨 위에 최우선 전송)">
                 <textarea
                   rows={3}
@@ -527,189 +627,114 @@ export function AgentDialog({
             </div>
           )}
 
-        {mode === 'chat' ? (
-          <div className="agent-chat-area">
-            <div className="agent-chat-thread" ref={chatScrollRef}>
-              {chatMessages.length === 0 ? (
-                <div className="agent-chat-empty">
-                  <p>폴더 만들기, 캐릭터 생성·수정, 시트·감정 16개 설계, 모듈 열람, 화풍 조정, 내보내기까지 <strong>A to Z 무엇이든</strong> 말로 부탁해 보세요.</p>
-                  <div className="llm-preset-chips">
-                    {CHAT_QUICK_PROMPTS.map(chip => (
-                      <button key={chip.label} type="button" className="llm-preset-chip" onClick={() => setChatInput(chip.text)}>
-                        {chip.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ) : (
-                chatMessages.map((msg, idx) => (
-                  <div key={`${msg.at}-${idx}`} className={`agent-bubble role-${msg.role}`}>
-                    <div className="agent-bubble-head">
-                      <strong>{msg.role === 'user' ? '나' : `${activeRun?.profileName || 'AI'} (${activeRun?.model || ''})`}</strong>
-                      {msg.role === 'assistant' && idx < chatMessages.length - 1 && (
-                        <button
-                          type="button"
-                          className="agent-bubble-undo"
-                          disabled={isRunning || task.busy}
-                          onClick={() => void undoChat(idx)}
-                          title="이 응답 시점으로 대화를 되돌립니다"
-                        >
-                          <Undo2 size={12} />이 응답으로 돌아가기
+          {mode === 'chat' ? (
+            <div className="agent-chat-area">
+              <div className="agent-chat-thread" ref={chatScrollRef}>
+                {chatMessages.length === 0 ? (
+                  <div className="agent-chat-empty">
+                    <p>캐릭터 생성·시트 설계·감정 수정·화풍 조정까지 무엇이든 편하게 말해 보세요.</p>
+                    <div className="llm-preset-chips">
+                      {CHAT_QUICK_PROMPTS.map(chip => (
+                        <button key={chip.label} type="button" className="llm-preset-chip" onClick={() => setChatInput(chip.text)}>
+                          {chip.label}
                         </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  chatMessages.map((msg, idx) => (
+                    <div key={`${msg.at}-${idx}`} className={`agent-bubble role-${msg.role}`}>
+                      {msg.role === 'assistant' && (
+                        <div className="agent-bubble-head">
+                          <strong>{activeRun?.profileName || 'AI'}</strong>
+                          {idx < chatMessages.length - 1 && (
+                            <button
+                              type="button"
+                              className="agent-bubble-undo"
+                              disabled={isRunning || task.busy}
+                              onClick={() => void undoChat(idx)}
+                              title="이 응답 시점으로 대화를 되돌립니다"
+                            >
+                              <Undo2 size={11} />이 응답으로 돌아가기
+                            </button>
+                          )}
+                        </div>
                       )}
+                      <pre>{msg.content}</pre>
                     </div>
-                    <pre>{msg.content}</pre>
-                  </div>
-                ))
-              )}
-
-              {activeRun && activeRun.mode === 'chat' && (
-                <div className={`agent-run-panel status-${activeRun.status}`} aria-live="polite">
-                  <div className="agent-run-head">
-                    <div className="agent-run-status">
-                      {activeRun.status === 'running' ? <LoaderCircle size={15} className="spin" /> : activeRun.status === 'completed' ? <CheckCircle2 size={15} /> : <XCircle size={15} />}
-                      <strong>
-                        {activeRun.status === 'running'
-                          ? (activeRun.liveStatus || '도구 실행 및 응답 생성 중…')
-                          : activeRun.status === 'completed'
-                            ? '응답 완료'
-                            : activeRun.status === 'cancelled'
-                              ? '중단됨 (아래에서 이어서 말하거나 삭제할 수 있어요)'
-                              : activeRun.status === 'interrupted'
-                                ? '절전·재시작으로 중단됨'
-                                : '오류 발생'}
-                      </strong>
-                    </div>
-                    <div className="agent-usage">
-                      <span>입력 {activeRun.usage.inputTokens.toLocaleString()}</span>
-                      <span>출력 {activeRun.usage.outputTokens.toLocaleString()}</span>
-                      <strong>합계 {activeRun.usage.totalTokens.toLocaleString()} 토큰</strong>
-                    </div>
-                  </div>
-                  {activeRun.error && <p className="error-text">{activeRun.error}</p>}
-                  <ol className="agent-steps">
-                    {activeRun.steps.slice(-20).map((step, index) => (
-                      <li key={`${step.at}-${index}`} className={`agent-step kind-${step.kind}`}>
-                        <span className="agent-step-icon">
-                          {step.kind === 'tool_call' || step.kind === 'tool_result' ? <Wrench size={12} /> : step.kind === 'error' ? <XCircle size={12} /> : <Sparkles size={12} />}
-                        </span>
-                        {step.tool && <code>{step.tool}</code>}
-                        <span className="agent-step-text">{step.summary}</span>
-                      </li>
-                    ))}
-                  </ol>
-                </div>
-              )}
-            </div>
-
-            <Field label={activeRun?.mode === 'chat' ? '이어서 지시하기 (Ctrl+Enter 전송)' : '에이전트에게 A to Z 부탁하기 (Ctrl+Enter 전송)'}>
-              <textarea
-                rows={3}
-                value={chatInput}
-                disabled={isRunning}
-                onChange={event => setChatInput(event.target.value)}
-                onKeyDown={event => {
-                  if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
-                    event.preventDefault();
-                    void sendChat();
-                  }
-                }}
-                placeholder="예: 새 폴더 ‘판타지’ 만들고, 은발 마법사 캐릭터 추가해서 시트와 16개 감정 프리셋을 전부 설계해 줘."
-              />
-            </Field>
-          </div>
-        ) : (
-          <>
-            <section className="agent-folder-box">
-              <div className="agent-folder-head">
-                <strong>{folderName} 폴더 대상 선택 ({selectedIds.length} / {folderProjects.length})</strong>
-                <div className="button-row">
-                  <Button variant="ghost" disabled={isRunning} onClick={() => setSelectedIds(folderProjects.map(p => p.id))}>전체 선택</Button>
-                  <Button variant="ghost" disabled={isRunning} onClick={() => setSelectedIds(folderProjects.filter(p => !p.characterTags.trim() || !p.design).map(p => p.id))}>미설계만</Button>
-                  <Button variant="ghost" disabled={isRunning} onClick={() => setSelectedIds([])}>해제</Button>
-                  {(() => {
-                    const poseMode = state.settings.folderPoseGuardMode ?? (state.settings.preventDuplicateFolderPresetPoses ? 'moderate' : 'off');
-                    const seqLocked = poseMode !== 'off';
-                    return (
-                      <select
-                        aria-label="동시 실행 수"
-                        value={seqLocked ? 1 : concurrency}
-                        disabled={isRunning || seqLocked}
-                        title={seqLocked ? '폴더 내 복장별 포즈 중복 금지(30% 제한 · 3개마다 리셋) 모드가 켜져 있어 1명씩 순차 실행됩니다.' : undefined}
-                        onChange={event => setConcurrency(Number(event.target.value))}
-                      >
-                        <option value={1}>{seqLocked ? '동시 1명 (포즈 중복 금지 30% · 3개 리셋 순차)' : '동시 1명 (안전)'}</option>
-                        <option value={2}>동시 2명 (추천)</option>
-                        <option value={3}>동시 3명 (빠름)</option>
-                      </select>
-                    );
-                  })()}
-                </div>
-              </div>
-              <div className="agent-folder-list">
-                {folderProjects.map(item => {
-                  const checked = selectedIds.includes(item.id);
-                  const designed = Boolean(item.characterTags.trim() && item.design);
-                  return <label key={item.id} className={`agent-folder-item ${checked ? 'checked' : ''}`}>
-                    <input type="checkbox" checked={checked} disabled={isRunning} onChange={() => toggleFolderProject(item.id)} />
-                    <span className="grow">{item.name}</span>
-                    <span className={`tag ${designed ? 'accent' : ''}`}>{designed ? '설계됨' : '미설계'}</span>
-                  </label>;
-                })}
-              </div>
-            </section>
-
-            <Field label="폴더 공통 지시문">
-              <textarea rows={3} value={folderInstruction} disabled={isRunning} onChange={event => setFolderInstruction(event.target.value)} />
-            </Field>
-
-            {activeRun && activeRun.mode !== 'chat' && (
-              <section className={`agent-run-panel status-${activeRun.status}`} aria-live="polite">
-                <div className="agent-run-head">
-                  <div className="agent-run-status">
-                    {activeRun.status === 'running' ? <LoaderCircle size={16} className="spin" /> : activeRun.status === 'completed' ? <CheckCircle2 size={16} /> : <XCircle size={16} />}
-                    <strong>
-                      {activeRun.status === 'running'
-                        ? (activeRun.liveStatus || '작업 진행 중…')
-                        : activeRun.status === 'completed'
-                          ? '설계 완료'
-                          : activeRun.status === 'interrupted'
-                            ? '절전·재시작으로 중단됨 (이어서 진행 가능)'
-                            : activeRun.status === 'cancelled'
-                              ? '중단됨 (이어서 진행하거나 삭제할 수 있어요)'
-                              : '작업 실패'}
-                    </strong>
-                    <span>({activeRun.completedProjects} / {activeRun.totalProjects}명 완료{activeRun.failedProjects > 0 ? ` · 실패 ${activeRun.failedProjects}명` : ''})</span>
-                  </div>
-                  <div className="agent-usage">
-                    <span>입력 {activeRun.usage.inputTokens.toLocaleString()}</span>
-                    <span>출력 {activeRun.usage.outputTokens.toLocaleString()}</span>
-                    <strong>합계 {activeRun.usage.totalTokens.toLocaleString()} 토큰</strong>
-                  </div>
-                </div>
-                {activeRun.error && <p className="error-text">{activeRun.error}</p>}
-                <ol className="agent-steps">
-                  {activeRun.steps.map((step, index) => (
-                    <li key={`${step.at}-${index}`} className={`agent-step kind-${step.kind}`}>
-                      <span className="agent-step-icon">
-                        {step.kind === 'tool_call' || step.kind === 'tool_result' ? <Wrench size={12} /> : step.kind === 'error' ? <XCircle size={12} /> : <Sparkles size={12} />}
-                      </span>
-                      {step.projectName && <span className="agent-step-proj">{step.projectName}</span>}
-                      {step.tool && <code>{step.tool}</code>}
-                      <span className="agent-step-text">{step.summary}</span>
-                    </li>
-                  ))}
-                </ol>
-                {activeRun.reply && (
-                  <div className="agent-reply">
-                    <strong>AI 결과 요약</strong>
-                    <pre>{activeRun.reply}</pre>
-                  </div>
+                  ))
                 )}
+
+                {activeRun && activeRun.mode === 'chat' && renderCollapsibleRunBar(activeRun, false)}
+              </div>
+
+              <div className="agent-composer">
+                <textarea
+                  rows={2}
+                  aria-label="에이전트 메시지 입력"
+                  value={chatInput}
+                  disabled={isRunning}
+                  onChange={event => setChatInput(event.target.value)}
+                  onKeyDown={event => {
+                    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+                      event.preventDefault();
+                      void sendChat();
+                    }
+                  }}
+                  placeholder={activeRun?.mode === 'chat'
+                    ? '메시지를 입력하세요… (Ctrl+Enter 전송)'
+                    : '예: 새 폴더 만들고 은발 마법사 캐릭터 시트와 감정 프리셋을 설계해 줘. (Ctrl+Enter 전송)'}
+                />
+              </div>
+            </div>
+          ) : (
+            <div className="agent-folder-area">
+              <section className="agent-folder-box">
+                <div className="agent-folder-head">
+                  <strong>{folderName} 대상 선택 ({selectedIds.length} / {folderProjects.length})</strong>
+                  <div className="button-row">
+                    <Button variant="ghost" disabled={isRunning} onClick={() => setSelectedIds(folderProjects.map(p => p.id))}>전체</Button>
+                    <Button variant="ghost" disabled={isRunning} onClick={() => setSelectedIds(folderProjects.filter(p => !p.characterTags.trim() || !p.design).map(p => p.id))}>미설계만</Button>
+                    <Button variant="ghost" disabled={isRunning} onClick={() => setSelectedIds([])}>해제</Button>
+                    {(() => {
+                      const poseMode = state.settings.folderPoseGuardMode ?? (state.settings.preventDuplicateFolderPresetPoses ? 'moderate' : 'off');
+                      const seqLocked = poseMode !== 'off';
+                      return (
+                        <select
+                          aria-label="동시 실행 수"
+                          value={seqLocked ? 1 : concurrency}
+                          disabled={isRunning || seqLocked}
+                          title={seqLocked ? '폴더 내 복장별 포즈 중복 금지(30% 제한 · 3개마다 리셋) 모드가 켜져 있어 1명씩 순차 실행됩니다.' : undefined}
+                          onChange={event => setConcurrency(Number(event.target.value))}
+                        >
+                          <option value={1}>{seqLocked ? '동시 1명 (포즈 중복 금지 순차)' : '동시 1명 (안전)'}</option>
+                          <option value={2}>동시 2명 (추천)</option>
+                          <option value={3}>동시 3명 (빠름)</option>
+                        </select>
+                      );
+                    })()}
+                  </div>
+                </div>
+                <div className="agent-folder-list">
+                  {folderProjects.map(item => {
+                    const checked = selectedIds.includes(item.id);
+                    const designed = Boolean(item.characterTags.trim() && item.design);
+                    return <label key={item.id} className={`agent-folder-item ${checked ? 'checked' : ''}`}>
+                      <input type="checkbox" checked={checked} disabled={isRunning} onChange={() => toggleFolderProject(item.id)} />
+                      <span className="grow">{item.name}</span>
+                      <span className={`tag ${designed ? 'accent' : ''}`}>{designed ? '설계됨' : '미설계'}</span>
+                    </label>;
+                  })}
+                </div>
               </section>
-            )}
-          </>
-        )}
+
+              <Field label="폴더 공통 지시문">
+                <textarea rows={3} value={folderInstruction} disabled={isRunning} onChange={event => setFolderInstruction(event.target.value)} />
+              </Field>
+
+              {activeRun && activeRun.mode !== 'chat' && renderCollapsibleRunBar(activeRun, true)}
+            </div>
+          )}
         </div>
       </div>
     )}
