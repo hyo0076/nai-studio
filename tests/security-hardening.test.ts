@@ -5,7 +5,7 @@ import { generateKeyPairSync } from 'node:crypto';
 import { deflateRawSync, gzipSync } from 'node:zlib';
 import { createServer, request as httpRequest } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -23,7 +23,13 @@ import {
 } from '../src/server/llm-agent.js';
 import { generateImage, NovelAIError } from '../src/server/novelai.js';
 import { evaluateCbs, parseRisuPresetFile } from '../src/server/risup.js';
-import { applyUpdateZipBuffer, normalizeGithubRepo } from '../src/server/updater.js';
+import { applyUpdateZipBuffer, checkGithubUpdate, normalizeGithubRepo } from '../src/server/updater.js';
+import {
+  assertNoSymlinkInSubpathSync,
+  assertRealFileInsideDir,
+  isUncOrDevicePath,
+  readBoundedLocalFile,
+} from '../src/server/path-safety.js';
 import { loadHexToken, redactSecrets, sameSecret } from '../src/server/security.js';
 import { readSafeZip } from '../src/server/zip-safety.js';
 import { DEFAULT_SETTINGS, type Asset, type LlmProfile } from '../src/shared/types.js';
@@ -442,4 +448,185 @@ test('readSafeZip, updater, novelai, and risup reject Zip Slip, bombs, symlinks,
   // Truncated/oversized msgpack map claim fails cleanly without OOM
   const hugeMsgpack = Buffer.from([0xdf, 0x7f, 0xff, 0xff, 0xff]);
   assert.throws(() => parseRisuPresetFile('bad.risup', gzipSync(hugeMsgpack)));
+});
+
+test('path-safety blocks dangling symlinks before writes/reads and rejects mixed-slash UNC/device paths', async t => {
+  const rootDir = await mkdtemp(path.join(os.tmpdir(), 'nai-sec-dangling-root-'));
+  const outsideDir = await mkdtemp(path.join(os.tmpdir(), 'nai-sec-dangling-out-'));
+  t.after(async () => {
+    await rm(rootDir, { recursive: true, force: true });
+    await rm(outsideDir, { recursive: true, force: true });
+  });
+
+  // Dangling directory symlink/junction (works on unprivileged Windows via 'junction' and on POSIX via 'dir')
+  const missingOutsideSubdir = path.join(outsideDir, 'never-created-dir');
+  const danglingDirLink = path.join(rootDir, 'src');
+  symlinkSync(missingOutsideSubdir, danglingDirLink, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(existsSync(danglingDirLink), false);
+
+  assert.throws(
+    () => assertNoSymlinkInSubpathSync(rootDir, path.join(rootDir, 'src', 'escape.ts')),
+    /심볼릭 링크/,
+  );
+  const srcZip = buildZip([{ name: 'nai-studio-v0.4.0/src/escape.ts', data: Buffer.from('pwned') }]);
+  assert.throws(() => applyUpdateZipBuffer(srcZip, rootDir), /심볼릭 링크/);
+  assert.equal(existsSync(missingOutsideSubdir), false);
+  assert.equal(existsSync(path.join(missingOutsideSubdir, 'escape.ts')), false);
+
+  // Dangling file symlink (when OS permits file symlink creation, e.g. POSIX / CI / Windows Dev Mode)
+  const missingOutsideFile = path.join(outsideDir, 'never-created.txt');
+  const danglingFileLink = path.join(rootDir, 'README.md');
+  let fileSymlinkCreated = false;
+  try {
+    symlinkSync(missingOutsideFile, danglingFileLink);
+    fileSymlinkCreated = true;
+  } catch { /* Windows without Developer Mode/elevated privilege */ }
+  if (fileSymlinkCreated) {
+    assert.equal(existsSync(danglingFileLink), false);
+    assert.throws(() => assertNoSymlinkInSubpathSync(rootDir, danglingFileLink), /심볼릭 링크/);
+    await assert.rejects(() => assertRealFileInsideDir(rootDir, danglingFileLink));
+    const readmeZip = buildZip([{ name: 'nai-studio-v0.4.0/README.md', data: Buffer.from('pwned') }]);
+    assert.throws(() => applyUpdateZipBuffer(readmeZip, rootDir), /심볼릭 링크/);
+    assert.equal(existsSync(missingOutsideFile), false);
+  }
+
+  // Mixed-slash UNC & Windows device namespace paths
+  const blockedUncAndDevice = [
+    '\\\\server\\share\\a.png',
+    '//server/share/a.png',
+    '\\\\server/share/a.png',
+    '//server\\share\\a.png',
+    '\\/server/share/a.png',
+    '/\\server\\share\\a.png',
+    '\\/server\\share\\a.png',
+    '/\\server/share/a.png',
+    '\\\\.\\pipe\\test',
+    '//./pipe/test',
+    '\\/.\\pipe\\test',
+    '/\\.\\pipe\\test',
+    '\\\\?\\C:\\Windows\\win.ini',
+    '//?/C:/Windows/win.ini',
+    '/\\?\\C:\\Windows\\win.ini',
+    '\\/?\\C:\\Windows\\win.ini',
+    '\\??\\C:\\Windows\\win.ini',
+    '/??/C:/Windows/win.ini',
+  ];
+  for (const candidate of blockedUncAndDevice) {
+    assert.equal(isUncOrDevicePath(candidate), true, `Expected UNC/device blocked: ${candidate}`);
+  }
+
+  const allowedLocalPaths = [
+    'C:\\Users\\alice\\image.png',
+    'C:/Users/alice/image.png',
+    '/Users/alice/image.png',
+    '/tmp/test.png',
+    'relative/path.png',
+  ];
+  for (const candidate of allowedLocalPaths) {
+    assert.equal(isUncOrDevicePath(candidate), false, `Expected local path allowed: ${candidate}`);
+  }
+
+  for (const mixedUnc of ['\\\\server/share/test.png', '//server\\share\\test.png', '\\/server/share/test.png', '/\\server\\share\\test.png']) {
+    await assert.rejects(
+      () => readBoundedLocalFile(mixedUnc, {
+        allowedExtRe: /\.png$/i,
+        maxBytes: 1024,
+        messages: {
+          invalidPath: 'invalid',
+          invalidExt: 'ext',
+          notFound: 'notfound',
+          invalidTarget: 'target',
+          tooLarge: 'large',
+          changed: 'changed',
+        },
+      }),
+      error => error instanceof Error && (error as { status?: number }).status === 400,
+    );
+  }
+});
+
+test('checkGithubUpdate safely follows GitHub API redirects on repo rename/transfer and blocks unsafe targets', async t => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'nai-sec-upd-check-'));
+  t.after(() => rm(tmpDir, { recursive: true, force: true }));
+  await writeFile(path.join(tmpDir, 'package.json'), JSON.stringify({ version: '0.3.14' }), 'utf8');
+
+  const origFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = origFetch; });
+
+  // 1. Valid 301 repo transfer redirect: hvboq -> repositories/<id> -> vaporlocomotive-dev
+  const visited: Array<{ url: string; redirect?: RequestRedirect }> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    visited.push({ url, redirect: init?.redirect });
+    if (url === 'https://api.github.com/repos/hvboq/nai-studio/releases/latest') {
+      return new Response(null, {
+        status: 301,
+        headers: { location: 'https://api.github.com/repositories/123456/releases/latest' },
+      });
+    }
+    if (url === 'https://api.github.com/repositories/123456/releases/latest') {
+      return new Response(null, {
+        status: 302,
+        headers: { location: '/repos/vaporlocomotive-dev/nai-studio/releases/latest' },
+      });
+    }
+    if (url === 'https://api.github.com/repos/vaporlocomotive-dev/nai-studio/releases/latest') {
+      return new Response(JSON.stringify({
+        tag_name: 'v0.4.0',
+        html_url: 'https://github.com/vaporlocomotive-dev/nai-studio/releases/tag/v0.4.0',
+        body: 'Transfer release',
+        published_at: '2026-12-20T00:00:00Z',
+        assets: [{ name: 'nai-studio-v0.4.0.zip', browser_download_url: 'https://github.com/vaporlocomotive-dev/nai-studio/releases/download/v0.4.0/nai-studio-v0.4.0.zip' }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    throw new Error(`Unexpected URL fetched: ${url}`);
+  }) as typeof fetch;
+
+  const ok = await checkGithubUpdate(tmpDir, 'hvboq/nai-studio', true);
+  assert.equal(ok.error, undefined);
+  assert.equal(ok.updateAvailable, true);
+  assert.equal(ok.latestVersion, '0.4.0');
+  assert.equal(ok.releaseUrl, 'https://github.com/vaporlocomotive-dev/nai-studio/releases/tag/v0.4.0');
+  assert.deepEqual(visited, [
+    { url: 'https://api.github.com/repos/hvboq/nai-studio/releases/latest', redirect: 'manual' },
+    { url: 'https://api.github.com/repositories/123456/releases/latest', redirect: 'manual' },
+    { url: 'https://api.github.com/repos/vaporlocomotive-dev/nai-studio/releases/latest', redirect: 'manual' },
+  ]);
+
+  // 2. Unsafe redirect targets are rejected before issuing a second fetch
+  const unsafeLocations = [
+    'http://api.github.com/repositories/123456/releases/latest',
+    'https://169.254.169.254/latest/meta-data/',
+    'https://evil.example/repos/hvboq/nai-studio/releases/latest',
+    'https://api.github.com.evil.example/repos/hvboq/nai-studio/releases/latest',
+    'https://api.github.com:8443/repositories/123456/releases/latest',
+    'https://user:pass@api.github.com/repositories/123456/releases/latest',
+    'https://api.github.com/user',
+    '//evil.example/repos/hvboq/nai-studio/releases/latest',
+  ];
+  for (const location of unsafeLocations) {
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      return new Response(null, { status: 302, headers: { location } });
+    }) as typeof fetch;
+    const blocked = await checkGithubUpdate(tmpDir, 'hvboq/nai-studio', true);
+    assert.equal(blocked.updateAvailable, false);
+    assert.ok(blocked.error, `Expected redirect blocked for ${location}`);
+    assert.equal(calls, 1, `Should not follow unsafe redirect: ${location}`);
+  }
+
+  // 3. Redirect loop stops after bounded hops
+  let loopCalls = 0;
+  globalThis.fetch = (async () => {
+    loopCalls++;
+    return new Response(null, {
+      status: 301,
+      headers: { location: `https://api.github.com/repositories/${loopCalls}/releases/latest` },
+    });
+  }) as typeof fetch;
+  const looped = await checkGithubUpdate(tmpDir, 'hvboq/nai-studio', true);
+  assert.equal(looped.updateAvailable, false);
+  assert.match(looped.error ?? '', /리다이렉트/);
+  assert.equal(loopCalls, 6);
 });
