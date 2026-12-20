@@ -1,7 +1,8 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import AdmZip from 'adm-zip';
 import type { UpdateCheckResult } from '../shared/types.js';
+import { assertNoSymlinkInSubpathSync, resolveInsideDir } from './path-safety.js';
+import { readSafeZip, validateArchiveEntryName } from './zip-safety.js';
 
 let cached: { repo: string; at: number; result: UpdateCheckResult & { zipAssetUrl?: string | null } } | null = null;
 const CACHE_TTL_MS = 15 * 60 * 1000;
@@ -12,9 +13,32 @@ export function normalizeGithubRepo(raw?: string): string {
   const trimmed = (raw ?? '').trim();
   if (!trimmed) return '';
   const urlMatch = trimmed.match(/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git|\/.*)?$/i);
-  if (urlMatch) return urlMatch[1]!;
-  if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(trimmed)) return trimmed;
-  return '';
+  const candidate = urlMatch ? urlMatch[1]! : (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(trimmed) ? trimmed : '');
+  if (!candidate) return '';
+  const [owner, repo] = candidate.split('/');
+  if (!owner || !repo || owner === '.' || owner === '..' || repo === '.' || repo === '..') return '';
+  return candidate;
+}
+
+const TRUSTED_GITHUB_DOWNLOAD_HOSTS = ['github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com'] as const;
+
+function assertTrustedGithubDownloadUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('신뢰할 수 없는 다운로드 주소입니다.');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    parsed.protocol !== 'https:' ||
+    parsed.username ||
+    parsed.password ||
+    !TRUSTED_GITHUB_DOWNLOAD_HOSTS.some(h => host === h || host.endsWith(`.${h}`))
+  ) {
+    throw new Error('신뢰할 수 없는 다운로드 주소입니다.');
+  }
+  return parsed;
 }
 
 function parseSemver(v: string): [number, number, number] | null {
@@ -57,6 +81,7 @@ export async function checkGithubUpdate(rootDir: string, configuredRepo?: string
     try {
       const res = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
         headers: { 'Accept': 'application/vnd.github+json', 'User-Agent': `NAI-Studio/${currentVersion}` },
+        redirect: 'error',
         signal: controller.signal,
       });
       if (res.status === 404) {
@@ -91,53 +116,105 @@ export async function checkGithubUpdate(rootDir: string, configuredRepo?: string
   }
 }
 
+async function readLimitedBuffer(response: Response, maxBytes: number): Promise<Buffer> {
+  const declared = Number(response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error('업데이트 파일 크기가 허용 범위를 초과했습니다.');
+  }
+  if (!response.body) throw new Error('업데이트 응답 본문이 비어 있습니다.');
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let length = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      length += value.byteLength;
+      if (length > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error('업데이트 파일 크기가 허용 범위를 초과했습니다.');
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, length);
+}
+
+/** Validate and apply an update ZIP buffer inside rootDir while blocking Zip Slip, bombs, and symlinks. */
+export function applyUpdateZipBuffer(zipBuffer: Buffer, rootDir: string): number {
+  const files = readSafeZip(zipBuffer, {
+    maxEntries: 5000,
+    maxUnpackedBytes: 150 * 1024 * 1024,
+    maxEntryBytes: 30 * 1024 * 1024,
+    maxCompressionRatio: 100,
+  });
+  if (!files.size) throw new Error('업데이트 압축 파일이 비어 있습니다.');
+
+  const seenPostStrip = new Set<string>();
+  const prepared: Array<{ dest: string; data: Buffer }> = [];
+  for (const [rawRel, data] of files) {
+    const parts = rawRel.split('/');
+    const rel = parts.length > 1 && !ALLOWED_FILES.has(parts[0]!) && !ALLOWED_PREFIXES.some(p => rawRel.startsWith(p))
+      ? validateArchiveEntryName(parts.slice(1).join('/'))
+      : rawRel;
+    if (!rel || rel.startsWith('data/') || rel.startsWith('node_modules/')) continue;
+    if (!ALLOWED_FILES.has(rel) && !ALLOWED_PREFIXES.some(prefix => rel.startsWith(prefix))) continue;
+    const lower = rel.toLocaleLowerCase('en-US');
+    if (seenPostStrip.has(lower)) {
+      throw new Error(`업데이트 압축 파일에 중복 경로가 있습니다: ${rel}`);
+    }
+    seenPostStrip.add(lower);
+    const dest = resolveInsideDir(rootDir, rel);
+    assertNoSymlinkInSubpathSync(rootDir, dest);
+    prepared.push({ dest, data });
+  }
+
+  if (!prepared.length) throw new Error('적용 가능한 업데이트 파일을 찾지 못했습니다.');
+  for (const { dest, data } of prepared) {
+    assertNoSymlinkInSubpathSync(rootDir, dest);
+    mkdirSync(path.dirname(dest), { recursive: true });
+    writeFileSync(dest, data);
+  }
+  return prepared.length;
+}
+
 export async function applyGithubUpdate(rootDir: string, configuredRepo?: string): Promise<{ updatedTo: string; filesWritten: number; releaseNotes: string | null; releaseUrl: string | null }> {
   const info = await checkGithubUpdate(rootDir, configuredRepo, true);
   if (!info.updateAvailable || !info.latestVersion) throw new Error('적용할 새 업데이트가 없습니다.');
   if (!info.zipAssetUrl) throw new Error('Release에 배포용 .zip 파일이 첨부되어 있지 않습니다. GitHub 페이지에서 직접 내려받아 주세요.');
-  const parsed = new URL(info.zipAssetUrl);
-  if (parsed.protocol !== 'https:' || !['github.com', 'objects.githubusercontent.com'].some(h => parsed.hostname === h || parsed.hostname.endsWith(`.${h}`))) {
-    throw new Error('신뢰할 수 없는 다운로드 주소입니다.');
-  }
+  let currentUrl = assertTrustedGithubDownloadUrl(info.zipAssetUrl);
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 30000);
   let zipBuffer: Buffer;
   try {
-    const res = await fetch(info.zipAssetUrl, { headers: { 'User-Agent': 'NAI-Studio-Updater' }, signal: controller.signal });
+    let res: Response | undefined;
+    for (let hops = 0; hops < 5; hops++) {
+      res = await fetch(currentUrl.href, {
+        headers: { 'User-Agent': 'NAI-Studio-Updater' },
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get('location');
+        await res.body?.cancel().catch(() => {});
+        if (!location) throw new Error('업데이트 다운로드 리다이렉트 주소가 비어 있습니다.');
+        currentUrl = assertTrustedGithubDownloadUrl(new URL(location, currentUrl).href);
+        continue;
+      }
+      break;
+    }
+    if (!res || (res.status >= 300 && res.status < 400)) throw new Error('업데이트 다운로드 리다이렉트 횟수가 너무 많습니다.');
     if (!res.ok) throw new Error(`업데이트 파일 다운로드 실패 (${res.status})`);
-    const ab = await res.arrayBuffer();
-    if (ab.byteLength > 30 * 1024 * 1024) throw new Error('업데이트 파일 크기가 허용 범위를 초과했습니다.');
-    zipBuffer = Buffer.from(ab);
+    zipBuffer = await readLimitedBuffer(res, 30 * 1024 * 1024);
   } finally {
     clearTimeout(timer);
   }
 
-  const zip = new AdmZip(zipBuffer);
-  const entries = zip.getEntries().filter(e => !e.isDirectory);
-  if (!entries.length) throw new Error('업데이트 압축 파일이 비어 있습니다.');
-
-  // Strip optional single top-level folder (e.g. "NAI-Studio-v0.3.1/dist/...")
-  const normalized = entries.map(entry => {
-    const raw = entry.entryName.replace(/\\/g, '/').replace(/^\/+/, '');
-    const parts = raw.split('/');
-    const rel = parts.length > 1 && !ALLOWED_FILES.has(parts[0]!) && !ALLOWED_PREFIXES.some(p => raw.startsWith(p))
-      ? parts.slice(1).join('/')
-      : raw;
-    return { entry, rel };
-  });
-
-  let filesWritten = 0;
-  for (const { entry, rel } of normalized) {
-    if (!rel || rel.includes('..') || rel.startsWith('data/') || rel.startsWith('node_modules/')) continue;
-    if (!ALLOWED_FILES.has(rel) && !ALLOWED_PREFIXES.some(prefix => rel.startsWith(prefix))) continue;
-    const dest = path.resolve(rootDir, rel);
-    if (!dest.startsWith(path.resolve(rootDir) + path.sep)) continue;
-    mkdirSync(path.dirname(dest), { recursive: true });
-    writeFileSync(dest, entry.getData());
-    filesWritten++;
-  }
-  if (filesWritten === 0) throw new Error('적용 가능한 업데이트 파일을 찾지 못했습니다.');
+  const filesWritten = applyUpdateZipBuffer(zipBuffer, rootDir);
   cached = null;
   return { updatedTo: info.latestVersion, filesWritten, releaseNotes: info.releaseNotes ?? null, releaseUrl: info.releaseUrl ?? null };
 }
