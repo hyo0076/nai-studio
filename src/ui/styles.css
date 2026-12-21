@@ -1010,6 +1010,15 @@ details[open] > summary { color: var(--color-ink); }
 .changelog-caution { display: flex; align-items: flex-start; gap: 7px; padding: 8px 10px; border-radius: var(--radius-sm); border: 1px solid color-mix(in oklch, var(--color-coral) 45%, var(--color-rule)); background: color-mix(in oklch, var(--color-coral) 8%, var(--color-surface)); font-size: var(--text-xs); line-height: 1.55; color: var(--color-ink); }
 .changelog-caution svg { color: var(--color-coral); flex-shrink: 0; margin-top: 2px; }
 .changelog-raw-notes pre { margin: 0; padding: 12px; border: 1px solid var(--color-rule); border-radius: var(--radius-sm); background: var(--color-sidebar); white-space: pre-wrap; word-break: break-word; font-family: inherit; font-size: var(--text-sm); line-height: 1.65; }
+.copilot-auth-card { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; border: 1px solid color-mix(in oklch, var(--color-accent) 42%, var(--color-rule-strong)); border-radius: var(--radius-md); background: color-mix(in oklch, var(--color-accent) 6%, var(--color-sidebar)); }
+.copilot-auth-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.copilot-auth-title { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: var(--text-sm); color: var(--color-ink); }
+.copilot-auth-desc { margin: 0; font-size: var(--text-xs); line-height: 1.55; color: var(--color-muted); }
+.copilot-device-box { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid color-mix(in oklch, var(--color-accent) 55%, var(--color-rule)); border-radius: var(--radius-sm); background: var(--color-surface); }
+.copilot-device-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.copilot-device-code-wrap { display: flex; flex-direction: column; gap: 2px; }
+.copilot-device-code { font-family: var(--font-mono); font-size: 22px; font-weight: 800; letter-spacing: 0.14em; color: var(--color-accent); user-select: all; }
+.copilot-model-chips { margin-top: 8px; max-height: 132px; overflow-y: auto; padding-right: 4px; }
 @media (max-width: 760px) {
   .changelog-guide-list > div { grid-template-columns: 1fr; gap: 2px; }
   .agent-workspace { grid-template-columns: 1fr; }

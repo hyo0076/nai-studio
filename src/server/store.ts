@@ -28,8 +28,8 @@ function extractServiceAccountMeta(key: string): { clientEmail?: string; project
   return null;
 }
 
-function makeLlmKeyHint(key: string): string {
-  if (!key) return '(키 없음)';
+function makeLlmKeyHint(key: string, provider?: LlmProviderKind): string {
+  if (!key) return provider === 'github-copilot' ? 'Copilot 로그인' : '(키 없음)';
   const sa = extractServiceAccountMeta(key);
   if (sa?.clientEmail) return `SA: ${sa.clientEmail}`;
   if (sa?.projectId) return `JSON (${sa.projectId})`;
@@ -349,9 +349,9 @@ export class Store {
       id: id(),
       name: input.name.trim(),
       provider: input.provider,
-      baseUrl: (input.baseUrl.trim() || (input.provider === 'vertex' ? 'https://aiplatform.googleapis.com/v1' : '')).replace(/\/+$/, ''),
+      baseUrl: input.provider === 'github-copilot' ? '' : (input.baseUrl.trim() || (input.provider === 'vertex' ? 'https://aiplatform.googleapis.com/v1' : '')).replace(/\/+$/, ''),
       model: input.model.trim(),
-      keyHint: makeLlmKeyHint(key),
+      keyHint: makeLlmKeyHint(key, input.provider),
       ...(input.copilotIntegrationId ? { copilotIntegrationId: input.copilotIntegrationId.trim() } : {}),
       ...(vertexAuthMode ? { vertexAuthMode } : {}),
       ...(vertexProjectId ? { vertexProjectId } : {}),
@@ -397,7 +397,9 @@ export class Store {
       ...cur,
       ...(patch.name !== undefined ? { name: patch.name.trim() } : {}),
       ...(patch.provider !== undefined ? { provider: patch.provider } : {}),
-      ...(patch.baseUrl !== undefined ? { baseUrl: (patch.baseUrl.trim() || (nextProvider === 'vertex' ? 'https://aiplatform.googleapis.com/v1' : cur.baseUrl)).replace(/\/+$/, '') } : {}),
+      ...(patch.baseUrl !== undefined || nextProvider === 'github-copilot'
+        ? { baseUrl: nextProvider === 'github-copilot' ? '' : ((patch.baseUrl ?? cur.baseUrl).trim() || (nextProvider === 'vertex' ? 'https://aiplatform.googleapis.com/v1' : cur.baseUrl)).replace(/\/+$/, '') }
+        : {}),
       ...(patch.model !== undefined ? { model: patch.model.trim() } : {}),
       ...(patch.copilotIntegrationId !== undefined ? { copilotIntegrationId: patch.copilotIntegrationId.trim() } : {}),
       ...(patch.vertexAuthMode !== undefined ? { vertexAuthMode: patch.vertexAuthMode } : {}),
@@ -413,7 +415,9 @@ export class Store {
       ...(patch.geminiSafetyThreshold !== undefined ? { geminiSafetyThreshold: patch.geminiSafetyThreshold } : {}),
       ...(patch.streaming !== undefined ? { streaming: patch.streaming } : {}),
       ...(patch.isDefault !== undefined ? { isDefault: patch.isDefault } : {}),
-      ...(newKey !== undefined ? { keyHint: makeLlmKeyHint(newKey), encryptedApiKey: newKey ? this.encrypt(newKey) : '' } : {}),
+      ...(newKey !== undefined
+        ? { keyHint: makeLlmKeyHint(newKey, nextProvider), encryptedApiKey: newKey ? this.encrypt(newKey) : '' }
+        : (patch.provider !== undefined && !cur.encryptedApiKey ? { keyHint: makeLlmKeyHint('', nextProvider) } : {})),
       updatedAt: now(),
     };
     this.transaction(() => {

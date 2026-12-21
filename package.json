@@ -23,6 +23,7 @@
     "release": "node scripts/publish-release.mjs"
   },
   "dependencies": {
+    "@microsoft/copilot-sdk": "^2.0.16",
     "@modelcontextprotocol/sdk": "^1.26.0",
     "adm-zip": "^0.5.16",
     "express": "^5.1.0",

@@ -120,7 +120,42 @@ export interface TrashedProject extends TrashedProjectSummary {
   project: Project;
   snapshots: ProjectSnapshot[];
 }
-export type LlmProviderKind = 'openai-compatible' | 'gemini' | 'vertex' | 'anthropic';
+export type LlmProviderKind = 'openai-compatible' | 'gemini' | 'vertex' | 'anthropic' | 'github-copilot';
+export interface CopilotAccountSummary {
+  accountId: string;
+  login: string;
+  host: string;
+  kind: string;
+  authSource?: string;
+  supportsInference: boolean;
+  active: boolean;
+}
+export interface CopilotStatusSummary {
+  authenticated: boolean;
+  copilotAccountReady: boolean;
+  login: string | null;
+  authType: string | null;
+  host: string | null;
+  statusMessage: string | null;
+  accounts: CopilotAccountSummary[];
+}
+export interface CopilotModelSummary {
+  id: string;
+  name: string;
+  vendor?: string;
+  supportsReasoningEffort: boolean;
+  supportedServiceTiers?: string[];
+}
+export interface CopilotAuthFlowState {
+  flowId: string;
+  status: 'pending' | 'completed' | 'failed' | 'cancelled';
+  userCode?: string;
+  verificationUri?: string;
+  expiresIn?: number;
+  interval?: number;
+  account?: { accountId: string; login: string; host: string };
+  error?: string;
+}
 export type VertexAuthMode = 'api-key' | 'service-account';
 export type LlmServiceTier = 'auto' | 'flex';
 export type LlmReasoningEffort = 'default' | 'none' | 'low' | 'medium' | 'high';

@@ -1,5 +1,6 @@
 import { createSign } from 'node:crypto';
 import { z } from 'zod';
+import { CopilotRuntimeManager, type CopilotAuthFlowState, type CopilotModelSummary, type CopilotStatusSummary, type CopilotToolSpec } from './copilot-runtime.js';
 import type { Asset, GeminiSafetyThreshold, GuideModule, Job, LlmProfile, LlmProviderKind, LlmReasoningEffort, LlmRunState, LlmRunStep, LlmServiceTier, Project, VertexAuthMode } from '../shared/types.js';
 import { Studio, StudioError } from './studio.js';
 import { id, now } from './store.js';
@@ -49,7 +50,7 @@ const copilotIntegrationIdSchema = z.string().max(256).regex(/^[\x20-\x7e]*$/, '
 
 export const llmProfileCreateSchema = z.object({
   name: z.string().trim().min(1).max(120),
-  provider: z.enum(['openai-compatible', 'gemini', 'vertex', 'anthropic']),
+  provider: z.enum(['openai-compatible', 'gemini', 'vertex', 'anthropic', 'github-copilot']),
   baseUrl: z.string().trim().max(500).default(''),
   model: z.string().trim().min(1).max(200),
   apiKey: z.string().max(16384).default(''),
@@ -69,11 +70,14 @@ export const llmProfileCreateSchema = z.object({
   streaming: z.boolean().optional(),
   isDefault: z.boolean().optional(),
 }).strict().superRefine((val, ctx) => {
-  if (val.provider !== 'vertex' && (!val.baseUrl || !isValidHttpUrl(val.baseUrl))) {
+  if (val.provider !== 'vertex' && val.provider !== 'github-copilot' && (!val.baseUrl || !isValidHttpUrl(val.baseUrl))) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['baseUrl'], message: '올바른 http:// 또는 https:// API 주소를 입력해 주세요.' });
   }
   if (val.provider === 'vertex' && val.baseUrl && !isValidHttpUrl(val.baseUrl)) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['baseUrl'], message: '올바른 http:// 또는 https:// API 주소를 입력해 주세요.' });
+  }
+  if (val.provider === 'github-copilot' && val.apiKey.trim().startsWith('ghp_')) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['apiKey'], message: '구형 클래식 PAT(ghp_)는 GitHub Copilot에서 지원되지 않습니다. [GitHub 로그인]을 사용하거나 gho_ / github_pat_ 토큰을 입력해 주세요.' });
   }
   if (val.provider === 'vertex') {
     const trimmedKey = val.apiKey.trim();
@@ -93,7 +97,7 @@ export const llmProfileCreateSchema = z.object({
 
 export const llmProfilePatchSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
-  provider: z.enum(['openai-compatible', 'gemini', 'vertex', 'anthropic']).optional(),
+  provider: z.enum(['openai-compatible', 'gemini', 'vertex', 'anthropic', 'github-copilot']).optional(),
   baseUrl: z.string().trim().max(500).optional(),
   model: z.string().trim().min(1).max(200).optional(),
   apiKey: z.string().max(16384).optional(),
@@ -122,6 +126,9 @@ export const llmProfilePatchSchema = z.object({
     } catch (err) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['apiKey'], message: err instanceof Error ? err.message : '올바른 Vertex JSON을 입력해 주세요.' });
     }
+  }
+  if (val.provider === 'github-copilot' && val.apiKey !== undefined && val.apiKey.trim().startsWith('ghp_')) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['apiKey'], message: '구형 클래식 PAT(ghp_)는 GitHub Copilot에서 지원되지 않습니다. [GitHub 로그인]을 사용하거나 gho_ / github_pat_ 토큰을 입력해 주세요.' });
   }
 });
 
@@ -1946,10 +1953,113 @@ export class LlmAgentManager {
   private readonly runs = new Map<string, { state: LlmRunState; abort: AbortController }>();
   private readonly retryDelaysMs: readonly number[];
   private readonly sleepDetectGapMs: number;
+  private readonly copilotRuntimes = new Map<string, CopilotRuntimeManager>();
+  private readonly injectedCopilotRuntime?: CopilotRuntimeManager;
 
-  constructor(options: { retryDelaysMs?: readonly number[]; sleepDetectGapMs?: number } = {}) {
+  constructor(options: { retryDelaysMs?: readonly number[]; sleepDetectGapMs?: number; copilotRuntime?: CopilotRuntimeManager } = {}) {
     this.retryDelaysMs = options.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
     this.sleepDetectGapMs = options.sleepDetectGapMs ?? 15_000;
+    this.injectedCopilotRuntime = options.copilotRuntime;
+  }
+
+  private getCopilotRuntime(studio: Studio): CopilotRuntimeManager {
+    if (this.injectedCopilotRuntime) return this.injectedCopilotRuntime;
+    const key = studio.store.dataDir;
+    let runtime = this.copilotRuntimes.get(key);
+    if (!runtime) {
+      runtime = new CopilotRuntimeManager(key);
+      this.copilotRuntimes.set(key, runtime);
+    }
+    return runtime;
+  }
+
+  async close(): Promise<void> {
+    for (const entry of this.runs.values()) entry.abort.abort();
+    const list = [...this.copilotRuntimes.values()];
+    this.copilotRuntimes.clear();
+    await Promise.all(list.map(r => r.close().catch(() => {})));
+  }
+
+  async copilotStatus(studio: Studio): Promise<CopilotStatusSummary> {
+    return this.getCopilotRuntime(studio).getStatus();
+  }
+
+  async copilotStartAuth(studio: Studio): Promise<CopilotAuthFlowState> {
+    return this.getCopilotRuntime(studio).startDeviceAuth();
+  }
+
+  copilotGetAuthFlow(studio: Studio, flowId: string): CopilotAuthFlowState {
+    const flow = this.getCopilotRuntime(studio).getAuthFlow(flowId);
+    if (!flow) throw new StudioError('진행 중인 GitHub 인증 세션을 찾을 수 없습니다.', 404);
+    return flow;
+  }
+
+  async copilotCancelAuthFlow(studio: Studio, flowId: string): Promise<{ ok: true }> {
+    return this.getCopilotRuntime(studio).cancelAuthFlow(flowId);
+  }
+
+  async copilotLogout(studio: Studio): Promise<{ ok: true; loggedOut: boolean }> {
+    return this.getCopilotRuntime(studio).logout();
+  }
+
+  async copilotListModels(studio: Studio, input: { profileId?: string; token?: string } = {}): Promise<CopilotModelSummary[]> {
+    let token = (input.token ?? '').trim();
+    if (!token && input.profileId) {
+      const profile = studio.store.getLlmProfile(input.profileId);
+      if (!profile) throw new StudioError('AI API 프로필을 찾을 수 없습니다.', 404);
+      token = studio.store.llmApiKey(input.profileId);
+    }
+    return this.getCopilotRuntime(studio).listModels(token || undefined);
+  }
+
+  private buildCopilotPromptPayload(
+    studio: Studio,
+    baseSystemPrompt: string,
+    conversation: Array<{ role: 'user' | 'assistant'; content: string }>,
+  ): { systemPrompt: string; prompt: string } {
+    const activeRisu = studio.store.getActiveRisuPreset(Boolean(studio.store.settings.allowMcpAgentCall));
+    const risu = activeRisu ? renderRisuPresetMessages(activeRisu) : null;
+    const before = risu ? [...risu.beforeChat] : [];
+    const after = risu ? [...risu.afterChat] : [];
+    const systemParts: string[] = [];
+    const preContextParts: string[] = [];
+    for (const item of before) {
+      if (item.role === 'system') systemParts.push(item.content);
+      else preContextParts.push(`${item.role === 'assistant' ? 'Assistant' : 'User'}: ${item.content}`);
+    }
+    const systemPrompt = systemParts.length
+      ? `${systemParts.join('\n\n')}\n\n---\n\n${baseSystemPrompt}`
+      : baseSystemPrompt;
+
+    const promptSections: string[] = [];
+    if (preContextParts.length) {
+      promptSections.push(preContextParts.join('\n\n'));
+    }
+    if (conversation.length <= 1) {
+      promptSections.push(conversation[0]?.content ?? '');
+    } else {
+      const prior = conversation.slice(0, -1).map(m => `${m.role === 'user' ? '[사용자]' : '[어시스턴트]'}\n${m.content}`).join('\n\n');
+      const latest = conversation[conversation.length - 1]!.content;
+      promptSections.push(`[이전 대화 기록]\n${prior}\n\n[현재 사용자 지시]\n${latest}`);
+    }
+    if (after.length) {
+      promptSections.push(after.map(m => m.content).join('\n\n'));
+    }
+    return { systemPrompt, prompt: promptSections.filter(Boolean).join('\n\n') };
+  }
+
+  private makeCopilotTools(
+    studio: Studio,
+    tools: ToolDef[],
+    allowQueueGeneration: boolean,
+    turnCtx: ReturnType<typeof createAgentTurnContext>,
+  ): CopilotToolSpec[] {
+    return tools.map(t => ({
+      name: t.name,
+      description: t.description,
+      parameters: t.parameters,
+      execute: async (args) => executeAgentTool(studio, t.name, args, allowQueueGeneration, turnCtx),
+    }));
   }
 
   private updateResumable(state: LlmRunState) {
@@ -2025,6 +2135,19 @@ export class LlmAgentManager {
     const profile = studio.store.getLlmProfile(profileId);
     if (!profile) throw new StudioError('AI API 프로필을 찾을 수 없습니다.', 404);
     const apiKey = studio.store.llmApiKey(profileId);
+    if (profile.provider === 'github-copilot') {
+      const result = await this.getCopilotRuntime(studio).runAgentTurn({
+        model: profile.model,
+        githubToken: apiKey || undefined,
+        systemPrompt: 'You are a connectivity test. Reply briefly with OK.',
+        prompt: 'Reply with OK.',
+        tools: [],
+        streaming: false,
+        signal: AbortSignal.timeout(35_000),
+        timeoutMs: 35_000,
+      });
+      return { ok: true as const, reply: result.text.trim() || 'OK', usage: result.usage };
+    }
     const initMessages = isGeminiFamily(profile.provider)
       ? [{ role: 'user', parts: [{ text: 'Reply with OK.' }] }]
       : [{ role: 'user', content: 'Reply with OK.' }];
@@ -2285,6 +2408,53 @@ export class LlmAgentManager {
       const baseSystemPrompt = buildChatSystemPrompt(studio, { folderId: state.folderId, projectId: state.projectId });
       const tools = buildAgentTools(studio, state.allowQueueGeneration, 'chat');
       const history = state.messages ?? [{ role: 'user' as const, content: state.instruction, at: state.startedAt }];
+      const turnCtx = createAgentTurnContext(studio);
+
+      if (profile.provider === 'github-copilot') {
+        const { systemPrompt, prompt } = this.buildCopilotPromptPayload(
+          studio,
+          baseSystemPrompt,
+          history.map(m => ({ role: m.role, content: m.content })),
+        );
+        const res = await this.getCopilotRuntime(studio).runAgentTurn({
+          model: profile.model,
+          githubToken: apiKey || undefined,
+          systemPrompt,
+          prompt,
+          tools: this.makeCopilotTools(studio, tools, state.allowQueueGeneration, turnCtx),
+          streaming: profile.streaming !== false,
+          reasoningEffort: profile.reasoningEffort,
+          serviceTier: profile.serviceTier,
+          signal,
+          onProgress: live => { state.liveStatus = live; },
+          onToolStart: toolName => {
+            this.pushStep(state, { kind: 'tool_call', tool: toolName, summary: `${toolName} 호출` });
+            this.persist(studio, state);
+          },
+          onToolEnd: (toolName, ok, errText) => {
+            this.pushStep(state, {
+              kind: ok ? 'tool_result' : 'error',
+              tool: toolName,
+              summary: ok ? `${toolName} 완료` : `${toolName} 오류: ${errText ?? ''}`,
+            });
+            this.persist(studio, state);
+          },
+        });
+        state.usage.inputTokens += res.usage.inputTokens;
+        state.usage.outputTokens += res.usage.outputTokens;
+        state.usage.totalTokens += res.usage.totalTokens;
+        if (signal.aborted) {
+          state.status = 'cancelled';
+        } else {
+          const replyText = res.text.trim() || '모델이 추가 텍스트 응답 없이 종료했습니다.';
+          state.reply = replyText;
+          state.messages = [...(state.messages ?? []), { role: 'assistant', content: replyText, at: now() }];
+          state.status = 'completed';
+          this.pushStep(state, { kind: 'assistant', summary: replyText.slice(0, 140) });
+        }
+        return;
+      }
+
       const { systemPrompt, messages, afterChatMessages } = buildStructuredMessagesWithRisu(
         profile.provider,
         studio,
@@ -2292,7 +2462,6 @@ export class LlmAgentManager {
         history.map(m => ({ role: m.role, content: m.content })),
       );
 
-      const turnCtx = createAgentTurnContext(studio);
       let finalReply = '';
       let lastFinishReason: string | undefined;
       let nudgedAfterEmpty = false;
@@ -2521,6 +2690,48 @@ export class LlmAgentManager {
     const { systemPrompt: baseSystemPrompt, compactBrief } = buildCompactBriefForAgent(studio, freshProject);
     const tools = buildAgentTools(studio, allowQueueGeneration);
     const userText = `사용자 지시:\n${instruction}\n\n대상 캐릭터 작업 브리프(JSON):\n${JSON.stringify(compactBrief)}`;
+    const turnCtx = createAgentTurnContext(studio);
+
+    if (profile.provider === 'github-copilot') {
+      const { systemPrompt, prompt } = this.buildCopilotPromptPayload(
+        studio,
+        baseSystemPrompt,
+        [{ role: 'user', content: userText }],
+      );
+      const res = await this.getCopilotRuntime(studio).runAgentTurn({
+        model: profile.model,
+        githubToken: apiKey || undefined,
+        systemPrompt,
+        prompt,
+        tools: this.makeCopilotTools(studio, tools, allowQueueGeneration, turnCtx),
+        streaming: profile.streaming !== false,
+        reasoningEffort: profile.reasoningEffort,
+        serviceTier: profile.serviceTier,
+        signal,
+        onProgress: live => { state.liveStatus = `[${project.name}] ${live}`; },
+        onToolStart: toolName => {
+          this.pushStep(state, { kind: 'tool_call', projectId: project.id, projectName: project.name, tool: toolName, summary: `${toolName} 호출` });
+          this.persist(studio, state);
+        },
+        onToolEnd: (toolName, ok, errText) => {
+          this.pushStep(state, {
+            kind: ok ? 'tool_result' : 'error',
+            projectId: project.id,
+            projectName: project.name,
+            tool: toolName,
+            summary: ok ? `${toolName} 완료` : `${toolName} 오류: ${errText ?? ''}`,
+          });
+          this.persist(studio, state);
+        },
+      });
+      state.usage.inputTokens += res.usage.inputTokens;
+      state.usage.outputTokens += res.usage.outputTokens;
+      state.usage.totalTokens += res.usage.totalTokens;
+      const finalReply = res.text.trim();
+      this.pushStep(state, { kind: 'assistant', projectId: project.id, projectName: project.name, summary: finalReply || '응답을 마쳤어요.' });
+      return finalReply;
+    }
+
     const { systemPrompt, messages, afterChatMessages } = buildStructuredMessagesWithRisu(
       profile.provider,
       studio,
@@ -2528,7 +2739,6 @@ export class LlmAgentManager {
       [{ role: 'user', content: userText }],
     );
 
-    const turnCtx = createAgentTurnContext(studio);
     let finalReply = '';
     for (;;) {
       if (signal.aborted) throw new Error('작업이 중단되었습니다.');

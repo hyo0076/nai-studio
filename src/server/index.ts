@@ -137,6 +137,15 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.patch('/api/llm/profiles/:id',(req,res)=>res.json(studio.store.updateLlmProfile(String(req.params.id),llmProfilePatchSchema.parse(req.body))));
   app.delete('/api/llm/profiles/:id',(req,res)=>{studio.store.deleteLlmProfile(String(req.params.id));res.json({ok:true});});
   app.post('/api/llm/profiles/:id/test',async(req,res)=>res.json(await llmAgent.testProfile(studio,String(req.params.id))));
+  app.get('/api/llm/copilot/status',async(_req,res)=>res.json(await llmAgent.copilotStatus(studio)));
+  app.post('/api/llm/copilot/auth/start',async(_req,res)=>res.status(201).json(await llmAgent.copilotStartAuth(studio)));
+  app.get('/api/llm/copilot/auth/:flowId',(req,res)=>res.json(llmAgent.copilotGetAuthFlow(studio,String(req.params.flowId))));
+  app.post('/api/llm/copilot/auth/:flowId/cancel',async(req,res)=>res.json(await llmAgent.copilotCancelAuthFlow(studio,String(req.params.flowId))));
+  app.post('/api/llm/copilot/auth/logout',async(_req,res)=>res.json(await llmAgent.copilotLogout(studio)));
+  app.post('/api/llm/copilot/models',async(req,res)=>{
+    const body=z.object({profileId:name.optional(),token:z.string().max(16384).optional()}).strict().parse(req.body??{});
+    res.json(await llmAgent.copilotListModels(studio,body));
+  });
   app.get('/api/llm/runs',(_req,res)=>res.json(llmAgent.listRuns(studio)));
   app.delete('/api/llm/runs',(_req,res)=>res.json(llmAgent.clearRuns(studio)));
   app.post('/api/llm/runs',(req,res)=>res.status(201).json(llmAgent.startRun(studio,req.body)));
@@ -358,9 +367,10 @@ export function startServer(){
   const release=acquireServerLock(DATA_DIR);let store:Store;
   try{store=new Store(DATA_DIR);}catch(error){release();throw error;}
   const studio=new Studio(store);let closing=false;
-  const shutdown=(exitCode=0)=>{if(closing)return;closing=true;server.close(()=>{});void studio.close().then(()=>{store.close();release();process.exit(exitCode);});};
+  const llmAgent=new LlmAgentManager();
+  const shutdown=(exitCode=0)=>{if(closing)return;closing=true;server.close(()=>{});void Promise.allSettled([llmAgent.close(),studio.close()]).then(()=>{store.close();release();process.exit(exitCode);});};
   let app:ReturnType<typeof createApp>;
-  try{app=createApp(studio,{port:PORT,shutdown:()=>shutdown()});}catch(error){void studio.close();store.close();release();throw error;}
+  try{app=createApp(studio,{port:PORT,shutdown:()=>shutdown(),llmAgent});}catch(error){void llmAgent.close();void studio.close();store.close();release();throw error;}
   const server=app.listen(PORT,'127.0.0.1',()=>console.log(`Nyoru Studio http://127.0.0.1:${PORT}`));
   server.on('error',e=>{console.error(e instanceof Error?e.message:'서버를 시작하지 못했습니다.');shutdown(1);});
   process.once('exit',release);process.on('SIGINT',()=>shutdown());process.on('SIGTERM',()=>shutdown());

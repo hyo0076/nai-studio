@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Bot, Check, Pencil, PlugZap, Plus, ShieldCheck, Star, Trash2, Upload, X } from 'lucide-react';
-import type { GeminiSafetyThreshold, LlmProfile, LlmProviderKind, LlmReasoningEffort, LlmServiceTier, StudioState, VertexAuthMode } from '../shared/types';
+import { AlertTriangle, Bot, Check, Copy, ExternalLink, LogIn, LogOut, Pencil, PlugZap, Plus, RefreshCw, ShieldCheck, Star, Trash2, Upload, X } from 'lucide-react';
+import type { CopilotAuthFlowState, CopilotModelSummary, CopilotStatusSummary, GeminiSafetyThreshold, LlmProfile, LlmProviderKind, LlmReasoningEffort, LlmServiceTier, StudioState, VertexAuthMode } from '../shared/types';
 import { api, errorMessage } from './api';
 import { Button, EmptyState, ErrorNotice, Field, IconButton, Toggle, useTask } from './components';
 import { RisuPresetPanel } from './RisuPresetPanel';
@@ -46,6 +46,7 @@ const PROVIDER_PRESETS: QuickPreset[] = [
   { label: 'Vertex AI (API 키)', name: 'Vertex AI', provider: 'vertex', baseUrl: 'https://aiplatform.googleapis.com/v1', model: 'gemini-2.5-pro', vertexAuthMode: 'api-key', vertexLocation: 'global' },
   { label: 'Vertex AI (JSON)', name: 'Vertex AI (JSON)', provider: 'vertex', baseUrl: 'https://aiplatform.googleapis.com/v1', model: 'gemini-2.5-pro', vertexAuthMode: 'service-account', vertexLocation: 'global' },
   { label: 'Anthropic Claude', name: 'Claude', provider: 'anthropic', baseUrl: 'https://api.anthropic.com/v1', model: 'claude-sonnet-4-20250514' },
+  { label: 'GitHub Copilot (공식)', name: 'GitHub Copilot', provider: 'github-copilot', baseUrl: '', model: 'gpt-4.1' },
   { label: 'GitHub / 프록시', name: 'GitHub', provider: 'openai-compatible', baseUrl: 'https://api.individual.githubcopilot.com/chat/completions', model: 'openai/gpt-4.1', warnTos: true },
   { label: 'DeepSeek', name: 'DeepSeek', provider: 'openai-compatible', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
   { label: '로컬/프록시', name: '로컬 LLM', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' },
@@ -56,6 +57,7 @@ const PROVIDER_LABELS: Record<LlmProviderKind, string> = {
   gemini: 'Google Gemini',
   vertex: 'Google Vertex AI',
   anthropic: 'Anthropic Claude',
+  'github-copilot': 'GitHub Copilot (공식)',
 };
 
 export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refresh: () => Promise<void> }) {
@@ -88,8 +90,18 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
   const [topPromptSaved, setTopPromptSaved] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; text: string }>>({});
+  const [copilotStatus, setCopilotStatus] = useState<CopilotStatusSummary | null>(null);
+  const [copilotLoading, setCopilotLoading] = useState(false);
+  const [copilotFlow, setCopilotFlow] = useState<CopilotAuthFlowState | null>(null);
+  const [copilotBusy, setCopilotBusy] = useState(false);
+  const [copilotModels, setCopilotModels] = useState<CopilotModelSummary[]>([]);
+  const [copilotModelsLoading, setCopilotModelsLoading] = useState(false);
+  const [copilotNotice, setCopilotNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [clearCopilotToken, setClearCopilotToken] = useState(false);
   const task = useTask(refresh);
   const allowMcpAgentCall = Boolean(state.settings.allowMcpAgentCall);
+  const editingProfile = editingId ? profiles.find(p => p.id === editingId) ?? null : null;
 
   useEffect(() => { setTopSystemPrompt(state.settings.agentSystemPrompt ?? ''); }, [state.settings.agentSystemPrompt]);
 
@@ -105,6 +117,132 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
   };
 
   useEffect(() => { void loadProfiles(); }, []);
+
+  const loadCopilotStatus = async () => {
+    setCopilotLoading(true);
+    try {
+      const status = await api<CopilotStatusSummary>('/api/llm/copilot/status');
+      setCopilotStatus(status);
+      return status;
+    } catch (error) {
+      setCopilotNotice({ ok: false, text: errorMessage(error) });
+      return null;
+    } finally {
+      setCopilotLoading(false);
+    }
+  };
+
+  const loadCopilotModels = async (opts?: { profileId?: string; token?: string }) => {
+    setCopilotModelsLoading(true);
+    setCopilotNotice(null);
+    try {
+      const payload: { profileId?: string; token?: string } = {};
+      const pid = opts?.profileId ?? (editingId ?? undefined);
+      const tok = opts?.token !== undefined ? opts.token : (clearCopilotToken ? '' : apiKey.trim());
+      if (tok) payload.token = tok;
+      else if (pid && !clearCopilotToken) payload.profileId = pid;
+      const list = await api<CopilotModelSummary[]>('/api/llm/copilot/models', 'POST', payload);
+      setCopilotModels(list);
+      if (list.length > 0 && !model.trim()) {
+        setModel(list[0]!.id);
+      }
+      setCopilotNotice({ ok: true, text: `사용 가능한 Copilot 모델 ${list.length}개를 불러왔어요.` });
+    } catch (error) {
+      setCopilotNotice({ ok: false, text: errorMessage(error) });
+    } finally {
+      setCopilotModelsLoading(false);
+    }
+  };
+
+  const startCopilotAuth = async () => {
+    setCopilotBusy(true);
+    setCopilotNotice(null);
+    setCopiedCode(false);
+    try {
+      const flow = await api<CopilotAuthFlowState>('/api/llm/copilot/auth/start', 'POST', {});
+      setCopilotFlow(flow);
+      if (flow.status === 'completed') {
+        await loadCopilotStatus();
+        setCopilotNotice({ ok: true, text: `GitHub 로그인 완료! (${flow.account ? `@${flow.account.login}` : '연결됨'})` });
+        void loadCopilotModels({ token: '' });
+      }
+    } catch (error) {
+      setCopilotNotice({ ok: false, text: errorMessage(error) });
+    } finally {
+      setCopilotBusy(false);
+    }
+  };
+
+  const cancelCopilotAuth = async () => {
+    if (!copilotFlow) return;
+    setCopilotBusy(true);
+    try {
+      await api(`/api/llm/copilot/auth/${copilotFlow.flowId}/cancel`, 'POST', {});
+      setCopilotFlow(null);
+      setCopilotNotice({ ok: false, text: 'GitHub 로그인 인증을 취소했어요.' });
+    } catch (error) {
+      setCopilotNotice({ ok: false, text: errorMessage(error) });
+    } finally {
+      setCopilotBusy(false);
+    }
+  };
+
+  const logoutCopilot = async () => {
+    setCopilotBusy(true);
+    setCopilotNotice(null);
+    try {
+      await api('/api/llm/copilot/auth/logout', 'POST', {});
+      setCopilotFlow(null);
+      setCopilotModels([]);
+      await loadCopilotStatus();
+      setCopilotNotice({ ok: true, text: 'GitHub Copilot 계정을 로그아웃했어요.' });
+    } catch (error) {
+      setCopilotNotice({ ok: false, text: errorMessage(error) });
+    } finally {
+      setCopilotBusy(false);
+    }
+  };
+
+  const copyDeviceCode = async (code: string) => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 1800);
+    } catch {
+      setCopilotNotice({ ok: false, text: '클립보드 복사에 실패했어요. 위 코드를 직접 드래그해 복사해 주세요.' });
+    }
+  };
+
+  useEffect(() => {
+    if (provider === 'github-copilot') {
+      void loadCopilotStatus();
+    }
+  }, [provider]);
+
+  useEffect(() => {
+    if (!copilotFlow || copilotFlow.status !== 'pending') return;
+    let disposed = false;
+    const poll = () => {
+      void api<CopilotAuthFlowState>(`/api/llm/copilot/auth/${copilotFlow.flowId}`).then(next => {
+        if (disposed) return;
+        setCopilotFlow(next);
+        if (next.status === 'completed') {
+          void loadCopilotStatus();
+          setCopilotNotice({ ok: true, text: `GitHub 로그인 완료! (${next.account ? `@${next.account.login}` : '연결됨'})` });
+          void loadCopilotModels({ token: '' });
+        } else if (next.status === 'failed') {
+          setCopilotNotice({ ok: false, text: next.error || 'GitHub 로그인에 실패했어요.' });
+        } else if (next.status === 'cancelled') {
+          setCopilotNotice({ ok: false, text: 'GitHub 로그인이 취소되었어요.' });
+        }
+      }).catch(() => {});
+    };
+    const timer = setInterval(poll, 1500);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+    };
+  }, [copilotFlow?.flowId, copilotFlow?.status]);
 
   const resetForm = () => {
     setEditingId(null);
@@ -129,6 +267,8 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
     setStreaming(true);
     setIsDefault(profiles.length === 0);
     setShowTosWarning(false);
+    setClearCopilotToken(false);
+    setCopilotNotice(null);
   };
 
   const applyPreset = (preset: QuickPreset) => {
@@ -142,6 +282,7 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
       setVertexAuthMode(preset.vertexAuthMode ?? 'api-key');
       setVertexLocation(preset.vertexLocation ?? 'global');
     }
+    setClearCopilotToken(false);
     setShowTosWarning(Boolean(preset.warnTos));
   };
 
@@ -181,12 +322,14 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
     setGeminiSafetyThreshold(profile.geminiSafetyThreshold ?? 'default');
     setStreaming(profile.streaming !== false);
     setIsDefault(profile.isDefault);
-    setShowTosWarning(/github|copilot/i.test(profile.baseUrl));
+    setClearCopilotToken(false);
+    setShowTosWarning(profile.provider !== 'github-copilot' && /github|copilot/i.test(profile.baseUrl));
   };
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     await task.run(async () => {
+      const normalizedBaseUrl = provider === 'github-copilot' ? '' : baseUrl.trim();
       const sharedTuning = {
         copilotIntegrationId: provider === 'openai-compatible' ? copilotIntegrationId.trim() : '',
         ...(provider === 'vertex' ? {
@@ -209,17 +352,18 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
         const body: Record<string, unknown> = {
           name: name.trim(),
           provider,
-          baseUrl: baseUrl.trim(),
+          baseUrl: normalizedBaseUrl,
           model: model.trim(),
           ...sharedTuning,
         };
-        if (apiKey.trim()) body.apiKey = apiKey.trim();
+        if (provider === 'github-copilot' && clearCopilotToken) body.apiKey = '';
+        else if (apiKey.trim()) body.apiKey = apiKey.trim();
         await api(`/api/llm/profiles/${editingId}`, 'PATCH', body);
       } else {
         await api('/api/llm/profiles', 'POST', {
           name: name.trim(),
           provider,
-          baseUrl: baseUrl.trim(),
+          baseUrl: normalizedBaseUrl,
           model: model.trim(),
           apiKey: apiKey.trim(),
           ...sharedTuning,
@@ -249,7 +393,7 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
     }
   };
 
-  const isTosWarnTarget = showTosWarning || /github|copilot/i.test(baseUrl);
+  const isTosWarnTarget = provider !== 'github-copilot' && (showTosWarning || /github|copilot/i.test(baseUrl));
 
   return <div className="settings-content">
     <div className={`ai-style-permission-box ${allowMcpAgentCall ? 'unlocked' : ''}`}>
@@ -329,7 +473,7 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
             <span className="llm-model-badge">{profile.model}</span>
           </div>
           <div className="account-summary">
-            <span>키: {profile.keyHint}</span>
+            <span>{profile.provider === 'github-copilot' ? '인증' : '키'}: {profile.keyHint}</span>
             {profile.provider === 'vertex' && (
               <>
                 <span className="tag">{profile.vertexAuthMode === 'service-account' ? 'JSON 인증' : 'API 키'}</span>
@@ -340,8 +484,8 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
             {profile.serviceTier === 'flex' && <span className="tag accent">Flex</span>}
             <span>스트리밍: {profile.streaming === false ? 'OFF' : 'ON'}</span>
             {profile.reasoningEffort && profile.reasoningEffort !== 'default' && <span>추론: {profile.reasoningEffort}</span>}
-            {profile.temperature != null && <span>온도: {profile.temperature}</span>}
-            <span title={profile.baseUrl}>{profile.baseUrl}</span>
+            {profile.provider !== 'github-copilot' && profile.temperature != null && <span>온도: {profile.temperature}</span>}
+            {profile.baseUrl && <span title={profile.baseUrl}>{profile.baseUrl}</span>}
           </div>
           {result && <p className={result.ok ? 'llm-test-ok' : 'error-text'}>{result.text}</p>}
           <div className="button-row">
@@ -402,17 +546,115 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
           <select value={provider} onChange={event => {
             const next = event.target.value as LlmProviderKind;
             setProvider(next);
-            if (next === 'vertex' && (!baseUrl.trim() || /api\.openai\.com|generativelanguage\.googleapis\.com|api\.anthropic\.com/.test(baseUrl))) {
+            if (next === 'github-copilot') {
+              setBaseUrl('');
+              setCopilotIntegrationId('');
+              setShowTosWarning(false);
+            } else if (next === 'vertex' && (!baseUrl.trim() || /api\.openai\.com|generativelanguage\.googleapis\.com|api\.anthropic\.com/.test(baseUrl))) {
               setBaseUrl('https://aiplatform.googleapis.com/v1');
+            } else if (!baseUrl.trim()) {
+              if (next === 'openai-compatible') setBaseUrl('https://api.openai.com/v1');
+              else if (next === 'gemini') setBaseUrl('https://generativelanguage.googleapis.com/v1beta');
+              else if (next === 'anthropic') setBaseUrl('https://api.anthropic.com/v1');
             }
           }}>
             <option value="openai-compatible">OpenAI 호환 (OpenAI · OpenRouter · DeepSeek · Ollama 등)</option>
             <option value="gemini">Google Gemini (generativelanguage)</option>
             <option value="vertex">Google Vertex AI (API 키 / 서비스 계정 JSON)</option>
             <option value="anthropic">Anthropic Claude (/v1/messages)</option>
+            <option value="github-copilot">GitHub Copilot (공식 SDK 로그인 · gho_ / github_pat_)</option>
           </select>
         </Field>
       </div>
+
+      {provider === 'github-copilot' && (
+        <div className="copilot-auth-card">
+          <div className="copilot-auth-head">
+            <div className="copilot-auth-title">
+              <strong>GitHub Copilot 공식 인증</strong>
+              {copilotLoading && !copilotStatus ? (
+                <span className="tag">상태 확인 중…</span>
+              ) : copilotStatus?.copilotAccountReady ? (
+                <span className="tag accent">연결됨 · @{copilotStatus.login}</span>
+              ) : copilotStatus?.authenticated && copilotStatus.authType === 'gh-cli' ? (
+                <span className="tag">gh CLI 감지 (@{copilotStatus.login}) · 공식 로그인 권장</span>
+              ) : (
+                <span className="tag">미연결</span>
+              )}
+            </div>
+            <div className="button-row">
+              <Button type="button" disabled={copilotLoading || copilotBusy} onClick={() => void loadCopilotStatus()}>
+                <RefreshCw size={14} />새로고침
+              </Button>
+              {(copilotStatus?.copilotAccountReady || (copilotStatus?.accounts.length ?? 0) > 0) && (
+                <Button type="button" disabled={copilotBusy} onClick={() => void logoutCopilot()}>
+                  <LogOut size={14} />로그아웃
+                </Button>
+              )}
+            </div>
+          </div>
+
+          <p className="copilot-auth-desc">
+            {copilotStatus?.copilotAccountReady
+              ? `공식 GitHub Copilot 계정(@${copilotStatus.login})으로 연결되어 있어요. 아래 토큰 칸을 비워 두면 이 로그인으로 자동 호출돼요.`
+              : copilotStatus?.authenticated && copilotStatus.authType === 'gh-cli'
+                ? `PC의 gh CLI 계정(@${copilotStatus.login})이 감지되었지만 Copilot 권한이 없을 수 있어요. 아래 [GitHub 로그인]으로 공식 인증하거나 gho_ / github_pat_ 토큰을 입력해 주세요.`
+                : '공식 GitHub Copilot SDK를 통해 안전하게 로그인해요. [GitHub 로그인]을 누르면 8자리 인증 코드가 발급되며, 브라우저에서 입력하면 바로 연결돼요. (또는 아래에 gho_ / github_pat_ 토큰을 직접 입력해도 됩니다.)'}
+          </p>
+
+          {copilotFlow?.status === 'pending' ? (
+            <div className="copilot-device-box">
+              <div className="copilot-device-row">
+                <div className="copilot-device-code-wrap">
+                  <span className="field-hint">GitHub 인증 코드</span>
+                  <code className="copilot-device-code">{copilotFlow.userCode || '코드 발급 중…'}</code>
+                </div>
+                <div className="button-row">
+                  {copilotFlow.userCode && (
+                    <Button type="button" onClick={() => void copyDeviceCode(copilotFlow.userCode!)}>
+                      {copiedCode ? <><Check size={14} />복사됨</> : <><Copy size={14} />코드 복사</>}
+                    </Button>
+                  )}
+                  <a
+                    className="button primary"
+                    href={copilotFlow.verificationUri || 'https://github.com/login/device'}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    <ExternalLink size={14} />GitHub 인증 페이지 열기
+                  </a>
+                  <Button type="button" disabled={copilotBusy} onClick={() => void cancelCopilotAuth()}>
+                    <X size={14} />취소
+                  </Button>
+                </div>
+              </div>
+              <p className="field-hint">GitHub 페이지에서 위 코드를 입력하고 승인하면 자동으로 연결이 완료돼요…</p>
+            </div>
+          ) : (
+            <div className="button-row">
+              <Button
+                type="button"
+                variant={copilotStatus?.copilotAccountReady ? undefined : 'primary'}
+                busy={copilotBusy}
+                onClick={() => void startCopilotAuth()}
+              >
+                <LogIn size={15} />{copilotStatus?.copilotAccountReady ? '다른 GitHub 계정으로 로그인' : 'GitHub 로그인 (공식 인증)'}
+              </Button>
+              <Button
+                type="button"
+                busy={copilotModelsLoading}
+                onClick={() => void loadCopilotModels()}
+              >
+                <RefreshCw size={14} />모델 목록 불러오기
+              </Button>
+            </div>
+          )}
+
+          {copilotNotice && (
+            <p className={copilotNotice.ok ? 'llm-test-ok' : 'error-text'}>{copilotNotice.text}</p>
+          )}
+        </div>
+      )}
 
       {provider === 'vertex' && (
         <>
@@ -451,20 +693,73 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
         </>
       )}
 
-      <div className="form-grid">
-        <Field label="API Base URL" hint={provider === 'vertex' ? '기본값 https://aiplatform.googleapis.com/v1 (커스텀 프록시 주소도 가능)' : '예: https://api.openai.com/v1'}>
-          <input value={baseUrl} onChange={event => setBaseUrl(event.target.value)} placeholder={provider === 'vertex' ? 'https://aiplatform.googleapis.com/v1' : 'https://api.openai.com/v1'} required={provider !== 'vertex'} spellCheck={false} />
+      {provider === 'github-copilot' ? (
+        <Field
+          label="모델 ID"
+          hint="위 [모델 목록 불러오기]로 내 계정이 사용 가능한 모델을 조회해 클릭하거나 직접 입력하세요. 예: gpt-4.1, claude-sonnet-4.5, gemini-2.5-pro"
+        >
+          <input value={model} onChange={event => setModel(event.target.value)} placeholder="예: gpt-4.1" required spellCheck={false} />
+          {copilotModels.length > 0 && (
+            <div className="llm-preset-chips copilot-model-chips" role="group" aria-label="Copilot 사용 가능 모델">
+              {copilotModels.map(m => (
+                <button
+                  type="button"
+                  key={m.id}
+                  className={`llm-preset-chip ${model === m.id ? 'active' : ''}`}
+                  title={`${m.name}${m.vendor ? ` · ${m.vendor}` : ''}`}
+                  onClick={() => setModel(m.id)}
+                >
+                  {m.id}
+                </button>
+              ))}
+            </div>
+          )}
         </Field>
-        <Field label="모델 ID" hint="예: gpt-4.1, gemini-2.5-pro, gemini-2.5-flash, claude-sonnet-4-20250514">
-          <input value={model} onChange={event => setModel(event.target.value)} placeholder="사용할 모델 이름" required spellCheck={false} />
-        </Field>
-      </div>
+      ) : (
+        <div className="form-grid">
+          <Field label="API Base URL" hint={provider === 'vertex' ? '기본값 https://aiplatform.googleapis.com/v1 (커스텀 프록시 주소도 가능)' : '예: https://api.openai.com/v1'}>
+            <input value={baseUrl} onChange={event => setBaseUrl(event.target.value)} placeholder={provider === 'vertex' ? 'https://aiplatform.googleapis.com/v1' : 'https://api.openai.com/v1'} required={provider !== 'vertex'} spellCheck={false} />
+          </Field>
+          <Field label="모델 ID" hint="예: gpt-4.1, gemini-2.5-pro, gemini-2.5-flash, claude-sonnet-4-20250514">
+            <input value={model} onChange={event => setModel(event.target.value)} placeholder="사용할 모델 이름" required spellCheck={false} />
+          </Field>
+        </div>
+      )}
 
       {provider === 'openai-compatible' && <Field label="Copilot-Integration-Id (선택)" hint="사용 권한이 있는 통합 ID를 입력하세요. 비워 두면 헤더를 보내지 않습니다.">
         <input value={copilotIntegrationId} onChange={event => setCopilotIntegrationId(event.target.value)} maxLength={256} spellCheck={false} placeholder="Integration ID" />
       </Field>}
 
-      {provider === 'vertex' && vertexAuthMode === 'service-account' ? (
+      {provider === 'github-copilot' ? (
+        <Field
+          label="GitHub 토큰 직접 입력 (선택 · gho_ / github_pat_)"
+          hint={editingId
+            ? '비워 두면 기존 설정(공식 로그인 또는 저장된 토큰)을 그대로 유지해요.'
+            : '위 [GitHub 로그인]을 쓰면 비워 두세요. 직접 넣을 때는 gho_ OAuth 토큰 또는 Fine-grained github_pat_ 토큰만 지원돼요 (구형 ghp_ PAT 미지원).'}
+        >
+          <input
+            type="password"
+            value={apiKey}
+            disabled={clearCopilotToken}
+            onChange={event => setApiKey(event.target.value)}
+            placeholder={editingId ? '변경할 때만 gho_ / github_pat_ 토큰 입력' : '비워 두면 공식 로그인 사용 · 또는 gho_... / github_pat_...'}
+            autoComplete="new-password"
+            spellCheck={false}
+          />
+          {editingProfile?.provider === 'github-copilot' && editingProfile.keyHint !== 'Copilot 로그인' && (
+            <div style={{ marginTop: 6 }}>
+              <Toggle
+                label={`저장된 토큰(${editingProfile.keyHint})을 비우고 공식 GitHub 로그인으로 전환`}
+                checked={clearCopilotToken}
+                onChange={checked => {
+                  setClearCopilotToken(checked);
+                  if (checked) setApiKey('');
+                }}
+              />
+            </div>
+          )}
+        </Field>
+      ) : provider === 'vertex' && vertexAuthMode === 'service-account' ? (
         <Field
           label="GCP 서비스 계정 JSON 키"
           hint={editingId ? '비워 두면 기존에 암호화 저장된 JSON 키를 그대로 유지해요.' : 'GCP IAM → 서비스 계정 → 키(JSON) 파일 내용을 그대로 붙여넣거나 아래 버튼으로 불러오세요.'}
@@ -533,56 +828,60 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
         </div>
       </div>
 
-      <div className="field">
-        <span className="field-label">온도 (Temperature)</span>
-        <div className="llm-preset-chips" role="group" aria-label="온도 선택">
-          {TEMPERATURE_PRESETS.map(([val, lbl]) => (
-            <button type="button" key={lbl} className={`llm-preset-chip ${temperature === val ? 'active' : ''}`} onClick={() => setTemperature(val)}>
-              {lbl}
-            </button>
-          ))}
-          <input
-            type="number"
-            min={0}
-            max={2}
-            step={0.1}
-            aria-label="온도 직접 입력"
-            className="llm-temp-input"
-            placeholder="직접 입력"
-            value={temperature ?? ''}
-            onChange={event => setTemperature(event.target.value === '' ? null : Number(event.target.value))}
-          />
-        </div>
-      </div>
+      {provider !== 'github-copilot' && (
+        <>
+          <div className="field">
+            <span className="field-label">온도 (Temperature)</span>
+            <div className="llm-preset-chips" role="group" aria-label="온도 선택">
+              {TEMPERATURE_PRESETS.map(([val, lbl]) => (
+                <button type="button" key={lbl} className={`llm-preset-chip ${temperature === val ? 'active' : ''}`} onClick={() => setTemperature(val)}>
+                  {lbl}
+                </button>
+              ))}
+              <input
+                type="number"
+                min={0}
+                max={2}
+                step={0.1}
+                aria-label="온도 직접 입력"
+                className="llm-temp-input"
+                placeholder="직접 입력"
+                value={temperature ?? ''}
+                onChange={event => setTemperature(event.target.value === '' ? null : Number(event.target.value))}
+              />
+            </div>
+          </div>
 
-      <details className="risu-group">
-        <summary>고급 API 공식 파라미터 (Top-P · 최대 출력 토큰 · 패널티 · Gemini Safety 설정)</summary>
-        <div className="risu-controls-grid">
-          <Field label="Top-P (0 ~ 1)" hint="비워 두면 모델 기본값 사용">
-            <input type="number" min={0} max={1} step={0.05} placeholder="모델 기본" value={topP ?? ''} onChange={e => setTopP(e.target.value === '' ? null : Number(e.target.value))} />
-          </Field>
-          <Field label="최대 출력 토큰 (max_tokens)" hint="256 ~ 65536 · 비워 두면 기본값">
-            <input type="number" min={256} max={65536} step={256} placeholder="모델 기본" value={maxTokens ?? ''} onChange={e => setMaxTokens(e.target.value === '' ? null : Number(e.target.value))} />
-          </Field>
-          <Field label="Frequency Penalty (-2 ~ 2)" hint="OpenAI 호환 API 표준">
-            <input type="number" min={-2} max={2} step={0.1} placeholder="모델 기본" value={frequencyPenalty ?? ''} onChange={e => setFrequencyPenalty(e.target.value === '' ? null : Number(e.target.value))} />
-          </Field>
-          <Field label="Presence Penalty (-2 ~ 2)" hint="OpenAI 호환 API 표준">
-            <input type="number" min={-2} max={2} step={0.1} placeholder="모델 기본" value={presencePenalty ?? ''} onChange={e => setPresencePenalty(e.target.value === '' ? null : Number(e.target.value))} />
-          </Field>
-          {(provider === 'gemini' || provider === 'vertex') && (
-            <Field label="Gemini / Vertex Safety Settings 임계값" hint="Google Gemini · Vertex AI 공식 safetySettings 파라미터">
-              <select value={geminiSafetyThreshold} onChange={e => setGeminiSafetyThreshold(e.target.value as GeminiSafetyThreshold)}>
-                <option value="default">API 기본값 (미지정)</option>
-                <option value="BLOCK_MEDIUM_AND_ABOVE">BLOCK_MEDIUM_AND_ABOVE</option>
-                <option value="BLOCK_ONLY_HIGH">BLOCK_ONLY_HIGH</option>
-                <option value="BLOCK_NONE">BLOCK_NONE</option>
-                <option value="OFF">OFF</option>
-              </select>
-            </Field>
-          )}
-        </div>
-      </details>
+          <details className="risu-group">
+            <summary>고급 API 공식 파라미터 (Top-P · 최대 출력 토큰 · 패널티 · Gemini Safety 설정)</summary>
+            <div className="risu-controls-grid">
+              <Field label="Top-P (0 ~ 1)" hint="비워 두면 모델 기본값 사용">
+                <input type="number" min={0} max={1} step={0.05} placeholder="모델 기본" value={topP ?? ''} onChange={e => setTopP(e.target.value === '' ? null : Number(e.target.value))} />
+              </Field>
+              <Field label="최대 출력 토큰 (max_tokens)" hint="256 ~ 65536 · 비워 두면 기본값">
+                <input type="number" min={256} max={65536} step={256} placeholder="모델 기본" value={maxTokens ?? ''} onChange={e => setMaxTokens(e.target.value === '' ? null : Number(e.target.value))} />
+              </Field>
+              <Field label="Frequency Penalty (-2 ~ 2)" hint="OpenAI 호환 API 표준">
+                <input type="number" min={-2} max={2} step={0.1} placeholder="모델 기본" value={frequencyPenalty ?? ''} onChange={e => setFrequencyPenalty(e.target.value === '' ? null : Number(e.target.value))} />
+              </Field>
+              <Field label="Presence Penalty (-2 ~ 2)" hint="OpenAI 호환 API 표준">
+                <input type="number" min={-2} max={2} step={0.1} placeholder="모델 기본" value={presencePenalty ?? ''} onChange={e => setPresencePenalty(e.target.value === '' ? null : Number(e.target.value))} />
+              </Field>
+              {(provider === 'gemini' || provider === 'vertex') && (
+                <Field label="Gemini / Vertex Safety Settings 임계값" hint="Google Gemini · Vertex AI 공식 safetySettings 파라미터">
+                  <select value={geminiSafetyThreshold} onChange={e => setGeminiSafetyThreshold(e.target.value as GeminiSafetyThreshold)}>
+                    <option value="default">API 기본값 (미지정)</option>
+                    <option value="BLOCK_MEDIUM_AND_ABOVE">BLOCK_MEDIUM_AND_ABOVE</option>
+                    <option value="BLOCK_ONLY_HIGH">BLOCK_ONLY_HIGH</option>
+                    <option value="BLOCK_NONE">BLOCK_NONE</option>
+                    <option value="OFF">OFF</option>
+                  </select>
+                </Field>
+              )}
+            </div>
+          </details>
+        </>
+      )}
 
       <Toggle
         label="스트리밍 응답 사용 (긴 추론·타임아웃 방지)"
