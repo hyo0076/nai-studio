@@ -706,7 +706,7 @@ export class LlmAgentManager {
   async testProfile(studio: Studio, profileId: string) {
     const profile = studio.store.getLlmProfile(profileId);
     if (!profile) throw new StudioError('AI API 프로필을 찾을 수 없습니다.', 404);
-    if (profile.provider !== 'vertex' || profile.baseUrl.trim()) {
+    if ((profile.provider !== 'vertex' && profile.provider !== 'github-copilot') || profile.baseUrl.trim()) {
       assertSafeLlmBaseUrl(profile.baseUrl, this.selfPort);
     }
     const apiKey = studio.store.llmApiKey(profileId);
@@ -750,7 +750,7 @@ export class LlmAgentManager {
       ? profiles.find(p => p.id === input.profileId)
       : (profiles.find(p => p.isDefault) ?? profiles[0]);
     if (!baseProfile) throw new StudioError('먼저 [설정 → 내장 AI API]에서 사용할 API 프로필을 등록해 주세요.');
-    if (baseProfile.provider !== 'vertex' || baseProfile.baseUrl.trim()) {
+    if ((baseProfile.provider !== 'vertex' && baseProfile.provider !== 'github-copilot') || baseProfile.baseUrl.trim()) {
       assertSafeLlmBaseUrl(baseProfile.baseUrl, this.selfPort);
     }
     const profile: LlmProfile = {
@@ -864,7 +864,7 @@ export class LlmAgentManager {
       ?? profiles.find(p => p.isDefault)
       ?? profiles[0];
     if (!baseProfile) throw new StudioError('먼저 [설정 → 내장 AI API]에서 사용할 API 프로필을 등록해 주세요.');
-    if (baseProfile.provider !== 'vertex' || baseProfile.baseUrl.trim()) {
+    if ((baseProfile.provider !== 'vertex' && baseProfile.provider !== 'github-copilot') || baseProfile.baseUrl.trim()) {
       assertSafeLlmBaseUrl(baseProfile.baseUrl, this.selfPort);
     }
     const profile: LlmProfile = {
@@ -1154,7 +1154,7 @@ export class LlmAgentManager {
     const profiles = studio.store.listLlmProfiles();
     const profile = profiles.find(p => p.id === existing.profileId) ?? profiles.find(p => p.isDefault) ?? profiles[0];
     if (!profile) throw new StudioError('먼저 [설정 → 내장 AI API]에서 사용할 API 프로필을 등록해 주세요.');
-    if (profile.provider !== 'vertex' || profile.baseUrl.trim()) {
+    if ((profile.provider !== 'vertex' && profile.provider !== 'github-copilot') || profile.baseUrl.trim()) {
       assertSafeLlmBaseUrl(profile.baseUrl, this.selfPort);
     }
     const apiKey = studio.store.llmApiKey(profile.id);
