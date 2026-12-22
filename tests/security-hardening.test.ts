@@ -21,6 +21,7 @@ import {
   validateLlmBaseUrlError,
   validateServiceAccountJsonText,
 } from '../src/server/llm-agent.js';
+import type { CopilotRuntimeManager, CopilotTurnOptions } from '../src/server/copilot-runtime.js';
 import { generateImage, NovelAIError } from '../src/server/novelai.js';
 import { evaluateCbs, parseRisuPresetFile } from '../src/server/risup.js';
 import { applyUpdateZipBuffer, checkGithubUpdate, normalizeGithubRepo } from '../src/server/updater.js';
@@ -204,6 +205,104 @@ test('validateLlmBaseUrlError blocks SSRF vectors and allows GitHub Copilot v0.3
   for (const url of blocked) {
     assert.ok(validateLlmBaseUrlError(url, 3210), `Expected blocked: ${url}`);
   }
+});
+
+test('github-copilot empty baseUrl skips the SSRF guard while empty/non-Copilot baseUrl still fails closed', async t => {
+  // Creation schema only waives URL presence for github-copilot; empty baseUrl for other providers is rejected.
+  const copilotInput = llmProfileCreateSchema.parse({
+    name: 'Copilot OAuth',
+    provider: 'github-copilot',
+    baseUrl: '',
+    model: 'gpt-4.1',
+    apiKey: '',
+  });
+  assert.equal(copilotInput.baseUrl, '');
+  assert.ok(validateLlmBaseUrlError('', 3210));
+  for (const provider of ['openai-compatible', 'gemini', 'anthropic'] as const) {
+    assert.throws(() => llmProfileCreateSchema.parse({
+      name: 'Empty',
+      provider,
+      baseUrl: '',
+      model: 'm',
+      apiKey: '',
+    }), /API 주소/, `Empty baseUrl must be rejected for ${provider}`);
+  }
+
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'nai-copilot-empty-baseurl-'));
+  const store = new Store(dir, Buffer.alloc(32, 7));
+  const studio = new Studio(store, { startWorker: false });
+  const ranModels: string[] = [];
+  const fakeRuntime = {
+    async close() {},
+    async runAgentTurn(opts: CopilotTurnOptions) {
+      ranModels.push(opts.model);
+      return { text: 'OK', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 }, finishReason: 'stop' };
+    },
+  };
+  const agent = new LlmAgentManager({
+    selfPort: 3210,
+    copilotRuntime: fakeRuntime as unknown as CopilotRuntimeManager,
+  });
+  t.after(async () => {
+    await agent.close();
+    await studio.close();
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // github-copilot with empty baseUrl reaches the Copilot runtime instead of failing the baseUrl SSRF guard.
+  const copilotProfile = store.addLlmProfile({
+    name: 'Copilot OAuth',
+    provider: 'github-copilot',
+    baseUrl: '',
+    model: 'gpt-4.1',
+    apiKey: '',
+  });
+  assert.equal(copilotProfile.baseUrl, '');
+  const result = await agent.testProfile(studio, copilotProfile.id);
+  assert.equal(result.ok, true);
+  assert.deepEqual(ranModels, ['gpt-4.1']);
+
+  // github-copilot with empty baseUrl can also start and finish a chat run through the same guard exception.
+  const started = agent.startRun(studio, { profileId: copilotProfile.id, mode: 'chat', instruction: 'hi' });
+  for (let attempt = 0; attempt < 200 && agent.getRun(studio, started.id).status === 'running'; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(agent.getRun(studio, started.id).status, 'completed');
+  assert.deepEqual(ranModels, ['gpt-4.1', 'gpt-4.1']);
+
+  // Non-Copilot profiles with an empty baseUrl still fail closed at schema/runtime boundaries.
+  const emptyNonCopilot = store.addLlmProfile({
+    name: 'Empty OpenAI',
+    provider: 'openai-compatible',
+    baseUrl: '',
+    model: 'm',
+    apiKey: '',
+  });
+  await assert.rejects(() => agent.testProfile(studio, emptyNonCopilot.id), /API 주소/);
+  assert.throws(
+    () => agent.startRun(studio, { profileId: emptyNonCopilot.id, mode: 'chat', instruction: 'hi' }),
+    /API 주소/,
+  );
+  assert.throws(
+    () => agent.sendMessage(studio, started.id, { message: 'follow-up', profileId: emptyNonCopilot.id }),
+    /API 주소/,
+  );
+  const proj = studio.createProject({ name: 'Resume target', includeDefaultPresets: false });
+  const resumeRunState = {
+    ...agent.getRun(studio, started.id),
+    id: 'resume-empty-noncopilot',
+    status: 'cancelled' as const,
+    profileId: emptyNonCopilot.id,
+    profileName: emptyNonCopilot.name,
+    targetProjectIds: [proj.id],
+    completedProjectIds: [],
+    failedProjectIds: [],
+    resumable: true,
+  };
+  store.saveLlmRun(resumeRunState);
+  assert.throws(() => agent.resumeRun(studio, resumeRunState.id), /API 주소/);
+  assert.equal(ranModels.length, 2, 'Rejected non-Copilot profiles must not reach any provider runtime');
 });
 
 test('v0.3.14 Copilot-Integration-Id rejects CRLF and Vertex token_uri/location reject injection', () => {
