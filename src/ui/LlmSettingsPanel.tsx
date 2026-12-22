@@ -187,6 +187,23 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
     }
   };
 
+  const respondCopilotConsent = async (allowPlaintext: boolean) => {
+    if (!copilotFlow) return;
+    setCopilotBusy(true);
+    setCopilotNotice(null);
+    try {
+      const next = await api<CopilotAuthFlowState>(`/api/llm/copilot/auth/${copilotFlow.flowId}/consent`, 'POST', { allowPlaintext });
+      setCopilotFlow(next);
+      if (!allowPlaintext) {
+        setCopilotNotice({ ok: false, text: '평문 자격 증명 저장에 동의하지 않아 GitHub 로그인을 취소했어요.' });
+      }
+    } catch (error) {
+      setCopilotNotice({ ok: false, text: errorMessage(error) });
+    } finally {
+      setCopilotBusy(false);
+    }
+  };
+
   const logoutCopilot = async () => {
     setCopilotBusy(true);
     setCopilotNotice(null);
@@ -629,6 +646,23 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
                 </div>
               </div>
               <p className="field-hint">GitHub 페이지에서 위 코드를 입력하고 승인하면 자동으로 연결이 완료돼요…</p>
+            </div>
+          ) : copilotFlow?.status === 'consent-required' ? (
+            <div className="copilot-device-box">
+              <p className="error-text"><strong>평문 자격 증명 저장 동의가 필요해요</strong></p>
+              <p className="field-hint">
+                이 PC에서 OS 보안 저장소(키체인/자격 증명 관리자)를 사용할 수 없어 GitHub OAuth 토큰을
+                Studio 데이터 폴더의 Copilot 설정 파일에 <strong>암호화 없이 평문으로</strong> 저장해야 해요.
+                동의하지 않거나 이 PC를 다른 사람과 공유한다면 거부하고 gho_ / github_pat_ 토큰을 직접 입력해 주세요.
+              </p>
+              <div className="button-row">
+                <Button type="button" variant="primary" busy={copilotBusy} onClick={() => void respondCopilotConsent(true)}>
+                  평문 저장에 동의하고 계속
+                </Button>
+                <Button type="button" busy={copilotBusy} onClick={() => void respondCopilotConsent(false)}>
+                  거부하고 취소
+                </Button>
+              </div>
             </div>
           ) : (
             <div className="button-row">

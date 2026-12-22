@@ -141,6 +141,10 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.post('/api/llm/copilot/auth/start',async(_req,res)=>res.status(201).json(await llmAgent.copilotStartAuth(studio)));
   app.get('/api/llm/copilot/auth/:flowId',(req,res)=>res.json(llmAgent.copilotGetAuthFlow(studio,String(req.params.flowId))));
   app.post('/api/llm/copilot/auth/:flowId/cancel',async(req,res)=>res.json(await llmAgent.copilotCancelAuthFlow(studio,String(req.params.flowId))));
+  app.post('/api/llm/copilot/auth/:flowId/consent',async(req,res)=>{
+    const body=z.object({allowPlaintext:z.boolean()}).strict().parse(req.body??{});
+    res.json(await llmAgent.copilotPlaintextConsent(studio,String(req.params.flowId),body.allowPlaintext));
+  });
   app.post('/api/llm/copilot/auth/logout',async(_req,res)=>res.json(await llmAgent.copilotLogout(studio)));
   app.post('/api/llm/copilot/models',async(req,res)=>{
     const body=z.object({profileId:name.optional(),token:z.string().max(16384).optional()}).strict().parse(req.body??{});

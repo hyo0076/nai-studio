@@ -1998,6 +1998,14 @@ export class LlmAgentManager {
     return this.getCopilotRuntime(studio).cancelAuthFlow(flowId);
   }
 
+  async copilotPlaintextConsent(studio: Studio, flowId: string, allowPlaintext: boolean): Promise<CopilotAuthFlowState> {
+    const runtime = this.getCopilotRuntime(studio);
+    const flow = runtime.getAuthFlow(flowId);
+    if (!flow) throw new StudioError('진행 중인 GitHub 인증 세션을 찾을 수 없습니다.', 404);
+    if (flow.status !== 'consent-required') throw new StudioError('평문 자격 증명 저장 동의를 요청하는 GitHub 인증 세션이 아닙니다.', 409);
+    return runtime.respondPlaintextConsent(flowId, allowPlaintext);
+  }
+
   async copilotLogout(studio: Studio): Promise<{ ok: true; loggedOut: boolean }> {
     return this.getCopilotRuntime(studio).logout();
   }
@@ -2007,6 +2015,9 @@ export class LlmAgentManager {
     if (!token && input.profileId) {
       const profile = studio.store.getLlmProfile(input.profileId);
       if (!profile) throw new StudioError('AI API 프로필을 찾을 수 없습니다.', 404);
+      if (profile.provider !== 'github-copilot') {
+        throw new StudioError('GitHub Copilot 프로필만 모델 목록 조회에 사용할 수 있습니다.', 400);
+      }
       token = studio.store.llmApiKey(input.profileId);
     }
     return this.getCopilotRuntime(studio).listModels(token || undefined);

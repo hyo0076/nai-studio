@@ -148,7 +148,7 @@ export interface CopilotModelSummary {
 }
 export interface CopilotAuthFlowState {
   flowId: string;
-  status: 'pending' | 'completed' | 'failed' | 'cancelled';
+  status: 'pending' | 'consent-required' | 'completed' | 'failed' | 'cancelled';
   userCode?: string;
   verificationUri?: string;
   expiresIn?: number;
