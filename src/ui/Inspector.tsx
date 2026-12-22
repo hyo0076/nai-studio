@@ -198,11 +198,16 @@ function PresetForm({ project, preset, state, effectiveModel, refresh, onRequest
   const blurSave = () => { void auto.flush(); };
 
   const companions = project.companionCharacters ?? [];
+  const visibleCompanions = draft.detachCharacterDesign ? [] : companions;
   const presetOnlyChars = draft.characters.filter(c => !c.companionId);
-  const hasMultiChar = companions.length > 0 || presetOnlyChars.length > 0;
-  const totalExtraSlots = companions.length + presetOnlyChars.length;
+  const activeCompanionCount = visibleCompanions.filter(comp => draft.characters.find(c => c.companionId === comp.id)?.enabled !== false).length;
+  const activePresetOnlyCount = presetOnlyChars.filter(c => c.enabled !== false).length;
+  const activeExtraCount = activeCompanionCount + activePresetOnlyCount;
+  const activeTotalChars = 1 + activeExtraCount;
+  const hasMultiChar = activeExtraCount > 0;
+  const showMultiCharSection = visibleCompanions.length > 0 || presetOnlyChars.length > 0;
   const folderNameMap = new Map((state.folders ?? []).map(f => [f.id, f.name]));
-  const linkableProjects = state.projects.filter(p => p.id !== project.id);
+  const linkableProjects = draft.detachCharacterDesign ? state.projects : state.projects.filter(p => p.id !== project.id);
 
   const upsertCompanionSlot = (comp: CompanionCharacter, patch: Partial<PresetCharacterSlot>, immediate = false) => {
     auto.update(current => {
@@ -230,9 +235,57 @@ function PresetForm({ project, preset, state, effectiveModel, refresh, onRequest
     }), immediate);
   };
 
+  const setDetachedCharCount = (totalCount: number) => {
+    const desiredExtra = Math.max(0, Math.min(5, totalCount - 1));
+    auto.update(current => {
+      const companionSlots = current.characters.filter(c => Boolean(c.companionId));
+      const independent = current.characters.filter(c => !c.companionId);
+      const nextIndependent: PresetCharacterSlot[] = independent.slice(0, desiredExtra).map(slot => ({ ...slot, enabled: true }));
+      while (nextIndependent.length < desiredExtra) {
+        const nextNum = nextIndependent.length + 2;
+        nextIndependent.push({
+          id: makeClientId(),
+          name: `캐릭터 ${nextNum}`,
+          linkedProjectId: null,
+          enabled: true,
+          prompt: '',
+          naturalLanguage: '',
+          negativePrompt: '',
+          position: null,
+        });
+      }
+      if (activePosKey.startsWith('slot:')) {
+        const activeSlotId = activePosKey.slice(5);
+        if (!nextIndependent.some(s => s.id === activeSlotId)) setActivePosKey('char1');
+      }
+      return { ...current, characters: [...companionSlots, ...nextIndependent] };
+    }, true);
+  };
+
+  const copyCompanionsToDetached = () => {
+    if (!companions.length) return;
+    auto.update(current => {
+      const companionSlots = current.characters.filter(c => Boolean(c.companionId));
+      const copied: PresetCharacterSlot[] = companions.slice(0, 5).map(comp => {
+        const ov = companionSlots.find(c => c.companionId === comp.id);
+        return {
+          id: makeClientId(),
+          name: ov?.name || comp.name,
+          linkedProjectId: comp.linkedProjectId ?? null,
+          enabled: true,
+          prompt: [comp.characterTags?.trim(), ov?.prompt?.trim()].filter(Boolean).join(', '),
+          naturalLanguage: [comp.characterNaturalLanguage?.trim(), ov?.naturalLanguage?.trim()].filter(Boolean).join('\n\n'),
+          negativePrompt: [comp.negativeTags?.trim(), ov?.negativePrompt?.trim()].filter(Boolean).join(', '),
+          position: ov?.position ?? null,
+        };
+      });
+      return { ...current, characters: [...companionSlots, ...copied] };
+    }, true);
+  };
+
   const addPresetCharacter = () => {
-    if (totalExtraSlots >= 5) return;
-    const nextNum = totalExtraSlots + 2;
+    if (activeExtraCount >= 5) return;
+    const nextNum = activeTotalChars + 1;
     const newSlot: PresetCharacterSlot = {
       id: makeClientId(),
       name: `캐릭터 ${nextNum}`,
@@ -255,12 +308,12 @@ function PresetForm({ project, preset, state, effectiveModel, refresh, onRequest
     {
       key: 'char1',
       num: 1,
-      label: project.name,
+      label: draft.detachCharacterDesign ? '캐릭터 1 (독립)' : project.name,
       position: draft.characterPosition,
       setPosition: (pos, immediate = false) => auto.update(c => ({ ...c, characterPosition: pos, ...(pos ? { useCharacterCoords: true } : {}) }), immediate),
     },
   ];
-  for (const comp of companions) {
+  for (const comp of visibleCompanions) {
     const ov = draft.characters.find(c => c.companionId === comp.id);
     if (ov?.enabled === false) continue;
     posTargets.push({
@@ -316,7 +369,44 @@ function PresetForm({ project, preset, state, effectiveModel, refresh, onRequest
         {draft.seed !== null && <Button variant="ghost" onClick={() => change('seed', null, true)}>해제</Button>}
       </div>
     </Field>
-    <Toggle label="공통 캐릭터 디자인에서 분리 (독립 프롬프트)" hint="켜면 캐릭터 1의 공통 외형 태그·자연어·캐릭터 네거티브를 빼고, 스튜디오 화풍 + 이 프리셋 프롬프트만으로 생성해요." checked={draft.detachCharacterDesign} onChange={value => change('detachCharacterDesign', value, true)} />
+    <Toggle
+      label="공통 캐릭터 디자인에서 분리 (독립 프롬프트)"
+      hint="켜면 캐릭터 1과 기본 동반 캐릭터(2~6)에서 완전히 분리돼요. 이 프리셋의 인원 수(1명~6명)와 프롬프트를 자유롭게 설정할 수 있어요."
+      checked={draft.detachCharacterDesign}
+      onChange={value => {
+        if (value && activePosKey.startsWith('comp:')) setActivePosKey('char1');
+        change('detachCharacterDesign', value, true);
+      }}
+    />
+    {draft.detachCharacterDesign && (
+      <div className="field">
+        <span className="field-label">독립 프리셋 캐릭터 수 ({activeTotalChars}명)</span>
+        <div className="quick-chip-row" role="group" aria-label="독립 프리셋 캐릭터 수">
+          {[1, 2, 3, 4, 5, 6].map(count => (
+            <button
+              key={count}
+              type="button"
+              className={`quick-chip ${activeTotalChars === count ? 'active' : ''}`}
+              onClick={() => setDetachedCharCount(count)}
+            >
+              {count === 1 ? '1명 (단독)' : `${count}명`}
+            </button>
+          ))}
+        </div>
+        {companions.length > 0 && presetOnlyChars.length === 0 && (
+          <div className="button-row" style={{ marginTop: 4 }}>
+            <Button variant="ghost" onClick={copyCompanionsToDetached}>
+              <Users size={14} />기본 동반 캐릭터 복사해오기 ({Math.min(6, companions.length + 1)}명)
+            </Button>
+          </div>
+        )}
+        <span className="field-hint">
+          {activeTotalChars === 1
+            ? '현재 1명 단독 독립 프리셋이에요. 2~6명을 누르면 이 프리셋 전용 멀티 캐릭터 칸이 바로 열려요.'
+            : `현재 ${activeTotalChars}명 독립 멀티 캐릭터 모드예요. 기본 동반 캐릭터와 무관하게 인원·외형을 자유롭게 바꿀 수 있어요.`}
+        </span>
+      </div>
+    )}
     <div className="field">
       <div className="position-field-head">
         <span className="field-label">{hasMultiChar ? '인물 위치 배치 (NAI 멀티 캐릭터 좌표)' : '인물 위치 (NAI 좌표)'}</span>
@@ -427,17 +517,22 @@ function PresetForm({ project, preset, state, effectiveModel, refresh, onRequest
       </Field>
     )}
     <div className="multi-char-section-bar">
-      <span className="multi-char-badge"><Users size={13} />{hasMultiChar ? `캐릭터 1 · ${project.name}` : '캐릭터 1 (단독)'}</span>
-      {totalExtraSlots < 5 && (
+      <span className="multi-char-badge">
+        <Users size={13} />
+        {draft.detachCharacterDesign
+          ? (hasMultiChar ? '캐릭터 1 · 독립' : '캐릭터 1 (독립 · 단독)')
+          : (hasMultiChar ? `캐릭터 1 · ${project.name}` : '캐릭터 1 (단독)')}
+      </span>
+      {activeExtraCount < 5 && (
         <Button variant="ghost" onClick={addPresetCharacter}>
-          <UserPlus size={14} />{hasMultiChar ? `캐릭터 추가 (${totalExtraSlots + 1}/6)` : '캐릭터 추가 (투샷·단체)'}
+          <UserPlus size={14} />{hasMultiChar ? `캐릭터 추가 (${activeTotalChars}/6)` : '캐릭터 추가 (투샷·단체)'}
         </Button>
       )}
     </div>
-    <Field label="이 캐릭터의 감정 표현" hint="설계 설명이에요. 생성 프롬프트에는 들어가지 않아요."><textarea rows={3} value={draft.interpretation} onChange={event => change('interpretation', event.target.value)} onBlur={blurSave} placeholder="이 감정을 드러내거나 숨기는 방식과 얼굴·시선·몸짓을 구체적으로 적어 주세요." /></Field><Field label={hasMultiChar ? '캐릭터 1 표정·행동 태그' : '감정·행동 태그'} hint={hasMultiChar ? '멀티 캐릭터 상호작용 태그(source#..., target#..., mutual#...)도 사용할 수 있어요.' : undefined}><textarea rows={5} value={draft.prompt} onChange={event => change('prompt', event.target.value)} onBlur={blurSave} placeholder={hasMultiChar ? '예: smile, source#hugging, looking at another' : '이 캐릭터에 맞춰 작성한 표정, 자세, 행동 태그'} spellCheck={false} /></Field><Field label={hasMultiChar ? '캐릭터 1 자연어 · V5' : '감정·행동 자연어 · V5'} hint={effectiveModel.startsWith('v5') ? '태그로 부족한 표정·시선·손짓의 관계를 짧은 영어 문장으로 보완해요.' : 'V4.5에서는 이 자연어를 생성에 넣지 않아요.'}><textarea rows={3} value={draft.naturalLanguage} onChange={event => change('naturalLanguage', event.target.value)} onBlur={blurSave} spellCheck={false} /></Field><Field label={hasMultiChar ? '캐릭터 1 추가 네거티브 태그' : '추가 네거티브 태그'}><textarea rows={2} value={draft.negativePrompt} onChange={event => change('negativePrompt', event.target.value)} onBlur={blurSave} spellCheck={false} /></Field>
-    {hasMultiChar && (
+    <Field label="이 캐릭터의 감정 표현" hint="설계 설명이에요. 생성 프롬프트에는 들어가지 않아요."><textarea rows={3} value={draft.interpretation} onChange={event => change('interpretation', event.target.value)} onBlur={blurSave} placeholder="이 감정을 드러내거나 숨기는 방식과 얼굴·시선·몸짓을 구체적으로 적어 주세요." /></Field><Field label={draft.detachCharacterDesign ? (hasMultiChar ? '캐릭터 1 외형·표정·행동 태그 (독립)' : '단독 외형·표정·행동 태그 (독립)') : (hasMultiChar ? '캐릭터 1 표정·행동 태그' : '감정·행동 태그')} hint={hasMultiChar ? '멀티 캐릭터 상호작용 태그(source#..., target#..., mutual#...)도 사용할 수 있어요.' : undefined}><textarea rows={5} value={draft.prompt} onChange={event => change('prompt', event.target.value)} onBlur={blurSave} placeholder={draft.detachCharacterDesign ? '예: 1girl, pink hair, red dress, smiling, waving' : (hasMultiChar ? '예: smile, source#hugging, looking at another' : '이 캐릭터에 맞춰 작성한 표정, 자세, 행동 태그')} spellCheck={false} /></Field><Field label={hasMultiChar ? '캐릭터 1 자연어 · V5' : '감정·행동 자연어 · V5'} hint={effectiveModel.startsWith('v5') ? '태그로 부족한 표정·시선·손짓의 관계를 짧은 영어 문장으로 보완해요.' : 'V4.5에서는 이 자연어를 생성에 넣지 않아요.'}><textarea rows={3} value={draft.naturalLanguage} onChange={event => change('naturalLanguage', event.target.value)} onBlur={blurSave} spellCheck={false} /></Field><Field label={hasMultiChar ? '캐릭터 1 추가 네거티브 태그' : '추가 네거티브 태그'}><textarea rows={2} value={draft.negativePrompt} onChange={event => change('negativePrompt', event.target.value)} onBlur={blurSave} spellCheck={false} /></Field>
+    {showMultiCharSection && (
       <section className="multi-char-list">
-        {companions.map((comp, idx) => {
+        {visibleCompanions.map((comp, idx) => {
           const ov = draft.characters.find(c => c.companionId === comp.id);
           const included = ov ? ov.enabled !== false : true;
           const linkedProj = comp.linkedProjectId ? state.projects.find(p => p.id === comp.linkedProjectId) : null;
@@ -470,12 +565,12 @@ function PresetForm({ project, preset, state, effectiveModel, refresh, onRequest
           );
         })}
         {presetOnlyChars.map((slot, idx) => {
-          const charNum = companions.length + idx + 2;
+          const charNum = activeCompanionCount + idx + 2;
           const linkedProj = slot.linkedProjectId ? state.projects.find(p => p.id === slot.linkedProjectId) : null;
           return (
             <div key={slot.id} className="multi-char-card">
               <div className="multi-char-card-head">
-                <span className="multi-char-badge">캐릭터 {charNum} · 이 프리셋 전용</span>
+                <span className="multi-char-badge">캐릭터 {charNum} · {draft.detachCharacterDesign ? '독립' : '이 프리셋 전용'}</span>
                 <IconButton label={`캐릭터 ${charNum} 삭제`} onClick={() => removePresetSlot(slot.id)}><Trash2 size={14} /></IconButton>
               </div>
               <div className="form-grid compact">
@@ -494,7 +589,7 @@ function PresetForm({ project, preset, state, effectiveModel, refresh, onRequest
                     <option value="">직접 입력 (연결 안 함)</option>
                     {linkableProjects.map(p => (
                       <option key={p.id} value={p.id}>
-                        {p.folderId && folderNameMap.get(p.folderId) ? `[${folderNameMap.get(p.folderId)}] ` : ''}{p.name}
+                        {p.id === project.id ? '(현재 캐릭터) ' : ''}{p.folderId && folderNameMap.get(p.folderId) ? `[${folderNameMap.get(p.folderId)}] ` : ''}{p.name}
                       </option>
                     ))}
                   </select>

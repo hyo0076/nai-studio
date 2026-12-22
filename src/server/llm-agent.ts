@@ -1589,7 +1589,7 @@ function buildAgentTools(studio: Studio, allowQueueGeneration: boolean, mode: 'c
   const tools: ToolDef[] = [
     {
       name: 'apply_character_plan',
-      description: '캐릭터 디자인(최초 설계 시 필수, 이미 design이 있으면 생략 가능)과 요청된 프리셋(부분 수정·커스텀 프리셋 추가·불필요한 프리셋 비활성화 가능)을 저장. ★30개 이상 대량 프리셋을 만들 때는 타임아웃 방지를 위해 반드시 20~25개씩 나눠 여러 번 호출하세요(2회차부터는 design 생략 가능, 직전 반환된 sourceRevision/sourceFingerprint 그대로 사용). 멀티 캐릭터(NAI 캐릭터 1~6)는 companionCharacters와 presets[].basePrompt + presets[].characters[]로 분리 작성 가능(연결 캐릭터는 외형 프롬프트만 상속, 레퍼런스 자동 이동 없음). 기존 프리셋의 key를 이미지 유지한 채 바꾸려면 presets[].presetId 또는 presets[].previousKey를 함께 전달. 다른 의상·특수 장면 등 공통 외형과 충돌하는 프리셋은 presets[].detachCharacterDesign: true로 설정해 공통 캐릭터 디자인에서 분리 가능',
+      description: '캐릭터 디자인(최초 설계 시 필수, 이미 design이 있으면 생략 가능)과 요청된 프리셋(부분 수정·커스텀 프리셋 추가·불필요한 프리셋 비활성화 가능)을 저장. ★30개 이상 대량 프리셋을 만들 때는 타임아웃 방지를 위해 반드시 20~25개씩 나눠 여러 번 호출하세요(2회차부터는 design 생략 가능, 직전 반환된 sourceRevision/sourceFingerprint 그대로 사용). 멀티 캐릭터(NAI 캐릭터 1~6)는 companionCharacters와 presets[].basePrompt + presets[].characters[]로 분리 작성 가능(연결 캐릭터는 외형 프롬프트만 상속, 레퍼런스 자동 이동 없음). 기존 프리셋의 key를 이미지 유지한 채 바꾸려면 presets[].presetId 또는 presets[].previousKey를 함께 전달. 다른 의상·특수 장면·독립 인원 변경(예: 2명 프로젝트에서 1명 단독 또는 3~6명 장면)이 필요한 프리셋은 presets[].detachCharacterDesign: true로 설정하면 캐릭터 1과 기본 동반 캐릭터 모두에서 분리되어 characters를 비우면 1명, companionId 없는 characters[]를 넣으면 2~6명으로 자유 구성 가능',
       parameters: inlineToolSchema(agentPlanSchema),
     },
     {

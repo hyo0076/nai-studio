@@ -241,3 +241,119 @@ test('AI apply_character_plan supports multi-character splitting and respects al
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });
+
+test('Detached preset on a 2-character project cleanly supports 1 solo, 2 independent, 3, or up to 6 characters without leaking project companions', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-multi-detach-'));
+  const store = new Store(dir, randomBytes(32));
+  const studio = new Studio(store, { startWorker: false });
+  try {
+    studio.saveSettings({ model: 'v5-full', stylePrompt: 'artist:nyoru', qualityPrompt: 'best quality', negativePrompt: 'lowres' });
+
+    const charB = studio.createProject({
+      name: '루나',
+      characterTags: '1girl, silver hair, blue eyes, gothic dress',
+      characterNaturalLanguage: 'Luna wears a black gothic dress.',
+      negativeTags: 'hat',
+      includeDefaultPresets: false,
+    });
+    const charC = studio.createProject({
+      name: '세라',
+      characterTags: '1girl, blonde hair, red eyes, blazer',
+      includeDefaultPresets: false,
+    });
+
+    // 2-character project: Eris (Char 1) + Luna (default companion Char 2)
+    const duoProject = studio.createProject({
+      name: '에리스',
+      characterTags: '1girl, pink hair, green eyes, school uniform',
+      characterNaturalLanguage: 'Eris wears a school uniform.',
+      negativeTags: 'glasses',
+      companionCharacters: [{ name: '루나', linkedProjectId: charB.id, characterTags: 'black ribbon' }],
+      includeDefaultPresets: false,
+    });
+    const compId = duoProject.companionCharacters![0]!.id;
+
+    // 1. Detached 1-character solo preset (even with a dormant companion override kept for toggling back OFF)
+    const soloDetached = studio.addPreset(duoProject.id, {
+      key: 'solo_detached',
+      label: '독립 1명',
+      detachCharacterDesign: true,
+      prompt: '1girl, solo, swimsuit, beach, laughing',
+      naturalLanguage: 'A solo girl laughing on the beach.',
+      characters: [{ companionId: compId, enabled: true, prompt: 'hidden companion prompt' }],
+    });
+    const composed1 = composePrompt(store.settings, studio.project(duoProject.id), soloDetached, pid => store.get<Project>('projects', pid));
+    assert.equal(composed1.characterPrompts, undefined, 'Detached 1-char preset should compile as single-character without companion');
+    assert.ok(composed1.prompt.includes('swimsuit, beach, laughing'));
+    assert.equal(composed1.prompt.includes('school uniform'), false, 'Detached preset must exclude Character 1 shared outfit');
+    assert.equal(composed1.prompt.includes('silver hair'), false, 'Detached preset must exclude project companion');
+    assert.equal(composed1.prompt.includes('hidden companion prompt'), false, 'Detached preset must ignore companionId overrides');
+
+    // 2. Detached 3-character preset (Char 1 standalone + Char 2 standalone + Char 3 linked studio character)
+    const trioDetached = studio.addPreset(duoProject.id, {
+      key: 'trio_detached',
+      label: '독립 3명',
+      detachCharacterDesign: true,
+      basePrompt: '3girls, rooftop, sunset',
+      prompt: '1girl, pink hair, white sundress, smiling',
+      characters: [
+        { companionId: compId, enabled: true, prompt: 'saved companion prompt' },
+        { name: '캐릭터 2', prompt: '1girl, silver hair, blue sundress, waving' },
+        { name: '세라', linkedProjectId: charC.id, prompt: 'peace sign, winking' },
+      ],
+    });
+    const composed3 = composePrompt(store.settings, studio.project(duoProject.id), trioDetached, pid => store.get<Project>('projects', pid));
+    assert.equal(composed3.characterPrompts?.length, 3);
+    assert.ok(composed3.basePrompt?.includes('3girls, rooftop, sunset'));
+    assert.ok(composed3.characterPrompts![0]!.prompt.includes('white sundress'));
+    assert.equal(composed3.characterPrompts![0]!.prompt.includes('school uniform'), false);
+    assert.ok(composed3.characterPrompts![1]!.prompt.includes('blue sundress'));
+    assert.equal(composed3.characterPrompts![1]!.prompt.includes('gothic dress'), false);
+    assert.ok(composed3.characterPrompts![2]!.prompt.includes('blonde hair, red eyes, blazer, peace sign, winking'));
+
+    const payload3 = await buildPayload({
+      settings: store.settings,
+      prompt: composed3.prompt,
+      negativePrompt: composed3.negativePrompt,
+      basePrompt: composed3.basePrompt,
+      baseNegativePrompt: composed3.baseNegativePrompt,
+      characterPrompts: composed3.characterPrompts,
+      useCoords: composed3.useCoords,
+      seed: 42,
+      references: [],
+    });
+    const v4Prompt3 = payload3.parameters.v4_prompt as { caption: { char_captions: Array<{ char_caption: string }> } };
+    assert.equal(v4Prompt3.caption.char_captions.length, 3);
+
+    // 3. Detached 6-character preset WITH preserved companion override (total 6 entries in preset.characters -> passes max(10))
+    const sixDetached = studio.updatePreset(duoProject.id, soloDetached.id, {
+      detachCharacterDesign: true,
+      basePrompt: '6girls, stage',
+      prompt: '1girl, red outfit, singing',
+      characters: [
+        { companionId: compId, enabled: true, prompt: 'preserved for non-detached' },
+        { name: '', prompt: '1girl, blue outfit' },
+        { name: '캐릭터 3', prompt: '1girl, yellow outfit' },
+        { name: '캐릭터 4', prompt: '1girl, green outfit' },
+        { name: '캐릭터 5', prompt: '1girl, purple outfit' },
+        { name: '캐릭터 6', prompt: '1girl, white outfit' },
+      ],
+    });
+    const composed6 = composePrompt(store.settings, studio.project(duoProject.id), sixDetached, pid => store.get<Project>('projects', pid));
+    assert.equal(composed6.characterPrompts?.length, 6, 'Detached preset supports up to 6 characters even while preserving hidden companion overrides');
+
+    // 4. Toggling detachCharacterDesign back OFF restores the original 2-character companion override cleanly
+    const reattached = studio.updatePreset(duoProject.id, soloDetached.id, {
+      detachCharacterDesign: false,
+      characters: [{ companionId: compId, enabled: true, prompt: 'preserved for non-detached' }],
+    });
+    const composedReattached = composePrompt(store.settings, studio.project(duoProject.id), reattached, pid => store.get<Project>('projects', pid));
+    assert.equal(composedReattached.characterPrompts?.length, 2);
+    assert.ok(composedReattached.characterPrompts![0]!.prompt.includes('school uniform'));
+    assert.ok(composedReattached.characterPrompts![1]!.prompt.includes('gothic dress'));
+    assert.ok(composedReattached.characterPrompts![1]!.prompt.includes('preserved for non-detached'));
+  } finally {
+    store.close();
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});

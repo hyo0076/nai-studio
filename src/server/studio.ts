@@ -79,10 +79,12 @@ export function composePrompt(
     });
   };
 
-  for (const comp of project.companionCharacters ?? []) {
-    const override = slotByCompanionId.get(comp.id);
-    if (override?.enabled === false) continue;
-    resolveExtra(override?.name || comp.name, comp, override);
+  if (!detached) {
+    for (const comp of project.companionCharacters ?? []) {
+      const override = slotByCompanionId.get(comp.id);
+      if (override?.enabled === false) continue;
+      resolveExtra(override?.name || comp.name, comp, override);
+    }
   }
   for (const slot of extraOnlySlots) {
     resolveExtra(slot.name || '캐릭터', undefined, slot);
