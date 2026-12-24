@@ -138,7 +138,7 @@ export function buildDynamicChatContextNote(studio: Studio, context: { folderId?
 - Background mode: ${settings.background}${settings.background === 'custom' ? ` (${settings.backgroundPrompt ?? ''})` : ''}
 - Recommended size: ${settings.width}x${settings.height} · Allow Anlas: ${settings.allowAnlas}
 - AI Style Edit Allowed: ${settings.allowAiStyleEdit}
-- Folder Outfit Pose-Uniqueness Mode: ${resolveFolderPoseGuardMode(settings) !== 'off' ? 'ON (same-folder same-preset >= 30% instruction overlap is rejected by server; resets every 3 outfits)' : 'OFF'}
+- Folder Outfit Pose-Uniqueness Mode: ${resolveFolderPoseGuardMode(settings) !== 'off' ? 'ON (same-folder same-preset >= 70% instruction overlap is rejected by server; resets every 3 outfits)' : 'OFF'}
 - Currently open folder: ${activeFolder ? `${activeFolder.name} (folderId: ${activeFolder.id})` : '미분류 (unfiled)'}
 - Currently selected character: ${activeProjectSummary}
 - Enabled (ON) guide modules: ${enabledModules.length ? enabledModules.map(m => `${m.name} (${m.id}): ${m.description}`).join(' | ') : '없음'}`;

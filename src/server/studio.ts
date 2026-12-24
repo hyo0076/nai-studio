@@ -1054,7 +1054,7 @@ export class Studio {
         const poseConflicts = findSiblingPoseConflicts(project, plan.presets, this.folderSiblings(project), poseGuardMode);
         if (poseConflicts.length) {
           throw new StudioError(
-            `같은 폴더 내 다른 복장과 프리셋 포즈·지침이 30% 이상 일치해 저장이 차단되었습니다 (3개 복장마다 자동 리셋). 아래 프리셋의 포즈·구도·연출을 더 다르게 수정해 다시 제출하세요:\n${poseConflicts.map(c => `- ${c.message}`).join('\n')}`,
+            `같은 폴더 내 다른 복장과 프리셋 포즈·지침이 70% 이상 일치해 저장이 차단되었습니다 (3개 복장마다 자동 리셋). 아래 프리셋의 포즈·구도·연출을 더 다르게 수정해 다시 제출하세요:\n${poseConflicts.map(c => `- ${c.message}`).join('\n')}`,
             400,
           );
         }
@@ -1376,7 +1376,7 @@ export class Studio {
         const poseConflicts = findSiblingPoseConflicts(project, patchedList, this.folderSiblings(project), poseGuardMode);
         if (poseConflicts.length) {
           throw new StudioError(
-            `같은 폴더 내 다른 복장과 프리셋 포즈·지침이 30% 이상 일치해 저장이 차단되었습니다 (3개 복장마다 자동 리셋):\n${poseConflicts.map(c => `- ${c.message}`).join('\n')}`,
+            `같은 폴더 내 다른 복장과 프리셋 포즈·지침이 70% 이상 일치해 저장이 차단되었습니다 (3개 복장마다 자동 리셋):\n${poseConflicts.map(c => `- ${c.message}`).join('\n')}`,
             400,
           );
         }

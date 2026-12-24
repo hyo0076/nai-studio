@@ -259,7 +259,7 @@ export function buildDesignBrief(
     ? buildSiblingPresetPoseSummary(project, siblingProjects ?? [])
     : undefined;
   const folderPoseUniquenessNote = poseGuardMode !== 'off' && project.folderId
-    ? '\n\nFolder Outfit Pose-Uniqueness Mode (30% SIMILARITY LIMIT · RESETS EVERY 3 OUTFITS): Characters inside this folder represent different outfits of the SAME character. For each preset key, avoid repeating the pose, framing, and prompt instructions used by sibling outfits listed in siblingPresetPoses — apply_character_plan will REJECT any preset whose tag instruction or V5 natural language overlaps >= 30% with an active sibling outfit on the same preset key (HTTP 400). The comparison resets automatically after every 3 outfits (so the 4th, 7th, ... outfit starts a fresh 3-outfit cycle).'
+    ? '\n\nFolder Outfit Pose-Uniqueness Mode (70% SIMILARITY LIMIT · RESETS EVERY 3 OUTFITS): Characters inside this folder represent different outfits of the SAME character. For each preset key, avoid repeating the pose, framing, and prompt instructions used by sibling outfits listed in siblingPresetPoses — apply_character_plan will REJECT any preset whose tag instruction or V5 natural language overlaps >= 70% with an active sibling outfit on the same preset key (HTTP 400). The comparison resets automatically after every 3 outfits (so the 4th, 7th, ... outfit starts a fresh 3-outfit cycle).'
     : '';
   const maskNameMap = new Map((masks ?? []).map(m => [m.id, m.name]));
   const hasMaskedPresets = project.presets.some(p => p.inpaint?.enabled);

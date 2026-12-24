@@ -1,6 +1,6 @@
 import type { FolderPoseGuardMode, Preset, Project, Settings } from '../shared/types.js';
 
-export const POSE_SIMILARITY_THRESHOLD = 0.3;
+export const POSE_SIMILARITY_THRESHOLD = 0.7;
 export const POSE_RESET_CYCLE = 3;
 
 export function resolveFolderPoseGuardMode(settings: Pick<Settings, 'folderPoseGuardMode' | 'preventDuplicateFolderPresetPoses'>): FolderPoseGuardMode {
@@ -247,7 +247,7 @@ export function buildSiblingPresetPoseSummary(
 
 /**
  * Checks each enabled preset in a submitted plan against same-folder sibling presets in the active
- * 3-outfit cycle. Rejects when prompt+framing tag instruction or V5 natural language overlaps >= 30%.
+ * 3-outfit cycle. Rejects when prompt+framing tag instruction or V5 natural language overlaps >= 70%.
  */
 export function findSiblingPoseConflicts(
   project: Project,
@@ -288,7 +288,7 @@ export function findSiblingPoseConflicts(
           siblingName: sibling.name,
           reason: 'prompt_similarity',
           overlappingTags: setIntersection(sig.allContentTags, sibSig.allContentTags),
-          message: `프리셋 ‘${submitted.key}’: 같은 폴더의 ‘${sibling.name}’과 프리셋 지침이 ${Math.round(promptJaccard * 100)}% 일치합니다 (기준 30% 이상 반려 · 3개마다 리셋). 포즈·구도·연출을 더 다르게 작성하세요.`,
+          message: `프리셋 ‘${submitted.key}’: 같은 폴더의 ‘${sibling.name}’과 프리셋 지침이 ${Math.round(promptJaccard * 100)}% 일치합니다 (기준 70% 이상 반려 · 3개마다 리셋). 포즈·구도·연출을 더 다르게 작성하세요.`,
         });
         break;
       }
@@ -302,7 +302,7 @@ export function findSiblingPoseConflicts(
             siblingName: sibling.name,
             reason: 'natural_language',
             overlappingTags: [],
-            message: `프리셋 ‘${submitted.key}’: 같은 폴더의 ‘${sibling.name}’과 V5 자연어 지침이 ${Math.round(nlJaccard * 100)}% 일치합니다 (기준 30% 이상 반려 · 3개마다 리셋). 다른 동작과 구도로 새로 작성하세요.`,
+            message: `프리셋 ‘${submitted.key}’: 같은 폴더의 ‘${sibling.name}’과 V5 자연어 지침이 ${Math.round(nlJaccard * 100)}% 일치합니다 (기준 70% 이상 반려 · 3개마다 리셋). 다른 동작과 구도로 새로 작성하세요.`,
           });
           break;
         }

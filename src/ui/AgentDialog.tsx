@@ -724,7 +724,7 @@ export function AgentDialog({
                           aria-label="동시 실행 수"
                           value={seqLocked ? 1 : concurrency}
                           disabled={isRunning || seqLocked}
-                          title={seqLocked ? '폴더 내 복장별 포즈 중복 금지(30% 제한 · 3개마다 리셋) 모드가 켜져 있어 1명씩 순차 실행됩니다.' : undefined}
+                          title={seqLocked ? '폴더 내 복장별 포즈 중복 금지(70% 제한 · 3개마다 리셋) 모드가 켜져 있어 1명씩 순차 실행됩니다.' : undefined}
                           onChange={event => setConcurrency(Number(event.target.value))}
                         >
                           <option value={1}>{seqLocked ? '동시 1명 (포즈 중복 금지 순차)' : '동시 1명 (안전)'}</option>

@@ -50,7 +50,7 @@ function makeMockOutfit(id: string, name: string, folderId: string | null, promp
   } as Project;
 }
 
-test('pose-policy enforces 30% similarity threshold (no strict single-tag block) and normalizes legacy strict setting', () => {
+test('pose-policy enforces 70% similarity threshold (no strict single-tag block) and normalizes legacy strict setting', () => {
   assert.equal(resolveFolderPoseGuardMode({ folderPoseGuardMode: 'strict' }), 'moderate');
   assert.equal(resolveFolderPoseGuardMode({ folderPoseGuardMode: 'off' }), 'off');
   assert.equal(resolveFolderPoseGuardMode({ preventDuplicateFolderPresetPoses: true }), 'moderate');
@@ -68,18 +68,18 @@ test('pose-policy enforces 30% similarity threshold (no strict single-tag block)
   const sig = extractPresetPoseSignature({ prompt: 'smile, blush, looking away, hand on cheek', framing: 'upper body' });
   assert.deepEqual([...sig.distinctivePoseTags], ['hand on cheek']);
 
-  // 1. >= 30% tag overlap (3 of 9 union = 33.3%) -> blocked!
-  const overlap33 = findSiblingPoseConflicts(target, [
-    { key: 'happy', prompt: 'smile, head tilt, peace sign, wink, leaning forward', framing: 'upper body', enabled: true },
+  // 1. >= 70% tag overlap (5 of 7 union = 71.4%) -> blocked!
+  const overlapHigh = findSiblingPoseConflicts(target, [
+    { key: 'happy', prompt: 'smile, head tilt, hand on cheek, open mouth, winking', framing: 'upper body', enabled: true },
   ], [sib]);
-  assert.equal(overlap33.length, 1);
-  assert.equal(overlap33[0]!.reason, 'prompt_similarity');
+  assert.equal(overlapHigh.length, 1);
+  assert.equal(overlapHigh[0]!.reason, 'prompt_similarity');
 
-  // 2. < 30% tag overlap (only 1 shared pose tag 'head tilt' out of 11 union = 9%) -> allowed even though pose tag overlaps!
-  const overlapLow = findSiblingPoseConflicts(target, [
-    { key: 'happy', prompt: 'grin, head tilt, peace sign, leaning forward, wink', framing: 'cowboy shot', enabled: true },
+  // 2. < 70% tag overlap (4 of 8 union = 50%) -> allowed!
+  const overlapMid = findSiblingPoseConflicts(target, [
+    { key: 'happy', prompt: 'smile, head tilt, hand on cheek, peace sign, winking', framing: 'upper body', enabled: true },
   ], [sib]);
-  assert.equal(overlapLow.length, 0);
+  assert.equal(overlapMid.length, 0);
 
   // 3. Same prompt on a DIFFERENT preset key -> allowed
   const diffKey = findSiblingPoseConflicts(target, [
@@ -87,15 +87,15 @@ test('pose-policy enforces 30% similarity threshold (no strict single-tag block)
   ], [sib]);
   assert.equal(diffKey.length, 0);
 
-  // 4. V5 natural language >= 30% word overlap (5 of 13 union = 38.5%) -> blocked, < 30% -> allowed
+  // 4. V5 natural language >= 70% word overlap (9 of 11 union = 81.8%) -> blocked, < 70% -> allowed
   const nlOverlap = findSiblingPoseConflicts(target, [
-    { key: 'angry', prompt: 'pout, hands on hips, turning away, clenched fists, dramatic shadow', framing: 'full body', enabled: true, naturalLanguage: 'Standing sharply with folded arms glaring beside dark hallway window' },
+    { key: 'angry', prompt: 'pout, hands on hips, turning away, clenched fists, dramatic shadow', framing: 'full body', enabled: true, naturalLanguage: 'Standing sharply with folded arms glaring directly across bright classroom hallway' },
   ], [sib]);
   assert.equal(nlOverlap.length, 1);
   assert.equal(nlOverlap[0]!.reason, 'natural_language');
 
   const nlDistinct = findSiblingPoseConflicts(target, [
-    { key: 'angry', prompt: 'pout, hands on hips, turning away, clenched fists, dramatic shadow', framing: 'full body', enabled: true, naturalLanguage: 'Pacing nervously outdoors gripping umbrella handle beneath stormy evening drizzle' },
+    { key: 'angry', prompt: 'pout, hands on hips, turning away, clenched fists, dramatic shadow', framing: 'full body', enabled: true, naturalLanguage: 'Standing sharply with folded arms beside dark hallway window quietly' },
   ], [sib]);
   assert.equal(nlDistinct.length, 0);
 
@@ -155,7 +155,7 @@ test('pose-policy resets after every 3 outfits (4th and 7th reset, 5th compares 
   );
 });
 
-test('get_design_brief exposes siblingPresetPoses and saveAgentPlan blocks >=30% overlap even with a saved StylePreset', async () => {
+test('get_design_brief exposes siblingPresetPoses and saveAgentPlan blocks >=70% overlap even with a saved StylePreset', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'nai-pose-guard-'));
   const store = new Store(dir, randomBytes(32));
   const studio = new Studio(store, { startWorker: false });
@@ -196,7 +196,7 @@ test('get_design_brief exposes siblingPresetPoses and saveAgentPlan blocks >=30%
       instructions: string;
       siblingPresetPoses?: Record<string, Array<{ characterName: string; poseTags: string[] }>>;
     };
-    assert.ok(brief.instructions.includes('30% SIMILARITY LIMIT'));
+    assert.ok(brief.instructions.includes('70% SIMILARITY LIMIT'));
     assert.ok(brief.siblingPresetPoses?.happy?.some(e => e.characterName === '에리스_교복' && e.poseTags.includes('hand on cheek')));
 
     const casualLatest = studio.project(casual.id);
@@ -205,16 +205,16 @@ test('get_design_brief exposes siblingPresetPoses and saveAgentPlan blocks >=30%
     casualLatest.presets.forEach((p, idx) => {
       distinctMap[p.key] = { prompt: `casual_tag_${idx}_x, casual_tag_${idx}_y, casual_tag_${idx}_z`, framing: 'cowboy shot' };
     });
-    // Collide >= 30% on 'happy'
-    distinctMap.happy = { prompt: 'smile, hand on cheek, head tilt, winking', framing: 'upper body' };
+    // Collide >= 70% on 'happy' (5 of 6 union = 83.3%)
+    distinctMap.happy = { prompt: 'smile, hand on cheek, head tilt, open mouth, winking', framing: 'upper body' };
 
     assert.throws(
       () => studio.saveAgentPlan(makePresetOverrides(casualLatest, casualSettings, distinctMap)),
-      /30% 이상 일치해 저장이 차단되었습니다[\s\S]*happy[\s\S]*에리스_교복/,
+      /70% 이상 일치해 저장이 차단되었습니다[\s\S]*happy[\s\S]*에리스_교복/,
     );
 
-    // Fix 'happy' so overlap < 30% -> succeeds!
-    distinctMap.happy = { prompt: 'grin, peace sign, winking, leaning forward, energetic', framing: 'cowboy shot' };
+    // Fix 'happy' so overlap < 70% -> succeeds!
+    distinctMap.happy = { prompt: 'smile, hand on cheek, peace sign, winking, leaning forward', framing: 'cowboy shot' };
     const savedCasual = studio.saveAgentPlan(makePresetOverrides(casualLatest, casualSettings, distinctMap));
     assert.ok(savedCasual.presets.find(p => p.key === 'happy')?.prompt.includes('peace sign'));
   } finally {

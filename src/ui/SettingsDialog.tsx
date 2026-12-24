@@ -60,8 +60,8 @@ export function SettingsDialog({ state, theme, onSelectTheme, onOpenChangelog, o
         onChange={value => change('allowAiCharacterPosition', value)}
       />
       <Toggle
-        label="폴더 내 복장별 같은 프리셋 포즈 중복 금지 (30% 제한 · 3개마다 리셋)"
-        hint="켜면 같은 폴더의 다른 복장과 동일 프리셋 키의 프롬프트·자연어 지침이 30% 이상 일치할 때 저장을 반려하고, 3개 복장이 지나면 4번째부터 비교 기록을 리셋해 새로 시작해요. 폴더 일괄 설계는 자동으로 1명씩 순차 실행돼요."
+        label="폴더 내 복장별 같은 프리셋 포즈 중복 금지 (70% 제한 · 3개마다 리셋)"
+        hint="켜면 같은 폴더의 다른 복장과 동일 프리셋 키의 프롬프트·자연어 지침이 70% 이상 일치할 때 저장을 반려하고, 3개 복장이 지나면 4번째부터 비교 기록을 리셋해 새로 시작해요. 폴더 일괄 설계는 자동으로 1명씩 순차 실행돼요."
         checked={(draft.folderPoseGuardMode ?? (draft.preventDuplicateFolderPresetPoses ? 'moderate' : 'off')) !== 'off'}
         onChange={enabled => {
           setSaved(false);
