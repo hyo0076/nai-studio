@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import AdmZip from 'adm-zip';
@@ -22,7 +22,14 @@ mkdirSync(stageDir, { recursive: true });
 const topFiles = ['Nyoru-Studio.cmd', 'Stop-Nyoru-Studio.cmd', 'NAI-Studio.cmd', 'Stop-NAI-Studio.cmd', 'package.json', 'package-lock.json', 'README.md', 'index.html', 'tsconfig.json', 'tsconfig.server.json', 'vite.config.ts'];
 for (const file of topFiles) {
   const srcFile = path.join(root, file);
-  if (existsSync(srcFile)) cpSync(srcFile, path.join(stageDir, file));
+  if (!existsSync(srcFile)) continue;
+  const destFile = path.join(stageDir, file);
+  if (/\.cmd$/i.test(file)) {
+    const normalized = readFileSync(srcFile, 'utf8').replace(/^\uFEFF/, '').replace(/\r?\n/g, '\r\n');
+    writeFileSync(destFile, normalized, 'utf8');
+  } else {
+    cpSync(srcFile, destFile);
+  }
 }
 cpSync(path.join(root, 'dist'), path.join(stageDir, 'dist'), { recursive: true });
 cpSync(path.join(root, 'src'), path.join(stageDir, 'src'), { recursive: true });

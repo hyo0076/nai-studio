@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/server/store.js';
@@ -416,5 +416,16 @@ test('delegate_subagent gating, readOnly isolation, shared turnCtx writes, usage
     await studio.close();
     store.close();
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('Windows .cmd launchers use strict CRLF line endings with no UTF-8 BOM', () => {
+  const root = path.resolve(import.meta.dirname, '..');
+  for (const file of ['Nyoru-Studio.cmd', 'NAI-Studio.cmd', 'Stop-Nyoru-Studio.cmd', 'Stop-NAI-Studio.cmd']) {
+    const buf = readFileSync(path.join(root, file));
+    assert.equal(buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf, false, `${file} must not have UTF-8 BOM`);
+    const text = buf.toString('utf8');
+    assert.ok(text.includes('\r\n'), `${file} must use CRLF`);
+    assert.equal(/(?<!\r)\n/.test(text), false, `${file} must not contain bare LF`);
   }
 });

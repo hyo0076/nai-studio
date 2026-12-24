@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -50,7 +50,14 @@ const topFiles = [
 ];
 for (const file of topFiles) {
   const srcFile = path.join(root, file);
-  if (existsSync(srcFile)) cpSync(srcFile, path.join(stageDir, file));
+  if (!existsSync(srcFile)) continue;
+  const destFile = path.join(stageDir, file);
+  if (/\.cmd$/i.test(file)) {
+    const normalized = readFileSync(srcFile, 'utf8').replace(/^\uFEFF/, '').replace(/\r?\n/g, '\r\n');
+    writeFileSync(destFile, normalized, 'utf8');
+  } else {
+    cpSync(srcFile, destFile);
+  }
 }
 cpSync(path.join(root, 'dist'), path.join(stageDir, 'dist'), { recursive: true });
 cpSync(path.join(root, 'src'), path.join(stageDir, 'src'), { recursive: true });
