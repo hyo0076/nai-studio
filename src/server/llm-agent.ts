@@ -27,9 +27,14 @@ import {
   buildCompactBriefForAgent,
   buildDynamicChatContextNote,
   buildStaticChatSystemPrompt,
+  buildSubagentSystemPrompt,
   createAgentTurnContext,
   executeAgentTool,
+  type AgentToolExecutionResult,
+  type AgentTurnContext,
 } from './llm-tools.js';
+import { mcpFolderId } from './mcp-schema.js';
+import { delegateSubagentSchema } from './validation.js';
 
 export { cleanGeminiSchema, getVertexAccessToken, resolveVertexEndpoint, validateServiceAccountJsonText };
 
@@ -387,17 +392,226 @@ export class LlmAgentManager {
     return { systemPrompt, prompt: promptSections.filter(Boolean).join('\n\n') };
   }
 
+  private resolveSubagentProfile(studio: Studio): LlmProfile | null {
+    const subId = studio.store.settings.subagentProfileId?.trim();
+    if (!subId) return null;
+    return studio.store.getLlmProfile(subId) ?? null;
+  }
+
+  private async executeMainToolCall(
+    studio: Studio,
+    mainState: LlmRunState,
+    toolName: string,
+    args: Record<string, unknown>,
+    allowQueueGeneration: boolean,
+    turnCtx: AgentTurnContext,
+    signal: AbortSignal,
+    project?: { id: string; name: string },
+  ): Promise<AgentToolExecutionResult> {
+    if (toolName === 'delegate_subagent') {
+      return this.runSubagentTask(studio, mainState, args, turnCtx, signal, project);
+    }
+    return executeAgentTool(studio, toolName, args, allowQueueGeneration, turnCtx);
+  }
+
+  private async runSubagentTask(
+    studio: Studio,
+    mainState: LlmRunState,
+    rawArgs: Record<string, unknown>,
+    turnCtx: AgentTurnContext,
+    signal: AbortSignal,
+    project?: { id: string; name: string },
+  ): Promise<AgentToolExecutionResult> {
+    let subApiKey = '';
+    try {
+      const spec = delegateSubagentSchema.extend({ folderId: mcpFolderId.optional() }).parse(rawArgs);
+      const subProfile = this.resolveSubagentProfile(studio);
+      if (!subProfile) {
+        return {
+          ok: false,
+          body: { error: '보조(경량) 하위 에이전트 프로필이 설정되지 않았거나 삭제되었습니다. [설정 → 내장 AI API]에서 보조 모델을 선택해 주세요.' },
+        };
+      }
+      subApiKey = studio.store.llmApiKey(subProfile.id);
+      const readOnly = spec.readOnly === true;
+      // Strict isolation: NEVER allow recursion (allowSubagent: false) or Anlas spending (allowQueueGeneration: false).
+      const subTools = buildAgentTools(studio, false, 'chat', { allowSubagent: false, readOnly });
+      const allowedSubToolNames = new Set(subTools.map(t => t.name));
+      const subSystemPrompt = buildSubagentSystemPrompt(studio, readOnly);
+
+      const scopeLines: string[] = [];
+      if (spec.folderId !== undefined) scopeLines.push(`- Target folderId: ${spec.folderId === null ? 'unfiled (null)' : spec.folderId}`);
+      if (spec.projectIds?.length) scopeLines.push(`- Target projectIds (${spec.projectIds.length}): ${spec.projectIds.join(', ')}`);
+      const dynamicNote = buildDynamicChatContextNote(studio, {
+        folderId: spec.folderId !== undefined ? spec.folderId : mainState.folderId,
+        projectId: spec.projectIds?.length === 1 ? spec.projectIds[0] : mainState.projectId,
+      });
+      const subUserText = [
+        '[Delegated Task]',
+        spec.task,
+        ...(scopeLines.length ? ['\n[Scope Hints]', ...scopeLines] : []),
+        `\n${dynamicNote}`,
+      ].join('\n');
+
+      const projMeta = project ? { projectId: project.id, projectName: project.name } : {};
+      const modeLabel = readOnly ? '읽기 전용' : '편집 허용';
+      mainState.liveStatus = `보조 에이전트 실행 중: ${subProfile.name} (${subProfile.model})…`;
+      this.pushStep(mainState, {
+        kind: 'info',
+        ...projMeta,
+        tool: 'delegate_subagent',
+        summary: `보조 에이전트(${subProfile.name} · ${subProfile.model} · ${modeLabel}) 위임 시작`,
+      });
+      this.persist(studio, mainState);
+
+      const subUsage: LlmRunState['usage'] = { inputTokens: 0, outputTokens: 0, totalTokens: 0, cachedTokens: 0, cacheCreationTokens: 0 };
+      let turns = 0;
+      let toolCallsExecuted = 0;
+      let finalSummary = '';
+      const maxSubTurns = Math.min(Math.max(subProfile.maxTurns || 12, 1), 12);
+
+      if (subProfile.provider === 'github-copilot') {
+        const copilotTools: CopilotToolSpec[] = subTools.map(t => ({
+          name: t.name,
+          description: t.description,
+          parameters: t.parameters,
+          execute: async (tArgs) => {
+            toolCallsExecuted++;
+            if (!allowedSubToolNames.has(t.name)) {
+              return { ok: false, body: { error: `보조 에이전트에서 허용되지 않는 도구입니다: ${t.name}` } };
+            }
+            return executeAgentTool(studio, t.name, tArgs, false, turnCtx);
+          },
+        }));
+        const res = await this.getCopilotRuntime(studio).runAgentTurn({
+          model: subProfile.model,
+          githubToken: subApiKey || undefined,
+          systemPrompt: subSystemPrompt,
+          prompt: subUserText,
+          tools: copilotTools,
+          streaming: subProfile.streaming !== false,
+          reasoningEffort: subProfile.reasoningEffort,
+          serviceTier: subProfile.serviceTier,
+          signal,
+          onProgress: live => { mainState.liveStatus = `[보조:${subProfile.name}] ${live}`; },
+          onToolEnd: (tn, ok, errText) => {
+            this.pushStep(mainState, {
+              kind: ok ? 'tool_result' : 'error',
+              ...projMeta,
+              tool: tn,
+              summary: ok ? `↳ [보조] ${tn} 완료` : `↳ [보조] ${tn} 오류: ${errText ?? ''}`,
+            });
+            this.persist(studio, mainState);
+          },
+        });
+        turns = 1;
+        addUsage(subUsage, res.usage);
+        finalSummary = res.text.trim();
+      } else {
+        const subMessages: unknown[] = isGeminiFamily(subProfile.provider)
+          ? [{ role: 'user', parts: [{ text: subUserText }] }]
+          : [{ role: 'user', content: subUserText }];
+
+        for (let turn = 0; turn < maxSubTurns; turn++) {
+          if (signal.aborted) throw new Error('작업이 중단되었습니다.');
+          turns = turn + 1;
+          const res = await this.callTurnWithSleepRetry(
+            studio,
+            subProfile,
+            subApiKey,
+            { ...(project?.id ? { id: project.id } : {}), name: `보조:${subProfile.name}` },
+            subSystemPrompt,
+            subMessages,
+            subTools,
+            mainState,
+            signal,
+          );
+          addUsage(subUsage, res.usage);
+          subMessages.push(res.rawAssistantMessage);
+          if (res.text.trim()) finalSummary = res.text.trim();
+          if (!res.toolCalls.length) break;
+
+          const geminiResponses: unknown[] = [];
+          const anthropicResponses: unknown[] = [];
+          for (const stc of res.toolCalls) {
+            if (signal.aborted) throw new Error('작업이 중단되었습니다.');
+            toolCallsExecuted++;
+            mainState.liveStatus = `[보조:${subProfile.name}] 도구 실행 중: ${stc.name}`;
+            const result = allowedSubToolNames.has(stc.name)
+              ? await executeAgentTool(studio, stc.name, stc.args, false, turnCtx)
+              : { ok: false, body: { error: `보조 에이전트에서 허용되지 않는 도구입니다: ${stc.name}` } };
+            const resultJson = JSON.stringify(result.body);
+            this.pushStep(mainState, {
+              kind: result.ok ? 'tool_result' : 'error',
+              ...projMeta,
+              tool: stc.name,
+              summary: result.ok
+                ? `↳ [보조] ${stc.name} 완료`
+                : `↳ [보조] ${stc.name} 오류: ${String((result.body as { error?: string }).error ?? '')}`,
+            });
+            this.persist(studio, mainState);
+            if (subProfile.provider === 'openai-compatible') {
+              subMessages.push({ role: 'tool', tool_call_id: stc.id, content: resultJson });
+            } else if (isGeminiFamily(subProfile.provider)) {
+              geminiResponses.push(makeGeminiFunctionResponse(stc, result));
+            } else {
+              anthropicResponses.push({ type: 'tool_result', tool_use_id: stc.id, content: resultJson, ...(result.ok ? {} : { is_error: true }) });
+            }
+          }
+          if (isGeminiFamily(subProfile.provider)) subMessages.push({ role: 'user', parts: geminiResponses });
+          if (subProfile.provider === 'anthropic') subMessages.push({ role: 'user', content: anthropicResponses });
+        }
+      }
+
+      const rawSummary = finalSummary || '보조 에이전트가 추가 텍스트 요약 없이 작업을 마쳤습니다.';
+      const truncated = rawSummary.length > 4000;
+      const summary = truncated ? `${rawSummary.slice(0, 4000)}\n…(요약 길이 제한으로 생략됨)` : rawSummary;
+
+      this.pushStep(mainState, {
+        kind: 'info',
+        ...projMeta,
+        tool: 'delegate_subagent',
+        summary: `보조 에이전트(${subProfile.name}) 완료 · 도구 ${toolCallsExecuted}회 · 입력 ${subUsage.inputTokens.toLocaleString()} / 출력 ${subUsage.outputTokens.toLocaleString()} tok`,
+      });
+      this.persist(studio, mainState);
+
+      return {
+        ok: true,
+        body: {
+          ok: true,
+          subagentProfile: subProfile.name,
+          subagentModel: subProfile.model,
+          readOnly,
+          turns,
+          toolCallsExecuted,
+          truncated,
+          usage: subUsage,
+          summary,
+        },
+      };
+    } catch (error) {
+      if (signal.aborted) throw error;
+      return {
+        ok: false,
+        body: { error: sanitizeMessage(error instanceof Error ? error.message : '보조 에이전트 실행 실패', subApiKey) },
+      };
+    }
+  }
+
   private makeCopilotTools(
     studio: Studio,
     tools: ToolDef[],
     allowQueueGeneration: boolean,
-    turnCtx: ReturnType<typeof createAgentTurnContext>,
+    turnCtx: AgentTurnContext,
+    mainState: LlmRunState,
+    signal: AbortSignal,
+    project?: { id: string; name: string },
   ): CopilotToolSpec[] {
     return tools.map(t => ({
       name: t.name,
       description: t.description,
       parameters: t.parameters,
-      execute: async (args) => executeAgentTool(studio, t.name, args, allowQueueGeneration, turnCtx),
+      execute: async (args) => this.executeMainToolCall(studio, mainState, t.name, args, allowQueueGeneration, turnCtx, signal, project),
     }));
   }
 
@@ -750,7 +964,7 @@ export class LlmAgentManager {
       // attach dynamic studio context ONLY to the latest user message!
       const baseSystemPrompt = buildStaticChatSystemPrompt(studio);
       const dynamicContext = buildDynamicChatContextNote(studio, { folderId: state.folderId, projectId: state.projectId });
-      const tools = buildAgentTools(studio, state.allowQueueGeneration, 'chat');
+      const tools = buildAgentTools(studio, state.allowQueueGeneration, 'chat', { allowSubagent: Boolean(this.resolveSubagentProfile(studio)) });
       const history = state.messages ?? [{ role: 'user' as const, content: state.instruction, at: state.startedAt }];
       const conversation = history.map((m, idx) => (
         idx === history.length - 1 && m.role === 'user'
@@ -766,7 +980,7 @@ export class LlmAgentManager {
           githubToken: apiKey || undefined,
           systemPrompt,
           prompt,
-          tools: this.makeCopilotTools(studio, tools, state.allowQueueGeneration, turnCtx),
+          tools: this.makeCopilotTools(studio, tools, state.allowQueueGeneration, turnCtx, state, signal),
           streaming: profile.streaming !== false,
           reasoningEffort: profile.reasoningEffort,
           serviceTier: profile.serviceTier,
@@ -843,7 +1057,7 @@ export class LlmAgentManager {
           state.liveStatus = `도구 실행 중: ${tc.name}`;
           this.pushStep(state, { kind: 'tool_call', tool: tc.name, summary: `${tc.name} 호출` });
           this.persist(studio, state);
-          const result = await executeAgentTool(studio, tc.name, tc.args, state.allowQueueGeneration, turnCtx);
+          const result = await this.executeMainToolCall(studio, state, tc.name, tc.args, state.allowQueueGeneration, turnCtx, signal);
           const resultJson = JSON.stringify(result.body);
           this.pushStep(state, {
             kind: result.ok ? 'tool_result' : 'error',
@@ -947,7 +1161,7 @@ export class LlmAgentManager {
     studio: Studio,
     profile: LlmProfile,
     apiKey: string,
-    project: { id: string; name: string } | undefined,
+    project: { id?: string; name: string } | undefined,
     systemPrompt: string,
     messages: unknown[],
     tools: ToolDef[],
@@ -987,7 +1201,8 @@ export class LlmAgentManager {
           delayMs = this.retryDelaysMs[0] ?? 3000;
           this.pushStep(state, {
             kind: 'info',
-            ...(project ? { projectId: project.id, projectName: project.name } : {}),
+            ...(project?.id ? { projectId: project.id } : {}),
+            ...(project ? { projectName: project.name } : {}),
             summary: `절전 모드 복귀가 감지되었어요. 네트워크 복구를 기다린 뒤 이어서 진행해요 (${Math.max(1, Math.round(delayMs / 1000))}초 후 재시도)…`,
           });
           this.persist(studio, state);
@@ -1002,7 +1217,8 @@ export class LlmAgentManager {
         state.liveStatus = `일시 오류 재시도 대기 중 (${retryIndex}/${this.retryDelaysMs.length} · ${waitSec}초 후)…`;
         this.pushStep(state, {
           kind: 'info',
-          ...(project ? { projectId: project.id, projectName: project.name } : {}),
+          ...(project?.id ? { projectId: project.id } : {}),
+          ...(project ? { projectName: project.name } : {}),
           summary: `일시 오류·연결 복구 중 (${retryIndex}/${this.retryDelaysMs.length} · ${waitSec}초 후 재시도): ${reason.slice(0, 140)}`,
         });
         this.persist(studio, state);
@@ -1025,7 +1241,7 @@ export class LlmAgentManager {
   ): Promise<string> {
     const freshProject = studio.project(project.id);
     const { systemPrompt: baseSystemPrompt, compactBrief } = buildCompactBriefForAgent(studio, freshProject);
-    const tools = buildAgentTools(studio, allowQueueGeneration);
+    const tools = buildAgentTools(studio, allowQueueGeneration, 'single', { allowSubagent: Boolean(this.resolveSubagentProfile(studio)) });
     const userText = `사용자 지시:\n${instruction}\n\n대상 캐릭터 작업 브리프(JSON):\n${JSON.stringify(compactBrief)}`;
     const turnCtx = createAgentTurnContext(studio);
 
@@ -1040,7 +1256,7 @@ export class LlmAgentManager {
         githubToken: apiKey || undefined,
         systemPrompt,
         prompt,
-        tools: this.makeCopilotTools(studio, tools, allowQueueGeneration, turnCtx),
+        tools: this.makeCopilotTools(studio, tools, allowQueueGeneration, turnCtx, state, signal, project),
         streaming: profile.streaming !== false,
         reasoningEffort: profile.reasoningEffort,
         serviceTier: profile.serviceTier,
@@ -1098,7 +1314,7 @@ export class LlmAgentManager {
         if (signal.aborted) throw new Error('작업이 중단되었습니다.');
         state.liveStatus = `[${project.name}] 도구 실행 중: ${tc.name}`;
         this.pushStep(state, { kind: 'tool_call', projectId: project.id, projectName: project.name, tool: tc.name, summary: `${tc.name} 호출` });
-        const result = await executeAgentTool(studio, tc.name, tc.args, allowQueueGeneration, turnCtx);
+        const result = await this.executeMainToolCall(studio, state, tc.name, tc.args, allowQueueGeneration, turnCtx, signal, project);
         const resultJson = JSON.stringify(result.body);
         this.pushStep(state, {
           kind: result.ok ? 'tool_result' : 'error',

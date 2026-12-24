@@ -462,6 +462,7 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
             <div>
               <strong>{profile.name}</strong>
               {profile.isDefault && <span className="tag accent">기본 사용</span>}
+              {state.settings.subagentProfileId === profile.id && <span className="tag accent">보조 모델</span>}
               <span className="tag">{PROVIDER_LABELS[profile.provider]}</span>
             </div>
             <span className="llm-model-badge">{profile.model}</span>
@@ -508,6 +509,34 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
         </div>;
       })}
     </div>}
+
+    {profiles.length > 0 && (
+      <section className="form-section">
+        <h3>보조(경량) 하위 에이전트 모델 (선택 · 비용 절감)</h3>
+        <Field
+          label="위임 작업용 보조 API 프로필"
+          hint="선택하면 메인 에이전트가 여러 캐릭터 전수 조회·프롬프트 감사(읽기 전용)나 반복적 의상 치환·문구 다듬기를 이 경량 모델에게 독립 컨텍스트로 위임하고 간결한 요약만 돌려받아요. (이미지 생성 예약·재귀 호출은 자동 차단)"
+        >
+          <select
+            value={profiles.some(p => p.id === state.settings.subagentProfileId) ? (state.settings.subagentProfileId ?? '') : ''}
+            disabled={task.busy}
+            onChange={event => {
+              const nextId = event.target.value || null;
+              void task.run(async () => {
+                await api('/api/settings', 'POST', { ...state.settings, subagentProfileId: nextId });
+              });
+            }}
+          >
+            <option value="">사용 안 함 (메인 모델만 사용)</option>
+            {profiles.map(p => (
+              <option key={p.id} value={p.id}>
+                {p.name} ({PROVIDER_LABELS[p.provider]} · {p.model})
+              </option>
+            ))}
+          </select>
+        </Field>
+      </section>
+    )}
 
     <form className="form-section" onSubmit={event => void handleSubmit(event)}>
       <div className="section-heading">

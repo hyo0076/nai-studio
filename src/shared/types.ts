@@ -24,7 +24,7 @@ export interface PresetCharacterSlot {
   position?: CharacterPosition | null;
 }
 export interface Settings {
-  stylePrompt: string; qualityPrompt: string; suffixPrompt: string; negativePrompt: string; addQualityTags: boolean; allowAiStyleEdit: boolean; allowAiCharacterPosition?: boolean; preventDuplicateFolderPresetPoses?: boolean; folderPoseGuardMode?: FolderPoseGuardMode; allowMcpAgentCall?: boolean; agentSystemPrompt?: string;
+  stylePrompt: string; qualityPrompt: string; suffixPrompt: string; negativePrompt: string; addQualityTags: boolean; allowAiStyleEdit: boolean; allowAiCharacterPosition?: boolean; preventDuplicateFolderPresetPoses?: boolean; folderPoseGuardMode?: FolderPoseGuardMode; allowMcpAgentCall?: boolean; agentSystemPrompt?: string; subagentProfileId?: string | null;
   model: Model; framing: Framing; background: BackgroundMode; backgroundPrompt?: string; width: number; height: number;
   steps: number; guidance: number; cfgRescale: number; sampler: string; seed: number | null;
   delayMs: number; autoSwitchAccounts: boolean; minQuotaPercent: number; allowAnlas: boolean;
@@ -342,7 +342,7 @@ export const WEBP_EXPORT_PRESETS = [
   { id: 'lightweight', label: '쾌적화', quality: 50, maxSide: 768, summary: '품질 50 · 리사이즈 768px', recommended: false },
 ] as const;
 export const DEFAULT_SETTINGS: Settings = {
-  stylePrompt: '', qualityPrompt: '', suffixPrompt: '', negativePrompt: '', addQualityTags: false, allowAiStyleEdit: false, allowAiCharacterPosition: false, preventDuplicateFolderPresetPoses: false, folderPoseGuardMode: 'off', allowMcpAgentCall: false,
+  stylePrompt: '', qualityPrompt: '', suffixPrompt: '', negativePrompt: '', addQualityTags: false, allowAiStyleEdit: false, allowAiCharacterPosition: false, preventDuplicateFolderPresetPoses: false, folderPoseGuardMode: 'off', allowMcpAgentCall: false, subagentProfileId: null,
   model: 'v4.5-full', framing: 'upper_body', background: 'white', backgroundPrompt: '', width: 832, height: 1216,
   steps: 28, guidance: 5, cfgRescale: 0, sampler: 'k_euler_ancestral', seed: null,
   delayMs: 2000, autoSwitchAccounts: true, minQuotaPercent: 1, allowAnlas: false,

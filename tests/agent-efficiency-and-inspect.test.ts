@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Store } from '../src/server/store.js';
 import { Studio } from '../src/server/studio.js';
+import { runAutomation } from '../src/server/index.js';
+import { LlmAgentManager } from '../src/server/llm-agent.js';
 import { previewCompiledPrompts } from '../src/server/prompt-audit.js';
 import { buildAgentTools } from '../src/server/llm-tools.js';
 import { mechanicalPlan } from './helpers.js';
@@ -161,6 +163,258 @@ test('buildAgentTools hides background field when studio background mode is not 
 
     store.close();
   } finally {
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('delegate_subagent gating, readOnly isolation, shared turnCtx writes, usage separation, and cleanup', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-subagent-'));
+  const store = new Store(dir, randomBytes(32));
+  const studio = new Studio(store, { startWorker: false });
+  const manager = new LlmAgentManager({ retryDelaysMs: [10] });
+  const originalFetch = globalThis.fetch;
+
+  try {
+    const mainProfile = store.addLlmProfile({
+      name: 'Main Opus',
+      provider: 'openai-compatible',
+      baseUrl: 'https://mock.main.local/v1',
+      model: 'main-pro',
+      apiKey: 'main-key-123456',
+      streaming: false,
+      isDefault: true,
+    });
+    const subProfile = store.addLlmProfile({
+      name: 'Fast Flash',
+      provider: 'openai-compatible',
+      baseUrl: 'https://mock.sub.local/v1',
+      model: 'sub-flash',
+      apiKey: 'sub-key-654321',
+      streaming: false,
+      isDefault: false,
+    });
+
+    // 1. Before configuring subagentProfileId, delegate_subagent is NOT exposed
+    assert.equal(buildAgentTools(studio, true, 'chat', { allowSubagent: true }).some(t => t.name === 'delegate_subagent'), false);
+
+    // 2. Configure subagentProfileId and confirm style preset application preserves it
+    studio.saveSettings({ subagentProfileId: subProfile.id });
+    const savedStyle = store.put('styles', {
+      id: 'style-keep-sub',
+      name: '보존 테스트 화풍',
+      stylePrompt: 'artist:test',
+      qualityPrompt: 'best quality',
+      suffixPrompt: '',
+      negativePrompt: 'lowres',
+      generation: { model: 'v4.5-full', steps: 28 },
+    });
+    studio.applyStyle(savedStyle.id);
+    assert.equal(store.settings.subagentProfileId, subProfile.id);
+
+    const proj = studio.createProject({ name: '위임캐', sheet: '차분한 성인 여성' });
+    studio.saveAgentPlan(mechanicalPlan(proj, store.settings));
+    assert.equal(studio.resolveProjectSettings(proj).subagentProfileId, subProfile.id);
+
+    // 3. Tool exposure checks: main gets delegate_subagent, subagent NEVER gets delegate_subagent or queue_generation
+    const mainTools = buildAgentTools(studio, true, 'chat', { allowSubagent: true });
+    assert.equal(mainTools.some(t => t.name === 'delegate_subagent'), true);
+    const subReadTools = buildAgentTools(studio, false, 'chat', { allowSubagent: false, readOnly: true });
+    assert.equal(subReadTools.some(t => t.name === 'delegate_subagent'), false);
+    assert.equal(subReadTools.some(t => t.name === 'queue_generation'), false);
+    assert.equal(subReadTools.some(t => t.name === 'patch_presets'), false);
+    assert.equal(subReadTools.some(t => t.name === 'apply_character_plan'), false);
+    assert.equal(subReadTools.some(t => t.name === 'list_characters'), true);
+    assert.equal(subReadTools.some(t => t.name === 'preview_compiled_prompts'), true);
+
+    // External MCP must strictly reject delegate_subagent
+    await assert.rejects(() => runAutomation(studio, 'delegate_subagent', { task: 'hack' }), /지원하지 않는 AI 도구/);
+
+    // 4. End-to-end mock chat run with readOnly audit + write delegation + main follow-up patch
+    let mainTurn = 0;
+    let subTurn = 0;
+    const subRequests: any[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const body = JSON.parse(String(init?.body));
+
+      if (url.startsWith('https://mock.main.local/')) {
+        mainTurn++;
+        if (mainTurn === 1) {
+          assert.equal(body.tools.some((t: any) => t.function.name === 'delegate_subagent'), true);
+          return new Response(JSON.stringify({
+            usage: { prompt_tokens: 1000, completion_tokens: 100, total_tokens: 1100 },
+            choices: [{
+              finish_reason: 'tool_calls',
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [{
+                  id: 'call-sub-audit',
+                  type: 'function',
+                  function: {
+                    name: 'delegate_subagent',
+                    arguments: JSON.stringify({ task: '캐릭터 목록을 조회해 요약해 줘.', readOnly: true, projectIds: [proj.id] }),
+                  },
+                }],
+              },
+            }],
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (mainTurn === 2) {
+          const auditToolMsg = body.messages.find((m: any) => m.role === 'tool' && m.tool_call_id === 'call-sub-audit');
+          const parsed = JSON.parse(auditToolMsg.content);
+          assert.equal(parsed.ok, true);
+          assert.equal(parsed.readOnly, true);
+          assert.equal(parsed.subagentModel, 'sub-flash');
+          assert.equal(parsed.usage.inputTokens, 250);
+          assert.ok(parsed.summary.includes('감사 완료'));
+          return new Response(JSON.stringify({
+            usage: { prompt_tokens: 1200, completion_tokens: 120, total_tokens: 1320 },
+            choices: [{
+              finish_reason: 'tool_calls',
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [{
+                  id: 'call-sub-edit',
+                  type: 'function',
+                  function: {
+                    name: 'delegate_subagent',
+                    arguments: JSON.stringify({ task: '위임캐의 neutral 프리셋에 sweat 태그를 추가해 줘.', readOnly: false, projectIds: [proj.id] }),
+                  },
+                }],
+              },
+            }],
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (mainTurn === 3) {
+          const editToolMsg = body.messages.find((m: any) => m.role === 'tool' && m.tool_call_id === 'call-sub-edit');
+          const parsed = JSON.parse(editToolMsg.content);
+          assert.equal(parsed.ok, true);
+          assert.equal(parsed.readOnly, false);
+          assert.ok(parsed.summary.includes('sweat 추가 완료'));
+          // Main immediately patches the same project without re-reading — shared turnCtx must prevent 409!
+          return new Response(JSON.stringify({
+            usage: { prompt_tokens: 1300, completion_tokens: 80, total_tokens: 1380 },
+            choices: [{
+              finish_reason: 'tool_calls',
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [{
+                  id: 'call-main-patch',
+                  type: 'function',
+                  function: {
+                    name: 'patch_presets',
+                    arguments: JSON.stringify({ projectId: proj.id, patches: [{ key: 'neutral', addTags: 'blush' }] }),
+                  },
+                }],
+              },
+            }],
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        const mainPatchMsg = body.messages.find((m: any) => m.role === 'tool' && m.tool_call_id === 'call-main-patch');
+        assert.equal(JSON.parse(mainPatchMsg.content).ok, true);
+        return new Response(JSON.stringify({
+          usage: { prompt_tokens: 1400, completion_tokens: 60, total_tokens: 1460 },
+          choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: '보조 에이전트 위임 및 후속 패치를 완료했어요!' } }],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+
+      if (url.startsWith('https://mock.sub.local/')) {
+        subTurn++;
+        subRequests.push(body);
+        // Sub-agent NEVER sees delegate_subagent or queue_generation
+        assert.equal(body.tools.some((t: any) => t.function.name === 'delegate_subagent'), false);
+        assert.equal(body.tools.some((t: any) => t.function.name === 'queue_generation'), false);
+        // Sub-agent starts isolated (never receives Main's SECRET_MAIN_ONLY_MARKER)
+        assert.equal(JSON.stringify(body.messages).includes('SECRET_MAIN_ONLY_MARKER'), false);
+
+        if (subTurn === 1) {
+          // readOnly subagent sees no write tools; intentionally try hallucinating patch_presets + valid list_characters
+          assert.equal(body.tools.some((t: any) => t.function.name === 'patch_presets'), false);
+          return new Response(JSON.stringify({
+            usage: { prompt_tokens: 120, completion_tokens: 30, total_tokens: 150 },
+            choices: [{
+              finish_reason: 'tool_calls',
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  { id: 'sub-bad-write', type: 'function', function: { name: 'patch_presets', arguments: JSON.stringify({ projectId: proj.id, patches: [{ key: 'neutral', addTags: 'forbidden_write' }] }) } },
+                  { id: 'sub-list', type: 'function', function: { name: 'list_characters', arguments: JSON.stringify({}) } },
+                ],
+              },
+            }],
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (subTurn === 2) {
+          const blockedMsg = body.messages.find((m: any) => m.role === 'tool' && m.tool_call_id === 'sub-bad-write');
+          assert.ok(blockedMsg.content.includes('허용되지 않는 도구'));
+          return new Response(JSON.stringify({
+            usage: { prompt_tokens: 130, completion_tokens: 40, total_tokens: 170 },
+            choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: `감사 완료: 위임캐(${proj.id}) 1명 확인.` } }],
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (subTurn === 3) {
+          // Write-enabled subagent calls patch_presets
+          assert.equal(body.tools.some((t: any) => t.function.name === 'patch_presets'), true);
+          return new Response(JSON.stringify({
+            usage: { prompt_tokens: 150, completion_tokens: 35, total_tokens: 185 },
+            choices: [{
+              finish_reason: 'tool_calls',
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [{
+                  id: 'sub-patch',
+                  type: 'function',
+                  function: { name: 'patch_presets', arguments: JSON.stringify({ projectId: proj.id, patches: [{ key: 'neutral', addTags: 'sweat' }] }) },
+                }],
+              },
+            }],
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({
+          usage: { prompt_tokens: 160, completion_tokens: 25, total_tokens: 185 },
+          choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'sweat 추가 완료 (1개 프리셋)' } }],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    }) as typeof fetch;
+
+    const started = manager.startRun(studio, {
+      profileId: mainProfile.id,
+      mode: 'chat',
+      instruction: 'SECRET_MAIN_ONLY_MARKER 위임캐를 보조 모델로 감사하고 수정한 뒤 blush도 추가해 줘.',
+      allowQueueGeneration: true,
+    });
+    const done = await manager.waitForRun(studio, started.id, 5000);
+    assert.equal(done.status, 'completed');
+    assert.equal(mainTurn, 4);
+    assert.equal(subTurn, 4);
+
+    // Main usage stays strictly Main-only (1000+1200+1300+1400 = 4900 input; subagent tokens NOT mixed in)
+    assert.equal(done.usage.inputTokens, 4900);
+    assert.equal(done.usage.outputTokens, 360);
+    assert.ok(done.steps.some(s => s.summary.includes('보조 에이전트(Fast Flash')));
+    assert.ok(done.steps.some(s => s.summary.includes('↳ [보조] patch_presets 완료')));
+
+    // Both sub-agent's sweat and main's follow-up blush are persisted; blocked readOnly write was never applied
+    const neutral = studio.project(proj.id).presets.find(p => p.key === 'neutral')!;
+    assert.ok(neutral.prompt.includes('sweat'));
+    assert.ok(neutral.prompt.includes('blush'));
+    assert.ok(!neutral.prompt.includes('forbidden_write'));
+
+    // 5. Deleting the subagent profile automatically clears settings.subagentProfileId
+    store.deleteLlmProfile(subProfile.id);
+    assert.equal(store.settings.subagentProfileId, null);
+  } finally {
+    globalThis.fetch = originalFetch;
+    await manager.close();
+    await studio.close();
+    store.close();
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });

@@ -534,6 +534,9 @@ export class Store {
   }
   deleteLlmProfile(profileId: string) {
     this.db.prepare('DELETE FROM llm_profiles WHERE id=?').run(profileId);
+    if (this.settings.subagentProfileId === profileId) {
+      this.setMeta('settings', { ...this.settings, subagentProfileId: null });
+    }
     const remaining = this.listLlmProfiles();
     if (remaining.length > 0 && !remaining.some(p => p.isDefault)) {
       this.updateLlmProfile(remaining[0]!.id, { isDefault: true });

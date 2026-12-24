@@ -8,6 +8,7 @@ import {
   addPresetPackSchema,
   agentPlanSchema,
   batchSchema,
+  delegateSubagentSchema,
   exportSchema,
   folderListSchema,
   folderSchema,
@@ -107,6 +108,8 @@ IMPORTANT TOKEN EFFICIENCY & TIMEOUT PREVENTION:
   4) Final reply in Korean MUST be concise (5–10 lines summarizing key changes only — NEVER reprint every preset in a long list/table after saving).
 - PRE-FLIGHT AUDIT:
   - Call preview_compiled_prompts (compact warnings-only mode by default; pass presetKeys for 1-5 specific presets to inspect full compiled text) before bulk generation or when debugging framing/clothing leaks. Do NOT call read_character or preview_compiled_prompts repeatedly on the same unchanged character.
+- SUB-AGENT DELEGATION (when delegate_subagent is available):
+  - When auditing/inspecting multiple characters (3+) or executing large mechanical/repetitive outfit adaptations & phrasing edits, delegate a coarse-grained subtask to delegate_subagent (set readOnly: true for pure lookup/audit) so your main context stays lean and cheap. For simple tag add/remove/replace on 1 character, call patch_presets directly instead of delegating.
 - When designing multiple characters, process ONE character at a time (get_design_brief -> apply_character_plan) — NEVER call get_design_brief for many characters in a row before saving plans, or context tokens will snowball! For bulk folder design, the user can also use the "폴더 일괄 설계" tab where each character runs in an isolated minimal-token context.
 - LARGE PRESET BATCHING (CRITICAL): NEVER generate more than ~25 presets in a single apply_character_plan call! Trying to output 50–250 presets in one tool call causes upstream API/OpenRouter timeouts (~8 min limit). Whenever creating or updating 30+ presets, ALWAYS split them into sequential batches of 20–25 presets per apply_character_plan call:
   1) Batch 1: save character design + first 20–25 presets (using presetDefaults & slim optional prose).
@@ -141,6 +144,35 @@ export function buildDynamicChatContextNote(studio: Studio, context: { folderId?
 - Enabled (ON) guide modules: ${enabledModules.length ? enabledModules.map(m => `${m.name} (${m.id}): ${m.description}`).join(' | ') : '없음'}`;
 }
 
+export function buildSubagentSystemPrompt(studio: Studio, readOnly: boolean): string {
+  const modeRule = readOnly
+    ? 'READ-ONLY AUDIT/LOOKUP MODE: You may ONLY inspect characters, briefs, modules, tags, and compiled prompts. Do NOT attempt any write operations. Return a concise, structured Korean summary (under 1,500 chars) containing exact projectId/preset keys, counts, and concrete findings so the main agent can act immediately without re-reading everything.'
+    : 'FOCUSED EXECUTION MODE: Complete ONLY the delegated edit/lookup task accurately using patch_presets (preferred for partial/bulk edits) or slim apply_character_plan (batches of 20-25 if 30+ presets, omit optional prose, put shared values in presetDefaults/negativeTags). Never modify characters or fields outside the delegated scope, and never invent style/quality/protected background tags. Return a concise Korean summary (under 1,500 chars) with exact modified projectIds, preset counts/keys, and any warnings or blockers.';
+  const body = `You are a fast, lightweight sub-agent worker inside Nyoru Studio, delegated a scoped subtask by the main AI agent.
+
+[Core Design Rules]
+${DESIGN_WORKFLOW}
+
+[Sub-Agent Directive]
+${modeRule}
+- Minimize tool calls: use list_characters/read_character/preview_compiled_prompts(onlyWarnings: true) efficiently, and prefer patch_presets over apply_character_plan for edits.
+- Keep your final reply compact, factual, and free of filler.`;
+  return prependTopSystemPrompt(studio, body);
+}
+
+const READ_ONLY_AGENT_TOOLS = new Set([
+  'list_folders',
+  'list_characters',
+  'read_character',
+  'get_design_brief',
+  'preview_compiled_prompts',
+  'lookup_prompt_tags',
+  'list_modules',
+  'read_module',
+  'get_generation_settings',
+  'get_queue_status',
+]);
+
 function stripBackgroundFromSchema(schema: Record<string, unknown>, keepBackground: boolean): Record<string, unknown> {
   if (keepBackground) return schema;
   const clone = structuredClone(schema) as Record<string, any>;
@@ -156,8 +188,14 @@ function stripBackgroundFromSchema(schema: Record<string, unknown>, keepBackgrou
   return clone;
 }
 
-export function buildAgentTools(studio: Studio, allowQueueGeneration: boolean, mode: 'chat' | 'single' | 'folder' = 'single'): ToolDef[] {
+export function buildAgentTools(
+  studio: Studio,
+  allowQueueGeneration: boolean,
+  mode: 'chat' | 'single' | 'folder' = 'single',
+  options: { allowSubagent?: boolean; readOnly?: boolean } = {},
+): ToolDef[] {
   const empty = z.object({}).strict();
+  const readOnly = options.readOnly === true;
   const aiBgEnabled = studio.store.settings.background === 'ai'
     || studio.store.list<StylePreset>('styles').some(s => s.generation?.background === 'ai');
   const tools: ToolDef[] = [
@@ -244,7 +282,7 @@ export function buildAgentTools(studio: Studio, allowQueueGeneration: boolean, m
       parameters: inlineToolSchema(updateStylePromptsSchema),
     });
   }
-  if (allowQueueGeneration) {
+  if (allowQueueGeneration && !readOnly) {
     tools.push({
       name: 'queue_generation',
       description: '사용자가 자동 생성 예약을 허용한 경우 빈 프리셋 생성 예약',
@@ -255,6 +293,20 @@ export function buildAgentTools(studio: Studio, allowQueueGeneration: boolean, m
         { name: 'pause_generation', description: '생성 대기열 일시정지', parameters: inlineToolSchema(empty) },
         { name: 'resume_generation', description: '생성 대기열 재개', parameters: inlineToolSchema(empty) },
       );
+    }
+  }
+  if (readOnly) {
+    return tools.filter(t => READ_ONLY_AGENT_TOOLS.has(t.name));
+  }
+  if (options.allowSubagent) {
+    const subId = studio.store.settings.subagentProfileId?.trim();
+    const subProfile = subId ? studio.store.getLlmProfile(subId) : undefined;
+    if (subProfile) {
+      tools.push({
+        name: 'delegate_subagent',
+        description: `사용자가 지정한 경량 보조 모델(${subProfile.name} · ${subProfile.model})에게 대량 조회·검수(readOnly: true) 또는 반복적 의상 치환·문구 다듬기·태그 정리를 독립 컨텍스트로 위임하고 간결한 요약만 돌려받습니다. 메인 대화 컨텍스트 폭발과 비용을 줄일 때 유용합니다. 단순 1~2개 필드 수정은 patch_presets를 직접 쓰고, 여러 캐릭터/수십 프리셋의 전수 조회·감사·반복 치환일 때 굵직한 단위로 위임하세요. (보조 에이전트는 이미지 생성 예약 불가)`,
+        parameters: inlineToolSchema(delegateSubagentSchema.extend({ folderId: mcpFolderId.optional() })),
+      });
     }
   }
   return tools;

@@ -41,7 +41,7 @@ export const presetCharacterSlotSchema = z.object({
 export const emotionKey = makeEmotionKey();
 export const modelSchema = z.enum(['v4.5-full','v4.5-curated','v5-full','v5-curated']);
 export const settingsSchema = z.object({
-  stylePrompt: makeText(), qualityPrompt: makeText(), suffixPrompt: makeText(), negativePrompt: makeText(), addQualityTags: z.boolean(), allowAiStyleEdit: z.boolean().default(false), allowAiCharacterPosition: z.boolean().default(false), preventDuplicateFolderPresetPoses: z.boolean().default(false), folderPoseGuardMode: z.enum(['off', 'moderate', 'strict']).optional(), allowMcpAgentCall: z.boolean().default(false), agentSystemPrompt: makeText().optional(),
+  stylePrompt: makeText(), qualityPrompt: makeText(), suffixPrompt: makeText(), negativePrompt: makeText(), addQualityTags: z.boolean(), allowAiStyleEdit: z.boolean().default(false), allowAiCharacterPosition: z.boolean().default(false), preventDuplicateFolderPresetPoses: z.boolean().default(false), folderPoseGuardMode: z.enum(['off', 'moderate', 'strict']).optional(), allowMcpAgentCall: z.boolean().default(false), agentSystemPrompt: makeText().optional(), subagentProfileId: z.string().trim().max(160).nullable().optional(),
   model: modelSchema, framing: z.enum(['full_body','cowboy_shot','upper_body']), background: z.enum(['white','transparent','custom','ai']), backgroundPrompt: makeText().optional(),
   width: makeDimension(), height: makeDimension(),
   steps: z.number().int().min(1).max(50), guidance: z.number().min(0).max(20), cfgRescale: z.number().min(0).max(1).default(0), sampler: z.enum(['k_euler','k_euler_ancestral','k_dpmpp_2m','k_dpmpp_2s_ancestral','k_dpmpp_sde','k_dpmpp_2m_sde','ddim_v3']),
@@ -249,4 +249,10 @@ export const mcpRunAgentSchema = z.object({
   projectIds: z.array(makeName()).min(1).max(200).optional(),
   instruction: z.string().trim().min(1).max(10000),
   wait: z.boolean().optional(),
+}).strict();
+export const delegateSubagentSchema = z.object({
+  task: z.string().trim().min(1).max(12000),
+  projectIds: z.array(makeName()).max(50).optional(),
+  folderId: folderIdSchema.optional(),
+  readOnly: z.boolean().optional(),
 }).strict();

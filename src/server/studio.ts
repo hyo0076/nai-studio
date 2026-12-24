@@ -237,6 +237,8 @@ export class Studio {
       preventDuplicateFolderPresetPoses: base.preventDuplicateFolderPresetPoses,
       folderPoseGuardMode: base.folderPoseGuardMode,
       allowMcpAgentCall: base.allowMcpAgentCall,
+      agentSystemPrompt: base.agentSystemPrompt,
+      subagentProfileId: base.subagentProfileId ?? null,
       stylePrompt: style.stylePrompt,
       qualityPrompt: style.qualityPrompt,
       suffixPrompt: style.suffixPrompt,
@@ -969,7 +971,7 @@ export class Studio {
     this.store.setMeta('settings', settings);
     return settings;
   }
-  applyStyle(styleId: string) { const s = this.store.get<StylePreset>('styles',styleId); if (!s) throw new StudioError('그림체 프리셋을 찾을 수 없습니다.',404); const cur = this.store.settings; return this.saveSettings({ ...(s.generation ?? {}), allowAiStyleEdit: cur.allowAiStyleEdit, allowAiCharacterPosition: cur.allowAiCharacterPosition, preventDuplicateFolderPresetPoses: cur.preventDuplicateFolderPresetPoses, folderPoseGuardMode: resolveFolderPoseGuardMode(cur), allowMcpAgentCall: cur.allowMcpAgentCall, stylePrompt: s.stylePrompt, qualityPrompt: s.qualityPrompt, suffixPrompt: s.suffixPrompt, negativePrompt: s.negativePrompt }); }
+  applyStyle(styleId: string) { const s = this.store.get<StylePreset>('styles',styleId); if (!s) throw new StudioError('그림체 프리셋을 찾을 수 없습니다.',404); const cur = this.store.settings; return this.saveSettings({ ...(s.generation ?? {}), allowAiStyleEdit: cur.allowAiStyleEdit, allowAiCharacterPosition: cur.allowAiCharacterPosition, preventDuplicateFolderPresetPoses: cur.preventDuplicateFolderPresetPoses, folderPoseGuardMode: resolveFolderPoseGuardMode(cur), allowMcpAgentCall: cur.allowMcpAgentCall, agentSystemPrompt: cur.agentSystemPrompt, subagentProfileId: cur.subagentProfileId ?? null, stylePrompt: s.stylePrompt, qualityPrompt: s.qualityPrompt, suffixPrompt: s.suffixPrompt, negativePrompt: s.negativePrompt }); }
   saveAgentPlan(input: unknown) {
     const rawPlan = agentPlanSchema.parse(input);
     const defaults = rawPlan.presetDefaults;
