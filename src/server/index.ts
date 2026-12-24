@@ -19,7 +19,6 @@ import { lookupPromptTags, tagLookupSchema } from './tag-lookup.js';
 import { inspectPromptPlan } from './prompt-policy.js';
 import { importPresetImage } from './codex-repair.js';
 import { previewCompiledPrompts } from './prompt-audit.js';
-import { inspectGeneratedAssets } from './visual-inspect.js';
 import { createHttpMcp } from './http-mcp.js';
 import { checkGithubUpdate, applyGithubUpdate } from './updater.js';
 import { LlmAgentManager, llmProfileCreateSchema, llmProfilePatchSchema } from './llm-agent.js';
@@ -374,7 +373,6 @@ export async function runAutomation(studio:Studio,tool:string,args:unknown,llmAg
       };
     }
     case 'preview_compiled_prompts':return previewCompiledPrompts(studio,args);
-    case 'inspect_generated_assets':return inspectGeneratedAssets(studio,args);
     case 'rename_presets':{
       const res=studio.renamePresets(args);
       return {ok:true,projectId:res.project.id,renamed:res.renamed,sourceRevision:res.project.revision,sourceFingerprint:designSourceFingerprint(res.project)};

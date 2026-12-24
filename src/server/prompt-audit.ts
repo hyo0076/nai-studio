@@ -221,10 +221,45 @@ export function previewCompiledPrompts(studio: Studio, rawArgs: unknown) {
   });
 
   const warningPresetCount = auditedAll.filter(item => item.warnings.length > 0).length;
-  const filtered = input.onlyWarnings ? auditedAll.filter(item => item.warnings.length > 0) : auditedAll;
+  const isTargeted = Boolean(input.presetKeys?.length || input.presetIds?.length);
+  const onlyWarnings = input.onlyWarnings !== undefined ? input.onlyWarnings : !isTargeted;
+  const filtered = onlyWarnings ? auditedAll.filter(item => item.warnings.length > 0) : auditedAll;
   const offset = input.offset ?? 0;
-  const limit = input.limit ?? 30;
-  const page = filtered.slice(offset, offset + limit);
+  const limit = Math.min(50, input.limit ?? 20);
+  const slice = filtered.slice(offset, offset + limit);
+  const includeCompiledText = input.includeCompiledText !== undefined
+    ? input.includeCompiledText
+    : (isTargeted && slice.length <= 5);
+
+  const MAX_RESPONSE_BYTES = 28_000;
+  const page: Array<Record<string, unknown>> = [];
+  let runningBytes = 600 + Buffer.byteLength(JSON.stringify(projectWarnings), 'utf8');
+  let truncatedForTokenSafety = false;
+
+  for (const item of slice) {
+    const entry: Record<string, unknown> = includeCompiledText
+      ? item
+      : {
+          presetId: item.presetId,
+          key: item.key,
+          label: item.label,
+          width: item.width,
+          height: item.height,
+          framing: item.framing,
+          background: item.background,
+          detachCharacterDesign: item.detachCharacterDesign,
+          estimatedTokens: item.estimatedTokens,
+          tokenBudgetRatio: item.tokenBudgetRatio,
+          warnings: item.warnings,
+        };
+    const entryBytes = Buffer.byteLength(JSON.stringify(entry), 'utf8');
+    if (page.length > 0 && runningBytes + entryBytes > MAX_RESPONSE_BYTES) {
+      truncatedForTokenSafety = true;
+      break;
+    }
+    page.push(entry);
+    runningBytes += entryBytes;
+  }
 
   return {
     projectId: project.id,
@@ -232,13 +267,16 @@ export function previewCompiledPrompts(studio: Studio, rawArgs: unknown) {
     model: settings.model,
     tokenBudget: budget,
     studioHasExactTokenizer: false,
+    onlyWarnings,
+    includeCompiledText,
     totalEnabledPresets: enabledPresets.length,
     matchedCount: matchedPresets.length,
     warningPresetCount,
     offset,
     returnedCount: page.length,
     hasMore: offset + page.length < filtered.length,
+    ...(truncatedForTokenSafety ? { truncatedForTokenSafety: true } : {}),
     projectWarnings,
-    presets: page,
+    presets: page as typeof slice,
   };
 }

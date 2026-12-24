@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { Asset, GuideModule, Job, Project } from '../shared/types.js';
+import type { Asset, GuideModule, Job, Project, StylePreset } from '../shared/types.js';
 import { Studio, StudioError } from './studio.js';
 import { buildDesignBrief, DESIGN_WORKFLOW } from './design-workflow.js';
 import { designSourceFingerprint, promptContextFingerprint } from './design.js';
@@ -11,7 +11,6 @@ import {
   exportSchema,
   folderListSchema,
   folderSchema,
-  inspectGeneratedAssetsSchema,
   manageReferencesSchema,
   moveProjectsSchema,
   patchPresetsSchema,
@@ -28,7 +27,6 @@ import { lookupPromptTags, tagLookupSchema } from './tag-lookup.js';
 import { inspectPromptPlan } from './prompt-policy.js';
 import { resolveFolderPoseGuardMode } from './pose-policy.js';
 import { previewCompiledPrompts } from './prompt-audit.js';
-import { inspectGeneratedAssets } from './visual-inspect.js';
 import type { ToolDef } from './llm-providers.js';
 
 export function prependTopSystemPrompt(studio: Studio, body: string): string {
@@ -107,9 +105,8 @@ IMPORTANT TOKEN EFFICIENCY & TIMEOUT PREVENTION:
   2) Creating new presets? Put shared framing/background/width/height/negativePrompt in presetDefaults, and put shared character exclusions ONCE in top-level negativeTags — NEVER copy-paste identical negativePrompt boilerplate into every preset.
   3) Non-NAI explanation fields (design prose & presets[].interpretation) are OPTIONAL — omit them or keep them minimal on large packs/outfit variants, and keep V5 naturalLanguage tight (1–2 concrete visual sentences).
   4) Final reply in Korean MUST be concise (5–10 lines summarizing key changes only — NEVER reprint every preset in a long list/table after saving).
-- PRE-FLIGHT AUDIT & VISUAL INSPECTION:
-  - Call preview_compiled_prompts (use onlyWarnings: true on large packs) before bulk generation or when debugging framing/clothing leaks.
-  - When asked to inspect generated images or diagnose visual defects, call inspect_generated_assets (contact sheet up to 20 images in 1 call, or detail: true for zoomed single-image + actual generation prompt), then fix affected slots via patch_presets.
+- PRE-FLIGHT AUDIT:
+  - Call preview_compiled_prompts (compact warnings-only mode by default; pass presetKeys for 1-5 specific presets to inspect full compiled text) before bulk generation or when debugging framing/clothing leaks. Do NOT call read_character or preview_compiled_prompts repeatedly on the same unchanged character.
 - When designing multiple characters, process ONE character at a time (get_design_brief -> apply_character_plan) — NEVER call get_design_brief for many characters in a row before saving plans, or context tokens will snowball! For bulk folder design, the user can also use the "폴더 일괄 설계" tab where each character runs in an isolated minimal-token context.
 - LARGE PRESET BATCHING (CRITICAL): NEVER generate more than ~25 presets in a single apply_character_plan call! Trying to output 50–250 presets in one tool call causes upstream API/OpenRouter timeouts (~8 min limit). Whenever creating or updating 30+ presets, ALWAYS split them into sequential batches of 20–25 presets per apply_character_plan call:
   1) Batch 1: save character design + first 20–25 presets (using presetDefaults & slim optional prose).
@@ -144,28 +141,40 @@ export function buildDynamicChatContextNote(studio: Studio, context: { folderId?
 - Enabled (ON) guide modules: ${enabledModules.length ? enabledModules.map(m => `${m.name} (${m.id}): ${m.description}`).join(' | ') : '없음'}`;
 }
 
+function stripBackgroundFromSchema(schema: Record<string, unknown>, keepBackground: boolean): Record<string, unknown> {
+  if (keepBackground) return schema;
+  const clone = structuredClone(schema) as Record<string, any>;
+  const dropBg = (node: any) => {
+    if (!node || typeof node !== 'object') return;
+    if (node.properties && typeof node.properties === 'object') {
+      delete node.properties.background;
+      for (const child of Object.values(node.properties)) dropBg(child);
+    }
+    if (node.items) dropBg(node.items);
+  };
+  dropBg(clone);
+  return clone;
+}
+
 export function buildAgentTools(studio: Studio, allowQueueGeneration: boolean, mode: 'chat' | 'single' | 'folder' = 'single'): ToolDef[] {
   const empty = z.object({}).strict();
+  const aiBgEnabled = studio.store.settings.background === 'ai'
+    || studio.store.list<StylePreset>('styles').some(s => s.generation?.background === 'ai');
   const tools: ToolDef[] = [
     {
       name: 'apply_character_plan',
-      description: '캐릭터 신규 설계 또는 다수 프리셋 작성 저장. ★출력 토큰 절약: design 상세 해설·presets[].interpretation은 생략 가능, 공통 framing/background/width/height/negativePrompt는 최상위 presetDefaults에 1번만 작성, 공통 네거티브는 negativeTags에 1번만 작성. 기존 프리셋 일부 수정·태그 추가/삭제는 patch_presets 사용! 30개 이상은 20~25개씩 나눠 호출(2회차부터 design 생략). 멀티 캐릭터(1~6명)는 companionCharacters + presets[].basePrompt + presets[].characters[], 1명 단독·독립 장면은 detachCharacterDesign: true',
-      parameters: inlineToolSchema(agentPlanSchema),
+      description: `캐릭터 신규 설계 또는 다수 프리셋 작성 저장. ★출력 토큰 절약: design 상세 해설·presets[].interpretation은 생략 가능, 공통 framing/width/height/negativePrompt는 최상위 presetDefaults에 1번만 작성, 공통 네거티브는 negativeTags에 1번만 작성.${aiBgEnabled ? '' : ' 현재 배경 모드가 AI 지정이 아니므로 background 필드는 절대 넣지 마세요.'} 기존 프리셋 일부 수정·태그 추가/삭제는 patch_presets 사용! 30개 이상은 20~25개씩 나눠 호출(2회차부터 design 생략). 멀티 캐릭터(1~6명)는 companionCharacters + presets[].basePrompt + presets[].characters[], 1명 단독·독립 장면은 detachCharacterDesign: true`,
+      parameters: stripBackgroundFromSchema(inlineToolSchema(agentPlanSchema) as Record<string, unknown>, aiBgEnabled),
     },
     {
       name: 'patch_presets',
-      description: '기존 프리셋을 최소 출력 토큰으로 부분/일괄 수정 (생략한 prompt·naturalLanguage·negativePrompt·interpretation 100% 보존!). bulk(all/presetKeys/presetIds)로 태그 일괄 추가(addTags)·삭제(removeTags)·치환(replaceTags)·구도·배경·크기·인페인트 일괄 적용, patches[]로 개별 프리셋의 바꿀 필드만 핀포인트 수정. 수정 전 자동 롤백 스냅샷 저장',
-      parameters: inlineToolSchema(patchPresetsSchema),
+      description: `기존 프리셋을 최소 출력 토큰으로 부분/일괄 수정 (생략한 prompt·naturalLanguage·negativePrompt·interpretation 100% 보존!). bulk(all/presetKeys/presetIds)로 태그 일괄 추가(addTags)·삭제(removeTags)·치환(replaceTags)·구도·크기·인페인트 일괄 적용, patches[]로 개별 프리셋의 바꿀 필드만 핀포인트 수정.${aiBgEnabled ? '' : ' 현재 배경 모드가 AI 지정이 아니므로 background는 넣지 마세요.'} 수정 전 자동 롤백 스냅샷 저장`,
+      parameters: stripBackgroundFromSchema(inlineToolSchema(patchPresetsSchema) as Record<string, unknown>, aiBgEnabled),
     },
     {
       name: 'preview_compiled_prompts',
-      description: '실제 NovelAI API로 전송될 최종 조립 프롬프트(화풍+공통외형+프리셋+구도+배경+UC) 사전 조회 및 구도 밖 하의/신발 누출·누드+의상 충돌·중복 태그·토큰 예산 초과 자동 진단. 대량 프리셋은 onlyWarnings: true로 문제 슬롯만 조회',
+      description: '실제 NovelAI API로 전송될 최종 조립 프롬프트의 충돌(구도 밖 하의/신발 누출·누드+의상 충돌·중복 태그·중복 negativePrompt·토큰 예산 초과)을 읽기 전용으로 사전 진단. 기본은 경고 있는 슬롯만 간결 조회(onlyWarnings: true)하며, 특정 1~5개 프리셋의 실제 조립 전문을 보려면 presetKeys를 지정하세요',
       parameters: inlineToolSchema(previewCompiledPromptsSchema),
-    },
-    {
-      name: 'inspect_generated_assets',
-      description: '생성된 완성 이미지를 직접 눈으로 보고 시각 검수 (읽기 전용). 기본은 최대 20장을 #1~#20 라벨 컨택트 시트 1장(WebP, 크롭 없이 전체 구도 표시)으로 조회. 특정 1장 확대 + 당시 실제 NAI 프롬프트(actualPrompt) 확인은 presetKeys:["..."] + detail:true 또는 assetId 전달',
-      parameters: inlineToolSchema(inspectGeneratedAssetsSchema),
     },
     {
       name: 'rename_presets',
@@ -267,7 +276,6 @@ export function createAgentTurnContext(studio: Studio): AgentTurnContext {
 export interface AgentToolExecutionResult {
   ok: boolean;
   body: unknown;
-  image?: { mimeType: string; data: string };
 }
 
 export async function executeAgentTool(
@@ -465,10 +473,6 @@ export async function executeAgentTool(
       }
       case 'preview_compiled_prompts':
         return { ok: true, body: previewCompiledPrompts(studio, args) };
-      case 'inspect_generated_assets': {
-        const res = await inspectGeneratedAssets(studio, args);
-        return { ok: true, body: res.context, image: res.image };
-      }
       case 'read_character': {
         const { projectId } = z.object({ projectId: z.string().min(1) }).strict().parse(args);
         const p = studio.project(projectId);

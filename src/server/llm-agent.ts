@@ -397,19 +397,7 @@ export class LlmAgentManager {
       name: t.name,
       description: t.description,
       parameters: t.parameters,
-      execute: async (args) => {
-        const res = await executeAgentTool(studio, t.name, args, allowQueueGeneration, turnCtx);
-        if (res.image && res.body && typeof res.body === 'object' && !Array.isArray(res.body)) {
-          return {
-            ok: res.ok,
-            body: {
-              ...(res.body as Record<string, unknown>),
-              imageNote: 'Copilot SDK tool responses are text-only; visual image pixels require OpenRouter/Gemini/Vertex/Anthropic built-in agent or an external MCP client.',
-            },
-          };
-        }
-        return { ok: res.ok, body: res.body };
-      },
+      execute: async (args) => executeAgentTool(studio, t.name, args, allowQueueGeneration, turnCtx),
     }));
   }
 
@@ -850,7 +838,6 @@ export class LlmAgentManager {
 
         const geminiResponses: unknown[] = [];
         const anthropicResponses: unknown[] = [];
-        const openAiImages: Array<{ mimeType: string; data: string }> = [];
         for (const tc of res.toolCalls) {
           if (signal.aborted) throw new Error('작업이 중단되었습니다.');
           state.liveStatus = `도구 실행 중: ${tc.name}`;
@@ -866,32 +853,11 @@ export class LlmAgentManager {
           this.persist(studio, state);
           if (profile.provider === 'openai-compatible') {
             messages.push({ role: 'tool', tool_call_id: tc.id, content: resultJson });
-            if (result.image) openAiImages.push(result.image);
           } else if (isGeminiFamily(profile.provider)) {
             geminiResponses.push(makeGeminiFunctionResponse(tc, result));
-            if (result.image) geminiResponses.push({ inlineData: { mimeType: result.image.mimeType, data: result.image.data } });
           } else {
-            anthropicResponses.push({
-              type: 'tool_result',
-              tool_use_id: tc.id,
-              content: result.image
-                ? [
-                    { type: 'text', text: resultJson },
-                    { type: 'image', source: { type: 'base64', media_type: result.image.mimeType, data: result.image.data } },
-                  ]
-                : resultJson,
-              ...(result.ok ? {} : { is_error: true }),
-            });
+            anthropicResponses.push({ type: 'tool_result', tool_use_id: tc.id, content: resultJson, ...(result.ok ? {} : { is_error: true }) });
           }
-        }
-        if (profile.provider === 'openai-compatible' && openAiImages.length > 0) {
-          messages.push({
-            role: 'user',
-            content: [
-              { type: 'text', text: '위 inspect_generated_assets 도구 결과에 대응하는 시각 검수 이미지입니다. 인덱스 번호와 실제 이미지를 대조해 검수하세요.' },
-              ...openAiImages.map(img => ({ type: 'image_url', image_url: { url: `data:${img.mimeType};base64,${img.data}` } })),
-            ],
-          });
         }
         if (isGeminiFamily(profile.provider)) messages.push({ role: 'user', parts: geminiResponses });
         if (profile.provider === 'anthropic') messages.push({ role: 'user', content: anthropicResponses });
@@ -1128,7 +1094,6 @@ export class LlmAgentManager {
 
       const geminiResponses: unknown[] = [];
       const anthropicResponses: unknown[] = [];
-      const openAiImages: Array<{ mimeType: string; data: string }> = [];
       for (const tc of res.toolCalls) {
         if (signal.aborted) throw new Error('작업이 중단되었습니다.');
         state.liveStatus = `[${project.name}] 도구 실행 중: ${tc.name}`;
@@ -1144,32 +1109,11 @@ export class LlmAgentManager {
         });
         if (profile.provider === 'openai-compatible') {
           messages.push({ role: 'tool', tool_call_id: tc.id, content: resultJson });
-          if (result.image) openAiImages.push(result.image);
         } else if (isGeminiFamily(profile.provider)) {
           geminiResponses.push(makeGeminiFunctionResponse(tc, result));
-          if (result.image) geminiResponses.push({ inlineData: { mimeType: result.image.mimeType, data: result.image.data } });
         } else {
-          anthropicResponses.push({
-            type: 'tool_result',
-            tool_use_id: tc.id,
-            content: result.image
-              ? [
-                  { type: 'text', text: resultJson },
-                  { type: 'image', source: { type: 'base64', media_type: result.image.mimeType, data: result.image.data } },
-                ]
-              : resultJson,
-            ...(result.ok ? {} : { is_error: true }),
-          });
+          anthropicResponses.push({ type: 'tool_result', tool_use_id: tc.id, content: resultJson, ...(result.ok ? {} : { is_error: true }) });
         }
-      }
-      if (profile.provider === 'openai-compatible' && openAiImages.length > 0) {
-        messages.push({
-          role: 'user',
-          content: [
-            { type: 'text', text: '위 inspect_generated_assets 도구 결과에 대응하는 시각 검수 이미지입니다. 인덱스 번호와 실제 이미지를 대조해 검수하세요.' },
-            ...openAiImages.map(img => ({ type: 'image_url', image_url: { url: `data:${img.mimeType};base64,${img.data}` } })),
-          ],
-        });
       }
       if (isGeminiFamily(profile.provider)) messages.push({ role: 'user', parts: geminiResponses });
       if (profile.provider === 'anthropic') messages.push({ role: 'user', content: anthropicResponses });

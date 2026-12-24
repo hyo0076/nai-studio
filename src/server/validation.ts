@@ -217,17 +217,8 @@ export const previewCompiledPromptsSchema = z.object({
   presetKeys: z.array(makeEmotionKey()).min(1).max(100).optional(),
   presetIds: z.array(makeName()).min(1).max(100).optional(),
   onlyWarnings: z.boolean().optional(),
-  limit: z.number().int().min(1).max(100).optional(),
-  offset: z.number().int().min(0).optional(),
-}).strict();
-export const inspectGeneratedAssetsSchema = z.object({
-  projectId: makeName(),
-  presetKeys: z.array(makeEmotionKey()).min(1).max(20).optional(),
-  presetIds: z.array(makeName()).min(1).max(20).optional(),
-  assetId: z.string().uuid().optional(),
-  status: z.enum(['completed', 'alert', 'all']).optional(),
-  detail: z.boolean().optional(),
-  limit: z.number().int().min(1).max(20).optional(),
+  includeCompiledText: z.boolean().optional(),
+  limit: z.number().int().min(1).max(50).optional(),
   offset: z.number().int().min(0).optional(),
 }).strict();
 export const renamePresetsSchema = z.object({

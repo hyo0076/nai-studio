@@ -8,7 +8,7 @@ import { DEFAULT_SETTINGS, type Settings, type Account, type Project, type Prese
 import { DEFAULT_GUIDE_MODULES } from './design-workflow.js';
 import { BUILTIN_RISU_PRESET_ID, loadBuiltinRisuPreset } from './risup.js';
 
-export const BUILTIN_MODULE_VERSION = 3;
+export const BUILTIN_MODULE_VERSION = 4;
 
 type Table = 'projects' | 'folders' | 'assets' | 'jobs' | 'accounts' | 'styles' | 'modules' | 'masks';
 type StoredAccount = Account & { encryptedToken: string };
