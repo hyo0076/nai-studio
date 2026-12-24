@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs';
+import { chmodSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { CopilotClient, defineTool, RuntimeConnection } from '@microsoft/copilot-sdk';
 import type { LlmReasoningEffort, LlmServiceTier } from '../shared/types.js';
@@ -33,7 +33,7 @@ export interface CopilotModelSummary {
 
 export interface CopilotAuthFlowState {
   flowId: string;
-  status: 'pending' | 'completed' | 'failed' | 'cancelled';
+  status: 'pending' | 'consent-required' | 'completed' | 'failed' | 'cancelled';
   userCode?: string;
   verificationUri?: string;
   expiresIn?: number;
@@ -85,6 +85,7 @@ function formatCopilotError(err: unknown, token?: string): string {
   if (token && token.length >= 6) {
     msg = msg.split(token).join('[REDACTED]');
   }
+  msg = msg.replace(/\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{16,})\b/g, '[REDACTED]');
   if (/unauthorized:\s*not authorized to use this Copilot feature/i.test(msg)) {
     return '현재 인증된 GitHub 계정에 Copilot 권한이 없어요. [설정 → 내장 AI API]에서 [GitHub 로그인 (공식 인증)]으로 Copilot 권한을 인증하거나, 유효한 gho_ / github_pat_ 토큰을 입력해 주세요.';
   }
@@ -113,7 +114,8 @@ export class CopilotRuntimeManager {
     if (this.client) return this.client;
     if (this.starting) return this.starting;
     this.starting = (async () => {
-      mkdirSync(this.baseDirectory, { recursive: true });
+      mkdirSync(this.baseDirectory, { recursive: true, mode: 0o700 });
+      try { chmodSync(this.baseDirectory, 0o700); } catch { /* best-effort on platforms without POSIX modes */ }
       const client = new CopilotClient({
         mode: 'empty',
         runtime: RuntimeConnection.forInProcess({ baseDirectory: this.baseDirectory }),
@@ -145,7 +147,7 @@ export class CopilotRuntimeManager {
     const active = this.client;
     this.client = null;
     for (const flow of this.authFlows.values()) {
-      if (flow.status === 'pending') flow.status = 'cancelled';
+      if (flow.status === 'pending' || flow.status === 'consent-required') flow.status = 'cancelled';
     }
     this.authFlows.clear();
     if (active) {
@@ -209,7 +211,7 @@ export class CopilotRuntimeManager {
     // Clean up old finished flows
     if (this.authFlows.size > 10) {
       for (const [k, v] of this.authFlows.entries()) {
-        if (v.status !== 'pending') this.authFlows.delete(k);
+        if (v.status !== 'pending' && v.status !== 'consent-required') this.authFlows.delete(k);
       }
     }
     const { flowId } = await client.rpc.account.authenticate.begin({
@@ -251,14 +253,38 @@ export class CopilotRuntimeManager {
       throw new Error(firstStep.message || 'GitHub 로그인을 시작하지 못했습니다.');
     }
 
-    // Fallback for open-url / plaintext-consent-required
+    // Do not auto-approve plaintext credential persistence: pause and require explicit user consent.
+    if (firstStep.kind === 'plaintext-consent-required') {
+      const state: CopilotAuthFlowState = { flowId, status: 'consent-required' };
+      this.authFlows.set(flowId, state);
+      return { ...state };
+    }
+
+    // Fallback for open-url
     const state: CopilotAuthFlowState = {
       flowId,
       status: 'pending',
       ...(firstStep.kind === 'open-url' ? { verificationUri: firstStep.url } : {}),
     };
     this.authFlows.set(flowId, state);
-    void this.advanceFlowInBackground(client, flowId, firstStep.kind === 'plaintext-consent-required');
+    void this.advanceFlowInBackground(client, flowId);
+    return { ...state };
+  }
+
+  async respondPlaintextConsent(flowId: string, allowPlaintext: boolean): Promise<CopilotAuthFlowState> {
+    const state = this.authFlows.get(flowId);
+    if (!state || state.status !== 'consent-required') {
+      throw new Error('평문 자격 증명 저장 동의를 요청하는 GitHub 인증 세션이 아닙니다.');
+    }
+    const client = await this.ensureClient();
+    if (!allowPlaintext) {
+      state.status = 'cancelled';
+      await client.rpc.account.authenticate.cancel({ flowId }).catch(() => {});
+      return { ...state };
+    }
+    state.status = 'pending';
+    state.error = undefined;
+    void this.advanceFlowInBackground(client, flowId, true);
     return { ...state };
   }
 
@@ -276,8 +302,8 @@ export class CopilotRuntimeManager {
         if (!latest || latest.status !== 'pending') return;
 
         if (step.kind === 'plaintext-consent-required') {
-          allowPlaintext = true;
-          continue;
+          latest.status = 'consent-required';
+          return;
         }
         if (step.kind === 'device-code') {
           latest.userCode = step.userCode;
@@ -322,7 +348,7 @@ export class CopilotRuntimeManager {
 
   async cancelAuthFlow(flowId: string): Promise<{ ok: true }> {
     const state = this.authFlows.get(flowId);
-    if (state && state.status === 'pending') {
+    if (state && (state.status === 'pending' || state.status === 'consent-required')) {
       state.status = 'cancelled';
     }
     if (this.client) {
