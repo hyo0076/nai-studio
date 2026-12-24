@@ -1,6 +1,7 @@
 import './uv-bootstrap.js';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import multer from 'multer';
+import { spawn } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync, statSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
@@ -38,7 +39,14 @@ export function integrationInfo(port = PORT) {
     examplePrompt:'현재 모델에 맞춰 V4.5는 태그만, V5는 태그와 별도 naturalLanguage 문장으로 작성해. 태그와 설명 문장을 섞지 말고 불확실한 단어는 lookup_prompt_tags로 확인해. Nyoru Studio의 캐릭터마다 get_design_brief로 시트 전체를 읽고, 짧은 설명도 구체적인 헤어·눈·얼굴·의상·식별 디테일로 발전시켜 줘. 눈을 가장 중요한 식별 특징으로 다루고, 눈동자 색뿐 아니라 눈 크기·비율·눈매·눈꺼풀선과 홍채·동공의 핵심 특징을 이 캐릭터에 맞게 구체적으로 정해 줘. 고정된 눈 구조를 유지하면서 시선·눈뜸·눈썹은 감정마다 설계하고, 각 프리셋의 구도(framing)와 크기(width/height)도 장면에 맞게 개별 지정해 줘. 명시된 사실과 네가 추론한 디자인을 구분하고, 감정 키는 유지하면서 모든 활성 감정의 해석과 표정·행동 프롬프트를 그 캐릭터 성격에 맞게 새로 설계해. targetModel/promptContextFingerprint/sourceRevision/sourceFingerprint와 완전한 design을 포함해 apply_character_plan으로 저장한 뒤 비어 있는 활성 프리셋을 한 장씩 순차 생성해. 주인님의 화풍·품질을 유지하고, 자동 검수·후보 선별·기존 이미지 재생성은 하지 마.' };
 }
 
-export function createApp(studio: Studio, options: { port?: number; automationToken?: string; shutdown?: () => void; llmAgent?: LlmAgentManager } = {}) {
+function openLocalFolder(folderPath: string) {
+  const command = process.platform === 'win32' ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open';
+  const child = spawn(command, [folderPath], { detached: true, stdio: 'ignore' });
+  child.on('error', () => {});
+  child.unref();
+}
+
+export function createApp(studio: Studio, options: { port?: number; automationToken?: string; shutdown?: () => void; llmAgent?: LlmAgentManager; openFolder?: (folderPath: string) => void } = {}) {
   const app=express(),csrf=randomBytes(32).toString('hex');
   const tokenPath=path.join(studio.store.dataDir,'mcp-token');
   const automationToken=options.automationToken??(existsSync(tokenPath)?readFileSync(tokenPath,'utf8').trim():randomBytes(32).toString('hex'));
@@ -250,6 +258,15 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.post('/api/storage/compress-webp/cancel',(_req,res)=>res.json(webpCompressor.cancel()));
   app.post('/api/seen-assets',(req,res)=>{const input=z.object({assetIds:z.array(z.string().min(1).max(120)).max(50000),replace:z.boolean().optional()}).strict().parse(req.body);res.json({seenAssetIds:studio.store.updateSeenAssetIds(input.assetIds,Boolean(input.replace))});});
   app.get('/api/exports/:id/download',(req,res)=>{const eid=String(req.params.id);if(!uuid.test(eid))throw new StudioError('잘못된 내보내기 ID입니다.');res.download(path.join(studio.store.exportsDir,eid,'assets.zip'),'NAI-Studio-assets.zip');});
+  app.post('/api/exports/:id/open-folder',(req,res)=>{
+    const eid=String(req.params.id);
+    if(!uuid.test(eid))throw new StudioError('잘못된 내보내기 ID입니다.');
+    const baseDir=path.resolve(studio.store.exportsDir);
+    const dir=path.resolve(baseDir,eid,'files');
+    if(!dir.startsWith(baseDir+path.sep)||!existsSync(dir)||!statSync(dir).isDirectory())throw new StudioError('내보내기 폴더를 찾을 수 없습니다.',404);
+    (options.openFolder??openLocalFolder)(dir);
+    res.json({ok:true,folderPath:dir});
+  });
   app.use('/assets-store',express.static(studio.store.assetsDir,{dotfiles:'deny',maxAge:86400000,immutable:true}));
   app.use('/masks-store',express.static(studio.store.masksDir,{dotfiles:'deny',maxAge:0}));
   // Seamless fallback while/after in-place WebP compression replaces <id>.png with <id>.webp

@@ -27,7 +27,8 @@ async function fixture(t: TestContext) {
     generate: async () => { generationCalls++; throw new Error('A route test must not generate an image'); },
     subscription: async () => { subscriptionCalls++; return { active: true, tier: 3, quota: 82, unavailable: false, anlas: 100 }; },
   });
-  const server = createApp(studio, { automationToken }).listen(0, '127.0.0.1');
+  const openedFolders: string[] = [];
+  const server = createApp(studio, { automationToken, openFolder: dir => openedFolders.push(dir) }).listen(0, '127.0.0.1');
   await once(server, 'listening');
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   t.after(async () => {
@@ -58,7 +59,7 @@ async function fixture(t: TestContext) {
     for (const file of files) form.append(route === '/api/import' ? 'files' : 'file', new Blob([new Uint8Array(file.bytes)]), file.filename);
     return fetch(`${base}${route}`, { method: 'POST', headers: { 'X-Studio-Csrf': session.csrfToken }, body: form });
   }
-  return { dir, store, studio, base, request, json, automation, upload, csrf: session.csrfToken, subscriptionCalls: () => subscriptionCalls };
+  return { dir, store, studio, base, request, json, automation, upload, csrf: session.csrfToken, subscriptionCalls: () => subscriptionCalls, openedFolders };
 }
 
 async function tarFixture(entries: Array<{ name: string; bytes: Buffer }>) {
@@ -413,4 +414,26 @@ test('GET /api/state serves slim gzipped state with generationSummary & designOu
   assert.equal(fullAsset.generation?.seed, 123456789);
   assert.ok(fullAsset.generation?.prompt.includes('giant prompt'));
   await f.json('/api/assets/nonexistent-id', 'GET', undefined, 404);
+});
+
+test('POST /api/exports/:id/open-folder validates CSRF, export ID, and opens only the generated export files folder', async t => {
+  const f = await fixture(t);
+  const project = await f.json<Project>('/api/projects', 'POST', { name: '폴더열기캐' }, 201);
+  const png = await sharp({ create: { width: 8, height: 8, channels: 4, background: '#8af' } }).png().toBuffer();
+  await f.studio.saveAsset(project.id, project.presets[0]!.id, png, 'generated', 'neutral.png', true);
+  const exported = await f.json<{ id: string; folderPath: string }>('/api/export', 'POST', { projectIds: [project.id] });
+
+  // CSRF required
+  assert.equal((await fetch(`${f.base}/api/exports/${exported.id}/open-folder`, { method: 'POST' })).status, 403);
+  // Path traversal / malformed ID rejected
+  await f.json('/api/exports/..%2Fassets/open-folder', 'POST', {}, 400);
+  // Missing UUID rejected with 404
+  await f.json('/api/exports/00000000-0000-0000-0000-000000000000/open-folder', 'POST', {}, 404);
+  assert.deepEqual(f.openedFolders, []);
+
+  // Valid export opens the exact files folder
+  const opened = await f.json<{ ok: boolean; folderPath: string }>(`/api/exports/${exported.id}/open-folder`, 'POST', {});
+  assert.equal(opened.ok, true);
+  assert.equal(opened.folderPath, exported.folderPath);
+  assert.deepEqual(f.openedFolders, [exported.folderPath]);
 });

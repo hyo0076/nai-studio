@@ -322,6 +322,7 @@ details[open] > summary { color: var(--color-ink); }
 .export-preset-card.active small { color: var(--color-ink); }
 @media (max-width: 600px) { .export-preset-grid { grid-template-columns: 1fr; } }
 .export-result { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 16px; padding-top: 24px; border-top: 1px solid var(--color-rule); }
+.export-result-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .export-result strong { color: var(--color-success); }
 .export-result p { color: var(--color-muted); margin-top: 5px; font-size: var(--text-xs); }
 .export-result .export-path { width: 100%; overflow-wrap: anywhere; color: var(--color-dim); }
