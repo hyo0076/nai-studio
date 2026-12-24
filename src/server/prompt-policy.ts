@@ -1,9 +1,10 @@
-import type { CharacterDesignInput, Model, Settings } from '../shared/types.js';
+import type { Model, Settings } from '../shared/types.js';
+import type { RawCharacterDesignInput } from './design.js';
 import { validateAgentTags } from './validation.js';
 
 type PromptPlan = {
   targetModel: Model;
-  design?: CharacterDesignInput;
+  design?: RawCharacterDesignInput;
   negativeTags?: string;
   companionCharacters?: { name: string; characterTags?: string; characterNaturalLanguage?: string; negativeTags?: string }[];
   presets: {
@@ -58,7 +59,7 @@ export function inspectPromptPlan(plan: PromptPlan, settings: Settings): PromptI
   const allowBackground = settings.background === 'ai';
   let commonTags = '';
   if (plan.design) {
-    const identity = Object.entries(plan.design.identity);
+    const identity = Object.entries(plan.design.identity).filter((entry): entry is [string, { description?: string; tags: string }] => Boolean(entry[1]));
     commonTags = identity.map(([, part]) => part.tags).join(', ');
     if (!commonTags.replace(/[,\s]/g, '')) issues.push({ field: 'design.identity', severity: 'error', message: '외형 전체에 실제 생성용 태그가 필요합니다. 각 블록에 없는 태그를 억지로 만들 필요는 없어요.' });
     for (const [key, part] of identity) issues.push(...tagIssues(part.tags, `design.identity.${key}.tags`));

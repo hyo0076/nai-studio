@@ -11,8 +11,11 @@ import {
   exportSchema,
   folderListSchema,
   folderSchema,
+  inspectGeneratedAssetsSchema,
   manageReferencesSchema,
   moveProjectsSchema,
+  patchPresetsSchema,
+  previewCompiledPromptsSchema,
   projectCreateSchema,
   readModuleSchema,
   renamePresetsSchema,
@@ -24,6 +27,8 @@ import { BUILTIN_PRESET_CATALOG_MODULE_ID } from './preset-catalog.js';
 import { lookupPromptTags, tagLookupSchema } from './tag-lookup.js';
 import { inspectPromptPlan } from './prompt-policy.js';
 import { resolveFolderPoseGuardMode } from './pose-policy.js';
+import { previewCompiledPrompts } from './prompt-audit.js';
+import { inspectGeneratedAssets } from './visual-inspect.js';
 import type { ToolDef } from './llm-providers.js';
 
 export function prependTopSystemPrompt(studio: Studio, body: string): string {
@@ -48,7 +53,7 @@ export function buildCompactBriefForAgent(studio: Studio, project: Project) {
   return {
     systemPrompt: prependTopSystemPrompt(
       studio,
-      `${brief.instructions}\n\n[Model Prompt Rules (${brief.targetModel})]\n- Mode: ${brief.promptPolicy.mode}\n- Tag rules: ${brief.promptPolicy.tagRules.join(' ')}\n- Natural language: ${JSON.stringify(brief.promptPolicy.naturalLanguage)}\n- Eyes: ${brief.promptPolicy.eyes.join(' ')}\n\nYou are running inside Nyoru Studio's fast built-in agent. The target character's complete brief is ALREADY provided in the user message — do NOT waste turns calling list_characters/get_design_brief unless the user asks about a different character. Call read_module only when requested or relevant, lookup_prompt_tags only for uncertain tags. If there are 30 or fewer presets, submit the full design in one apply_character_plan call. LARGE PRESET BATCHING (CRITICAL): If creating/updating more than ~25–30 presets, NEVER cram all of them into one apply_character_plan call (huge single-turn JSON triggers upstream ~8 min API timeouts) — split them into sequential batches of 20–25 presets per apply_character_plan call (Batch 1: design + presets 1–25; Batch 2+: omit design and pass next 20–25 presets using the returned sourceRevision/sourceFingerprint). Reply concisely in Korean when done.`,
+      `${brief.instructions}\n\n[Model Prompt Rules (${brief.targetModel})]\n- Mode: ${brief.promptPolicy.mode}\n- Tag rules: ${brief.promptPolicy.tagRules.join(' ')}\n- Natural language: ${JSON.stringify(brief.promptPolicy.naturalLanguage)}\n- Eyes: ${brief.promptPolicy.eyes.join(' ')}\n\nYou are running inside Nyoru Studio's fast built-in agent. The target character's complete brief is ALREADY provided in the user message — do NOT waste turns calling list_characters/get_design_brief unless the user asks about a different character. Call read_module only when requested or relevant, lookup_prompt_tags only for uncertain tags. OUTPUT TOKEN EFFICIENCY (CRITICAL): (1) Use patch_presets instead of apply_character_plan whenever editing existing presets (addTags/removeTags/replaceTags or updating specific fields without re-outputting unchanged naturalLanguage/negativePrompt). (2) Put shared negative exclusions ONCE in top-level negativeTags and shared framing/size/background in presetDefaults — NEVER repeat identical negativePrompt across presets. (3) Non-NAI prose (design descriptions/personality & presets[].interpretation) is optional — omit or keep ultra-brief to save output tokens; keep V5 naturalLanguage concise (1-2 sentences). (4) If creating/updating 30+ presets, split into sequential batches of 20-25 presets per apply_character_plan call (Batch 2+: omit design). (5) Keep final Korean summary under 5-10 lines (never reprint a giant table of every preset).`,
     ),
     compactBrief: {
       projectId: brief.projectId,
@@ -97,11 +102,19 @@ ${DESIGN_WORKFLOW}
 
 Always read get_design_brief before calling apply_character_plan for any character so sourceRevision/sourceFingerprint/promptContextFingerprint are fresh.
 IMPORTANT TOKEN EFFICIENCY & TIMEOUT PREVENTION:
+- OUTPUT TOKEN SAVING (CRITICAL):
+  1) Editing existing presets? ALWAYS use patch_presets (bulk addTags/removeTags/replaceTags or per-preset partial patches) instead of re-emitting all presets via apply_character_plan!
+  2) Creating new presets? Put shared framing/background/width/height/negativePrompt in presetDefaults, and put shared character exclusions ONCE in top-level negativeTags — NEVER copy-paste identical negativePrompt boilerplate into every preset.
+  3) Non-NAI explanation fields (design prose & presets[].interpretation) are OPTIONAL — omit them or keep them minimal on large packs/outfit variants, and keep V5 naturalLanguage tight (1–2 concrete visual sentences).
+  4) Final reply in Korean MUST be concise (5–10 lines summarizing key changes only — NEVER reprint every preset in a long list/table after saving).
+- PRE-FLIGHT AUDIT & VISUAL INSPECTION:
+  - Call preview_compiled_prompts (use onlyWarnings: true on large packs) before bulk generation or when debugging framing/clothing leaks.
+  - When asked to inspect generated images or diagnose visual defects, call inspect_generated_assets (contact sheet up to 20 images in 1 call, or detail: true for zoomed single-image + actual generation prompt), then fix affected slots via patch_presets.
 - When designing multiple characters, process ONE character at a time (get_design_brief -> apply_character_plan) — NEVER call get_design_brief for many characters in a row before saving plans, or context tokens will snowball! For bulk folder design, the user can also use the "폴더 일괄 설계" tab where each character runs in an isolated minimal-token context.
 - LARGE PRESET BATCHING (CRITICAL): NEVER generate more than ~25 presets in a single apply_character_plan call! Trying to output 50–250 presets in one tool call causes upstream API/OpenRouter timeouts (~8 min limit). Whenever creating or updating 30+ presets, ALWAYS split them into sequential batches of 20–25 presets per apply_character_plan call:
-  1) Batch 1: save character design + first 20–25 presets.
+  1) Batch 1: save character design + first 20–25 presets (using presetDefaults & slim optional prose).
   2) Batch 2+: omit design (already saved) and pass the next 20–25 presets directly using the sourceRevision/sourceFingerprint returned by the previous apply_character_plan call (no need to re-call get_design_brief between batches).
-  3) Continue 20–25 presets per call until every requested preset is saved, then give the final summary in Korean.`;
+  3) Continue 20–25 presets per call until every requested preset is saved, then give a brief 5–10 line Korean summary.`;
   return prependTopSystemPrompt(studio, body);
 }
 
@@ -136,8 +149,23 @@ export function buildAgentTools(studio: Studio, allowQueueGeneration: boolean, m
   const tools: ToolDef[] = [
     {
       name: 'apply_character_plan',
-      description: '캐릭터 디자인(최초 설계 시 필수, 이미 design이 있으면 생략 가능)과 요청된 프리셋(부분 수정·커스텀 프리셋 추가·불필요한 프리셋 비활성화 가능)을 저장. ★30개 이상 대량 프리셋을 만들 때는 타임아웃 방지를 위해 반드시 20~25개씩 나눠 여러 번 호출하세요(2회차부터는 design 생략 가능, 직전 반환된 sourceRevision/sourceFingerprint 그대로 사용). 멀티 캐릭터(NAI 캐릭터 1~6)는 companionCharacters와 presets[].basePrompt + presets[].characters[]로 분리 작성 가능(연결 캐릭터는 외형 프롬프트만 상속, 레퍼런스 자동 이동 없음). 기존 프리셋의 key를 이미지 유지한 채 바꾸려면 presets[].presetId 또는 presets[].previousKey를 함께 전달. 다른 의상·특수 장면·독립 인원 변경(예: 2명 프로젝트에서 1명 단독 또는 3~6명 장면)이 필요한 프리셋은 presets[].detachCharacterDesign: true로 설정하면 캐릭터 1과 기본 동반 캐릭터 모두에서 분리되어 characters를 비우면 1명, companionId 없는 characters[]를 넣으면 2~6명으로 자유 구성 가능',
+      description: '캐릭터 신규 설계 또는 다수 프리셋 작성 저장. ★출력 토큰 절약: design 상세 해설·presets[].interpretation은 생략 가능, 공통 framing/background/width/height/negativePrompt는 최상위 presetDefaults에 1번만 작성, 공통 네거티브는 negativeTags에 1번만 작성. 기존 프리셋 일부 수정·태그 추가/삭제는 patch_presets 사용! 30개 이상은 20~25개씩 나눠 호출(2회차부터 design 생략). 멀티 캐릭터(1~6명)는 companionCharacters + presets[].basePrompt + presets[].characters[], 1명 단독·독립 장면은 detachCharacterDesign: true',
       parameters: inlineToolSchema(agentPlanSchema),
+    },
+    {
+      name: 'patch_presets',
+      description: '기존 프리셋을 최소 출력 토큰으로 부분/일괄 수정 (생략한 prompt·naturalLanguage·negativePrompt·interpretation 100% 보존!). bulk(all/presetKeys/presetIds)로 태그 일괄 추가(addTags)·삭제(removeTags)·치환(replaceTags)·구도·배경·크기·인페인트 일괄 적용, patches[]로 개별 프리셋의 바꿀 필드만 핀포인트 수정. 수정 전 자동 롤백 스냅샷 저장',
+      parameters: inlineToolSchema(patchPresetsSchema),
+    },
+    {
+      name: 'preview_compiled_prompts',
+      description: '실제 NovelAI API로 전송될 최종 조립 프롬프트(화풍+공통외형+프리셋+구도+배경+UC) 사전 조회 및 구도 밖 하의/신발 누출·누드+의상 충돌·중복 태그·토큰 예산 초과 자동 진단. 대량 프리셋은 onlyWarnings: true로 문제 슬롯만 조회',
+      parameters: inlineToolSchema(previewCompiledPromptsSchema),
+    },
+    {
+      name: 'inspect_generated_assets',
+      description: '생성된 완성 이미지를 직접 눈으로 보고 시각 검수 (읽기 전용). 기본은 최대 20장을 #1~#20 라벨 컨택트 시트 1장(WebP, 크롭 없이 전체 구도 표시)으로 조회. 특정 1장 확대 + 당시 실제 NAI 프롬프트(actualPrompt) 확인은 presetKeys:["..."] + detail:true 또는 assetId 전달',
+      parameters: inlineToolSchema(inspectGeneratedAssetsSchema),
     },
     {
       name: 'rename_presets',
@@ -236,13 +264,19 @@ export function createAgentTurnContext(studio: Studio): AgentTurnContext {
   return { initialFingerprints, agentMutatedFingerprints: new Map() };
 }
 
+export interface AgentToolExecutionResult {
+  ok: boolean;
+  body: unknown;
+  image?: { mimeType: string; data: string };
+}
+
 export async function executeAgentTool(
   studio: Studio,
   tool: string,
   args: Record<string, unknown>,
   allowQueueGeneration: boolean,
   turnCtx?: AgentTurnContext,
-): Promise<{ ok: boolean; body: unknown }> {
+): Promise<AgentToolExecutionResult> {
   try {
     switch (tool) {
       case 'list_folders':
@@ -395,6 +429,45 @@ export async function executeAgentTool(
         const savedFp = designSourceFingerprint(saved);
         turnCtx?.agentMutatedFingerprints.set(saved.id, savedFp);
         return { ok: true, body: { ok: true, projectId: saved.id, revision: saved.revision, sourceRevision: saved.revision, sourceFingerprint: savedFp, presetCount: saved.presets.length, promptReview: inspectPromptPlan(plan, studio.resolveProjectSettings(saved)) } };
+      }
+      case 'patch_presets': {
+        let candidateArgs: Record<string, unknown> = args;
+        if (turnCtx && typeof args.projectId === 'string' && args.projectId.trim()) {
+          try {
+            const live = studio.project(args.projectId.trim());
+            const liveFp = designSourceFingerprint(live);
+            const expectedFp = turnCtx.agentMutatedFingerprints.get(live.id) ?? turnCtx.initialFingerprints.get(live.id);
+            const externallyModified = expectedFp !== undefined && expectedFp !== liveFp;
+            if (!externallyModified) {
+              candidateArgs = {
+                ...args,
+                sourceRevision: live.revision,
+                sourceFingerprint: liveFp,
+              };
+            }
+          } catch { /* let patchPresetsSchema / studio.project report normally */ }
+        }
+        const res = studio.patchPresets(candidateArgs);
+        const savedFp = designSourceFingerprint(res.project);
+        turnCtx?.agentMutatedFingerprints.set(res.project.id, savedFp);
+        return {
+          ok: true,
+          body: {
+            ok: true,
+            projectId: res.project.id,
+            patchedCount: res.patchedCount,
+            patchedKeys: res.patchedKeys,
+            revision: res.project.revision,
+            sourceRevision: res.project.revision,
+            sourceFingerprint: savedFp,
+          },
+        };
+      }
+      case 'preview_compiled_prompts':
+        return { ok: true, body: previewCompiledPrompts(studio, args) };
+      case 'inspect_generated_assets': {
+        const res = await inspectGeneratedAssets(studio, args);
+        return { ok: true, body: res.context, image: res.image };
       }
       case 'read_character': {
         const { projectId } = z.object({ projectId: z.string().min(1) }).strict().parse(args);

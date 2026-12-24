@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_SETTINGS, type Model } from '../src/shared/types.js';
+import { DEFAULT_SETTINGS, type CharacterDesignInput, type Model } from '../src/shared/types.js';
 import { inspectPromptPlan, validatePromptPlan } from '../src/server/prompt-policy.js';
 
-type PromptPlan = Parameters<typeof inspectPromptPlan>[0] & { design: NonNullable<Parameters<typeof inspectPromptPlan>[0]['design']> };
+type PromptPlan = Omit<Parameters<typeof inspectPromptPlan>[0], 'design'> & { design: CharacterDesignInput };
 
 function fixture(model: Model = 'v4.5-full') {
   const settings = { ...DEFAULT_SETTINGS, model };

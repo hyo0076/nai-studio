@@ -104,18 +104,40 @@ test('partial emotion plans and disabling unwanted slots are allowed', async t =
   assert.equal(disabledSaved.characterTags, partialSaved.characterTags);
 });
 
-test('every identity block and emotion interpretation must be supplied without style overrides', async t => {
+test('slim design prose and interpretation are optional, presetDefaults inherit cleanly, and style overrides remain blocked', async t => {
   const { studio } = await harness(t);
   const p = studio.createProject({ name: '장교', sheet: '과묵하다.' });
   const plan = mechanicalPlan(p);
-  const noFace = { ...plan, design: { ...plan.design, identity: { ...plan.design.identity, face: { description: '', tags: '' } } } };
-  assert.throws(() => studio.saveAgentPlan(noFace));
   const injected = { ...plan, design: { ...plan.design, identity: { ...plan.design.identity, outfit: { description: '군복', tags: 'military uniform, watercolor style' } } } };
   assert.throws(() => studio.saveAgentPlan(injected), /화풍/);
   assert.throws(() => studio.saveAgentPlan({ ...plan, characterTags: 'bypass design' }));
-  assert.throws(() => studio.saveAgentPlan({ ...plan, presets: plan.presets.map((preset,index) => index === 0 ? { ...preset, interpretation: '   ' } : preset) }));
-  assert.throws(() => studio.saveAgentPlan({ ...plan, presets: plan.presets.map((preset,index) => index === 0 ? { ...preset, prompt: '' } : preset) }));
+  assert.throws(() => studio.saveAgentPlan({ ...plan, presets: plan.presets.map((preset, index) => index === 0 ? { ...preset, prompt: '' } : preset) }));
+  assert.throws(() => studio.saveAgentPlan({ ...plan, design: { identity: { body: { tags: '' } } } }));
   assert.deepEqual(studio.project(p.id), p);
+
+  // Slim design (omitting non-NAI prose + interpretation) + presetDefaults succeeds and marks ready
+  const slimSaved = studio.saveAgentPlan({
+    projectId: p.id,
+    sourceRevision: plan.sourceRevision,
+    sourceFingerprint: plan.sourceFingerprint,
+    targetModel: plan.targetModel,
+    promptContextFingerprint: plan.promptContextFingerprint,
+    design: { identity: { hair: { tags: 'short black hair' }, eyes: { tags: 'sharp brown eyes' }, outfit: { tags: 'military uniform' } } },
+    presetDefaults: { framing: 'cowboy shot', negativePrompt: 'hat', width: 1024, height: 1024 },
+    presets: p.presets.map((preset, i) => ({
+      key: preset.key,
+      label: preset.label,
+      prompt: 'calm expression, looking at viewer',
+      ...(i === 0 ? { framing: 'close-up', width: 832, height: 1216 } : {}),
+    })),
+  });
+  assert.equal(designStatus(slimSaved), 'ready');
+  assert.equal(slimSaved.presets[0]!.framing, 'close-up');
+  assert.equal(slimSaved.presets[0]!.width, 832);
+  assert.equal(slimSaved.presets[1]!.framing, 'cowboy shot');
+  assert.equal(slimSaved.presets[1]!.width, 1024);
+  assert.equal(slimSaved.presets[1]!.negativePrompt, 'hat');
+  assert.equal(studio.enqueueAgent({ projectIds: [p.id], presetIds: [slimSaved.presets[0]!.id] }).queued, 1);
 });
 
 test('revision and fingerprint guards preserve edits made while an AI was designing', async t => {

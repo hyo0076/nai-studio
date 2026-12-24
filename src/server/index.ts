@@ -18,6 +18,8 @@ import { designSourceFingerprint, designStatus, promptContextFingerprint } from 
 import { lookupPromptTags, tagLookupSchema } from './tag-lookup.js';
 import { inspectPromptPlan } from './prompt-policy.js';
 import { importPresetImage } from './codex-repair.js';
+import { previewCompiledPrompts } from './prompt-audit.js';
+import { inspectGeneratedAssets } from './visual-inspect.js';
 import { createHttpMcp } from './http-mcp.js';
 import { checkGithubUpdate, applyGithubUpdate } from './updater.js';
 import { LlmAgentManager, llmProfileCreateSchema, llmProfilePatchSchema } from './llm-agent.js';
@@ -363,6 +365,16 @@ export async function runAutomation(studio:Studio,tool:string,args:unknown,llmAg
         tagVerificationNote:'형식 검사 결과이며 태그의 학습 여부·그림 품질을 보증하지 않습니다. 불확실한 태그는 lookup_prompt_tags로 확인하세요.',
       };
     }
+    case 'patch_presets':{
+      const res=studio.patchPresets(args);
+      return {
+        ok:true,projectId:res.project.id,patchedCount:res.patchedCount,patchedKeys:res.patchedKeys,
+        revision:res.project.revision,sourceRevision:res.project.revision,
+        sourceFingerprint:designSourceFingerprint(res.project),
+      };
+    }
+    case 'preview_compiled_prompts':return previewCompiledPrompts(studio,args);
+    case 'inspect_generated_assets':return inspectGeneratedAssets(studio,args);
     case 'rename_presets':{
       const res=studio.renamePresets(args);
       return {ok:true,projectId:res.project.id,renamed:res.renamed,sourceRevision:res.project.revision,sourceFingerprint:designSourceFingerprint(res.project)};

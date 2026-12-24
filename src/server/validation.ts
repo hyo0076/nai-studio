@@ -3,7 +3,7 @@ const makeText = () => z.string().max(20000);
 const makeName = () => z.string().trim().min(1).max(160);
 const makeEmotionKey = () => z.string().regex(/^[a-z][a-z0-9_\-]{0,79}$/, '감정 키는 소문자 영문으로 시작하고 영문·숫자·밑줄을 사용하세요.');
 const makeDesignText = () => z.string().max(20000).refine(value => value.trim().length > 0, '설계 내용을 작성하세요.');
-const makeIdentityPart = () => z.object({ description: makeDesignText(), tags: makeText() }).strict();
+const makeIdentityPart = () => z.object({ description: makeText().optional(), tags: makeText() }).strict();
 
 export const text = makeText();
 export const name = makeName();
@@ -124,25 +124,111 @@ export function validateAgentTags(value: string, options: { allowBackground?: bo
   return value;
 }
 export const characterDesignInputSchema = z.object({
-  concept: makeDesignText(),
+  concept: makeText().optional(),
   naturalLanguage: makeText().optional(),
-  sourceFacts: z.array(makeDesignText()).min(1).max(256),
-  inferences: z.array(z.object({ decision: makeDesignText(), reason: makeDesignText() }).strict()).max(256),
+  sourceFacts: z.array(makeText()).max(256).optional(),
+  inferences: z.array(z.object({ decision: makeText(), reason: makeText().optional() }).strict()).max(256).optional(),
   identity: z.object({
-    body: makeIdentityPart(), face: makeIdentityPart(), hair: makeIdentityPart(),
-    eyes: makeIdentityPart(), skin: makeIdentityPart(), outfit: makeIdentityPart(),
-    accessories: makeIdentityPart(),
+    body: makeIdentityPart().optional(), face: makeIdentityPart().optional(), hair: makeIdentityPart().optional(),
+    eyes: makeIdentityPart().optional(), skin: makeIdentityPart().optional(), outfit: makeIdentityPart().optional(),
+    accessories: makeIdentityPart().optional(),
   }).strict(),
   personality: z.object({
-    disposition: makeDesignText(), socialBehavior: makeDesignText(), emotionalTension: makeDesignText(),
-    expressionHabits: z.array(makeDesignText()).min(1).max(128),
-  }).strict(),
+    disposition: makeText().optional(), socialBehavior: makeText().optional(), emotionalTension: makeText().optional(),
+    expressionHabits: z.array(makeText()).max(128).optional(),
+  }).strict().optional(),
+}).strict();
+export const presetDefaultsSchema = z.object({
+  framing: makeText().optional(),
+  background: makeText().optional(),
+  width: makeDimension().optional(),
+  height: makeDimension().optional(),
+  negativePrompt: makeText().optional(),
+  detachCharacterDesign: z.boolean().optional(),
+  useCharacterCoords: z.boolean().optional(),
+  characterPosition: makeCharacterPosition().nullable().optional(),
+  enabled: z.boolean().optional(),
 }).strict();
 export const agentPlanSchema = z.object({
   projectId: makeName(), sourceRevision: z.number().int().positive(), sourceFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
   targetModel: modelSchema, promptContextFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
   exportName: makeName().optional(), negativeTags: makeText().optional(), companionCharacters: z.array(companionCharacterSchema).max(5).optional(), design: characterDesignInputSchema.optional(),
-  presets: z.array(z.object({ presetId: makeName().optional(), previousKey: makeEmotionKey().optional(), key: makeEmotionKey(), label: makeName(), prompt: makeDesignText(), basePrompt: makeText().optional(), useCharacterCoords: z.boolean().optional(), characters: z.array(presetCharacterSlotSchema).max(10).optional(), framing: makeText().optional(), background: makeText().optional(), width: makeDimension().optional(), height: makeDimension().optional(), naturalLanguage: makeText().optional(), negativePrompt: makeText().optional(), enabled: z.boolean().optional(), detachCharacterDesign: z.boolean().optional(), characterPosition: makeCharacterPosition().nullable().optional(), inpaint: presetInpaintSchema.nullable().optional(), interpretation: makeDesignText() }).strict()).min(1).max(256),
+  presetDefaults: presetDefaultsSchema.optional(),
+  presets: z.array(z.object({ presetId: makeName().optional(), previousKey: makeEmotionKey().optional(), key: makeEmotionKey(), label: makeName(), prompt: makeDesignText(), basePrompt: makeText().optional(), useCharacterCoords: z.boolean().optional(), characters: z.array(presetCharacterSlotSchema).max(10).optional(), framing: makeText().optional(), background: makeText().optional(), width: makeDimension().optional(), height: makeDimension().optional(), naturalLanguage: makeText().optional(), negativePrompt: makeText().optional(), enabled: z.boolean().optional(), detachCharacterDesign: z.boolean().optional(), characterPosition: makeCharacterPosition().nullable().optional(), inpaint: presetInpaintSchema.nullable().optional(), interpretation: makeText().optional() }).strict()).min(1).max(256),
+}).strict();
+const tagReplaceSchema = z.object({ from: makeDesignText(), to: makeText() }).strict();
+export const presetPatchItemSchema = z.object({
+  presetId: makeName().optional(),
+  key: makeEmotionKey().optional(),
+  label: makeName().optional(),
+  enabled: z.boolean().optional(),
+  detachCharacterDesign: z.boolean().optional(),
+  prompt: makeDesignText().optional(),
+  addTags: makeText().optional(),
+  removeTags: z.array(makeText()).max(64).optional(),
+  replaceTags: z.array(tagReplaceSchema).max(64).optional(),
+  naturalLanguage: makeText().optional(),
+  appendNaturalLanguage: makeText().optional(),
+  negativePrompt: makeText().optional(),
+  addNegativeTags: makeText().optional(),
+  removeNegativeTags: z.array(makeText()).max(64).optional(),
+  framing: makeText().optional(),
+  background: makeText().optional(),
+  basePrompt: makeText().optional(),
+  width: makeDimension().nullable().optional(),
+  height: makeDimension().nullable().optional(),
+  useCharacterCoords: z.boolean().optional(),
+  characterPosition: makeCharacterPosition().nullable().optional(),
+  characters: z.array(presetCharacterSlotSchema).max(10).optional(),
+  inpaint: presetInpaintSchema.nullable().optional(),
+  interpretation: makeText().optional(),
+}).strict();
+export const patchPresetsSchema = z.object({
+  projectId: makeName(),
+  sourceRevision: z.number().int().positive().optional(),
+  sourceFingerprint: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  bulk: z.object({
+    all: z.boolean().optional(),
+    presetKeys: z.array(makeEmotionKey()).min(1).max(256).optional(),
+    presetIds: z.array(makeName()).min(1).max(256).optional(),
+    enabled: z.boolean().optional(),
+    detachCharacterDesign: z.boolean().optional(),
+    addTags: makeText().optional(),
+    removeTags: z.array(makeText()).max(64).optional(),
+    replaceTags: z.array(tagReplaceSchema).max(64).optional(),
+    naturalLanguage: makeText().optional(),
+    appendNaturalLanguage: makeText().optional(),
+    negativePrompt: makeText().optional(),
+    addNegativeTags: makeText().optional(),
+    removeNegativeTags: z.array(makeText()).max(64).optional(),
+    framing: makeText().optional(),
+    background: makeText().optional(),
+    basePrompt: makeText().optional(),
+    width: makeDimension().nullable().optional(),
+    height: makeDimension().nullable().optional(),
+    useCharacterCoords: z.boolean().optional(),
+    characterPosition: makeCharacterPosition().nullable().optional(),
+    inpaint: presetInpaintSchema.nullable().optional(),
+  }).strict().optional(),
+  patches: z.array(presetPatchItemSchema).min(1).max(256).optional(),
+}).strict();
+export const previewCompiledPromptsSchema = z.object({
+  projectId: makeName(),
+  presetKeys: z.array(makeEmotionKey()).min(1).max(100).optional(),
+  presetIds: z.array(makeName()).min(1).max(100).optional(),
+  onlyWarnings: z.boolean().optional(),
+  limit: z.number().int().min(1).max(100).optional(),
+  offset: z.number().int().min(0).optional(),
+}).strict();
+export const inspectGeneratedAssetsSchema = z.object({
+  projectId: makeName(),
+  presetKeys: z.array(makeEmotionKey()).min(1).max(20).optional(),
+  presetIds: z.array(makeName()).min(1).max(20).optional(),
+  assetId: z.string().uuid().optional(),
+  status: z.enum(['completed', 'alert', 'all']).optional(),
+  detail: z.boolean().optional(),
+  limit: z.number().int().min(1).max(20).optional(),
+  offset: z.number().int().min(0).optional(),
 }).strict();
 export const renamePresetsSchema = z.object({
   projectId: makeName(),

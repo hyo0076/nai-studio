@@ -78,6 +78,7 @@ export interface JobInpaintConfig {
 export interface Preset {
   id: string; key: string; label: string; prompt: string; negativePrompt: string; enabled: boolean;
   resultAssetId: string | null; revision: number; suppressed: boolean; interpretation?: string; naturalLanguage?: string;
+  designedByAi?: boolean;
   framing?: string; background?: string; width?: number | null; height?: number | null; seed?: number | null;
   detachCharacterDesign?: boolean;
   characterPosition?: CharacterPosition | null;

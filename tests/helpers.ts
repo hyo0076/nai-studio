@@ -1,10 +1,13 @@
 import type { z } from 'zod';
-import { DEFAULT_SETTINGS, type Project, type Settings } from '../src/shared/types.js';
+import { DEFAULT_SETTINGS, type CharacterDesignInput, type Project, type Settings } from '../src/shared/types.js';
 import { designSourceFingerprint, promptContextFingerprint } from '../src/server/design.js';
 import type { agentPlanSchema } from '../src/server/validation.js';
 
 /** Mechanically complete payload for storage/protocol tests, not a creative-quality rubric. */
-export function mechanicalPlan(project: Project, settings: Settings = DEFAULT_SETTINGS): z.infer<typeof agentPlanSchema> & { design: NonNullable<z.infer<typeof agentPlanSchema>['design']> } {
+export function mechanicalPlan(project: Project, settings: Settings = DEFAULT_SETTINGS): Omit<z.infer<typeof agentPlanSchema>, 'design' | 'presets'> & {
+  design: CharacterDesignInput;
+  presets: Array<z.infer<typeof agentPlanSchema>['presets'][number] & { interpretation: string }>;
+} {
   return {
     projectId: project.id,
     sourceRevision: project.revision,

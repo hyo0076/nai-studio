@@ -8,6 +8,43 @@ export function sourceSheetHash(sheet: string): string {
   return createHash('sha256').update(sheet, 'utf8').digest('hex');
 }
 
+export type RawCharacterDesignInput = {
+  concept?: string;
+  naturalLanguage?: string;
+  sourceFacts?: string[];
+  inferences?: { decision: string; reason?: string }[];
+  identity: Partial<Record<typeof IDENTITY_PARTS[number], { description?: string; tags: string }>>;
+  personality?: { disposition?: string; socialBehavior?: string; emotionalTension?: string; expressionHabits?: string[] };
+};
+
+export function normalizeCharacterDesignInput(raw: RawCharacterDesignInput): CharacterDesignInput {
+  const part = (key: typeof IDENTITY_PARTS[number]) => ({
+    description: raw.identity[key]?.description ?? '',
+    tags: raw.identity[key]?.tags ?? '',
+  });
+  return {
+    concept: raw.concept ?? '',
+    ...(raw.naturalLanguage !== undefined ? { naturalLanguage: raw.naturalLanguage } : {}),
+    sourceFacts: raw.sourceFacts ?? [],
+    inferences: (raw.inferences ?? []).map(item => ({ decision: item.decision, reason: item.reason ?? '' })),
+    identity: {
+      body: part('body'),
+      face: part('face'),
+      hair: part('hair'),
+      eyes: part('eyes'),
+      skin: part('skin'),
+      outfit: part('outfit'),
+      accessories: part('accessories'),
+    },
+    personality: {
+      disposition: raw.personality?.disposition ?? '',
+      socialBehavior: raw.personality?.socialBehavior ?? '',
+      emotionalTension: raw.personality?.emotionalTension ?? '',
+      expressionHabits: raw.personality?.expressionHabits ?? [],
+    },
+  };
+}
+
 export function compileCharacterTags(design: CharacterDesignInput): string {
   return IDENTITY_PARTS.map(key => design.identity[key].tags).filter(tags => tags.trim().length > 0).join(', ');
 }
@@ -20,7 +57,7 @@ export function designStatus(project: Project, model?: Model, presetIds?: string
   const targetPresets = presetIds?.length
     ? project.presets.filter(preset => preset.enabled && presetIds.includes(preset.id))
     : project.presets.filter(preset => preset.enabled);
-  return targetPresets.length > 0 && targetPresets.every(preset => preset.prompt.trim() && preset.interpretation?.trim()) ? 'ready' : 'outdated';
+  return targetPresets.length > 0 && targetPresets.every(preset => preset.prompt.trim() && (preset.designedByAi === true || Boolean(preset.interpretation?.trim()))) ? 'ready' : 'outdated';
 }
 
 /** Generation context that changes how the agent must write the prompt. */
