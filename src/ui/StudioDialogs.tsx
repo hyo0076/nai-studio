@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import { Archive, ArrowUpToLine, ChevronsUp, Download, FileText, FolderInput, ImagePlus, Pause, Play, Plus, RotateCcw, Trash2, Upload, X } from 'lucide-react';
-import type { ExportResult, JobStatus, Project, ProjectFolder, StudioState } from '../shared/types';
+import { WEBP_EXPORT_PRESETS, type ExportResult, type JobStatus, type Project, type ProjectFolder, type StudioState } from '../shared/types';
 import { api, bytes, dateTime } from './api';
 import { FolderSelect } from './FolderDialogs';
 import { Button, Dialog, EmptyState, ErrorNotice, Field, IconButton, Toggle, useTask } from './components';
@@ -34,6 +34,34 @@ export function ImportDialog({ folders, defaultFolderId, onClose, refresh, onImp
   </Dialog>;
 }
 
+export function WebpExportPresetPicker({ quality, maxSide, onSelect }: { quality: number; maxSide: number; onSelect: (quality: number, maxSide: number) => void }) {
+  return (
+    <div className="field">
+      <span className="field-label">WebP 프리셋</span>
+      <div className="export-preset-grid" role="group" aria-label="WebP 내보내기 프리셋">
+        {WEBP_EXPORT_PRESETS.map(preset => {
+          const active = quality === preset.quality && maxSide === preset.maxSide;
+          return (
+            <button
+              key={preset.id}
+              type="button"
+              className={`export-preset-card ${active ? 'active' : ''}`}
+              aria-pressed={active}
+              onClick={() => onSelect(preset.quality, preset.maxSide)}
+            >
+              <span className="export-preset-title">
+                <strong>{preset.label}</strong>
+                {preset.recommended && <span className="tag accent">추천</span>}
+              </span>
+              <small>{preset.summary}</small>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 export function ExportDialog({ state, project: initialProject, folderId, folderProjectIds: initialFolderProjectIds, folderName: initialFolderName, initialFolder = false, selectedAssetIds: initialSelectedAssetIds, onClose }: { state: StudioState; folderId: string | null; folderProjectIds: string[]; folderName: string; initialFolder?: boolean; project?: Project; selectedAssetIds: string[]; onClose: () => void }) {
   const [targets] = useState(() => ({ projectId: initialProject?.id, folderId, folderProjectIds: [...initialFolderProjectIds], folderName: initialFolderName, selectedAssetIds: [...initialSelectedAssetIds] }));
   const project = state.projects.find(item => item.id === targets.projectId);
@@ -48,7 +76,7 @@ export function ExportDialog({ state, project: initialProject, folderId, folderP
   const count = scope === 'selected' ? selectedAssetIds.filter(id => available.some(asset => asset.id === id)).length : scope === 'current' ? available.filter(asset => asset.projectId === project?.id && project.presets.some(preset => preset.resultAssetId === asset.id)).length : available.filter(asset => scopedProjects.some(p => p.presets.some(preset => preset.resultAssetId === asset.id))).length;
   const safeName = (project?.exportName || project?.name || '캐릭터').replace(/[<>:"/\\|?*\x00-\x1F]/g, '_');
   return <Dialog title="에셋 내보내기" subtitle="사용할 이미지를 WebP 파일로 묶어 저장해요." onClose={onClose} footer={<><span className="muted">{count}개 에셋</span><Button onClick={onClose}>닫기</Button><Button busy={task.busy} disabled={count === 0} variant="primary" onClick={() => void task.run(async () => { if (count === 0 || (scope === 'folder' && !folderProjectIds.length)) return; setResult(await api<ExportResult>('/api/export', 'POST', { ...(scope === 'current' ? { projectIds: [project!.id] } : scope === 'selected' ? { assetIds: selectedAssetIds } : scope === 'folder' ? { projectIds: folderProjectIds } : {}), quality, maxSide, folders })); })}><Archive size={16} />내보내기</Button></>}>
-    <div className="stack"><Field label="내보낼 범위"><select value={scope} onChange={event => { setScope(event.target.value as typeof scope); setResult(null); }}><option value="current" disabled={!project}>{project ? '현재 캐릭터' : '캐릭터 없음 또는 삭제됨'}</option><option value="folder" disabled={!folderExists}>폴더 · {folderName}{!folderExists ? ' (삭제됨)' : ''}</option><option value="all">모든 폴더의 캐릭터</option><option value="selected" disabled={!selectedAssetIds.length}>선택한 에셋 ({selectedAssetIds.length})</option></select></Field>{scope === 'folder' && folderExists && folderProjectIds.length > 0 && <div className="inline-note"><Download size={16} /><p className="grow">시트·프리셋 설정·원본 이미지까지 폴더 내용물을 통째로 백업하고 싶다면 오른쪽 버튼으로 바로 받을 수 있어요.</p><a className="button" href={`/api/folders/${targets.folderId ?? 'unfiled'}/export-bundle`} download><Download size={14} />폴더 통째로 백업 (.zip)</a></div>}<div className="form-grid"><Field label={`WebP 품질 · ${quality}`}><input type="range" min={1} max={100} value={quality} onChange={event => { setQuality(Number(event.target.value)); setResult(null); }} /></Field><Field label="긴 변 최대 크기 (px)" hint="0은 원본 크기 유지"><input type="number" min={0} max={8192} value={maxSide} onChange={event => { setMaxSide(Number(event.target.value)); setResult(null); }} /></Field></div><Toggle label="캐릭터별 폴더로 나누기" checked={folders} onChange={value => { setFolders(value); setResult(null); }} /><div className="filename-preview"><small>파일명 예시</small><code>{folders ? `${safeName}/` : ''}{safeName}_neutral.webp</code></div><ErrorNotice message={task.error} />{result && <div className="export-result"><div><strong>내보내기 완료</strong><p>{result.files.length}개 파일 · {bytes(result.totalBytes)}</p></div><a className="button primary" href={result.downloadUrl} download><Download size={16} />ZIP 다운로드</a>{result.folderPath && <p className="export-path">{result.folderPath}</p>}<details><summary>포함된 파일 보기</summary><ul>{result.files.map(file => <li key={file.name}><span>{file.name}</span><small>{bytes(file.size)}</small></li>)}</ul></details></div>}</div>
+    <div className="stack"><Field label="내보낼 범위"><select value={scope} onChange={event => { setScope(event.target.value as typeof scope); setResult(null); }}><option value="current" disabled={!project}>{project ? '현재 캐릭터' : '캐릭터 없음 또는 삭제됨'}</option><option value="folder" disabled={!folderExists}>폴더 · {folderName}{!folderExists ? ' (삭제됨)' : ''}</option><option value="all">모든 폴더의 캐릭터</option><option value="selected" disabled={!selectedAssetIds.length}>선택한 에셋 ({selectedAssetIds.length})</option></select></Field>{scope === 'folder' && folderExists && folderProjectIds.length > 0 && <div className="inline-note"><Download size={16} /><p className="grow">시트·프리셋 설정·원본 이미지까지 폴더 내용물을 통째로 백업하고 싶다면 오른쪽 버튼으로 바로 받을 수 있어요.</p><a className="button" href={`/api/folders/${targets.folderId ?? 'unfiled'}/export-bundle`} download><Download size={14} />폴더 통째로 백업 (.zip)</a></div>}<WebpExportPresetPicker quality={quality} maxSide={maxSide} onSelect={(nextQuality, nextMaxSide) => { setQuality(nextQuality); setMaxSide(nextMaxSide); setResult(null); }} /><div className="form-grid"><Field label={`WebP 품질 · ${quality}`}><input type="range" min={1} max={100} value={quality} onChange={event => { setQuality(Number(event.target.value)); setResult(null); }} /></Field><Field label="긴 변 최대 크기 (px)" hint="0은 원본 크기 유지"><input type="number" min={0} max={8192} value={maxSide} onChange={event => { setMaxSide(Number(event.target.value)); setResult(null); }} /></Field></div><Toggle label="캐릭터별 폴더로 나누기" checked={folders} onChange={value => { setFolders(value); setResult(null); }} /><div className="filename-preview"><small>파일명 예시</small><code>{folders ? `${safeName}/` : ''}{safeName}_neutral.webp</code></div><ErrorNotice message={task.error} />{result && <div className="export-result"><div><strong>내보내기 완료</strong><p>{result.files.length}개 파일 · {bytes(result.totalBytes)}</p></div><a className="button primary" href={result.downloadUrl} download><Download size={16} />ZIP 다운로드</a>{result.folderPath && <p className="export-path">{result.folderPath}</p>}<details><summary>포함된 파일 보기</summary><ul>{result.files.map(file => <li key={file.name}><span>{file.name}</span><small>{bytes(file.size)}</small></li>)}</ul></details></div>}</div>
   </Dialog>;
 }
 

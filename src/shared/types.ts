@@ -333,6 +333,11 @@ export interface WebpCompressJobState {
   completedAt?: string;
   error?: string;
 }
+export const WEBP_EXPORT_PRESETS = [
+  { id: 'high', label: '고출력', quality: 80, maxSide: 0, summary: '품질 80 · 원본 크기', recommended: false },
+  { id: 'optimized', label: '최적화', quality: 70, maxSide: 1024, summary: '품질 70 · 리사이즈 1024px', recommended: true },
+  { id: 'lightweight', label: '쾌적화', quality: 50, maxSide: 768, summary: '품질 50 · 리사이즈 768px', recommended: false },
+] as const;
 export const DEFAULT_SETTINGS: Settings = {
   stylePrompt: '', qualityPrompt: '', suffixPrompt: '', negativePrompt: '', addQualityTags: false, allowAiStyleEdit: false, allowAiCharacterPosition: false, preventDuplicateFolderPresetPoses: false, folderPoseGuardMode: 'off', allowMcpAgentCall: false,
   model: 'v4.5-full', framing: 'upper_body', background: 'white', backgroundPrompt: '', width: 832, height: 1216,

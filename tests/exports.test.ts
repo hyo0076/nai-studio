@@ -6,7 +6,7 @@ import path from 'node:path';
 import AdmZip from 'adm-zip';
 import sharp from 'sharp';
 import { createExport } from '../src/server/exports.js';
-import type { Asset, Preset, Project } from '../src/shared/types.js';
+import { WEBP_EXPORT_PRESETS, type Asset, type Preset, type Project } from '../src/shared/types.js';
 
 const preset: Preset = { id: 'preset', key: '기쁜 표정', label: '기쁨', prompt: 'smile', negativePrompt: '', enabled: true, resultAssetId: 'asset', revision: 1, suppressed: false };
 const project: Project = { id: 'project', name: '뇨루', exportName: '뇨루 캐릭터', sheet: '', characterTags: '', negativeTags: '', presets: [preset], references: [], revision: 1, createdAt: '', updatedAt: '' };
@@ -71,4 +71,33 @@ test('filters exports by presetKeys and presetIds across characters', async t =>
   assert.deepEqual(byKey.files.map(f => f.assetId).sort(), ['a-drink', 'a-eat']);
   const byId = await createExport(items, { presetIds: ['p-drink'], folders: false }, path.join(dir, 'exports'));
   assert.deepEqual(byId.files.map(f => f.assetId), ['a-drink']);
+});
+
+test('WEBP_EXPORT_PRESETS produces expected dimensions for 832x1216 images', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'nai-export-presets-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const input = path.join(dir, 'portrait.png');
+  const png = await sharp({ create: { width: 832, height: 1216, channels: 4, background: { r: 245, g: 180, b: 210, alpha: 1 } } }).png().toBuffer();
+  await writeFile(input, png);
+  const item = { asset: { ...asset, width: 832, height: 1216 }, project, preset, filePath: input };
+
+  assert.deepEqual(
+    WEBP_EXPORT_PRESETS.map(p => ({ id: p.id, quality: p.quality, maxSide: p.maxSide, recommended: p.recommended })),
+    [
+      { id: 'high', quality: 80, maxSide: 0, recommended: false },
+      { id: 'optimized', quality: 70, maxSide: 1024, recommended: true },
+      { id: 'lightweight', quality: 50, maxSide: 768, recommended: false },
+    ],
+  );
+
+  const dims: Record<string, { width?: number; height?: number }> = {};
+  for (const p of WEBP_EXPORT_PRESETS) {
+    const res = await createExport([item], { quality: p.quality, maxSide: p.maxSide, folders: false }, path.join(dir, 'exports'));
+    const meta = await sharp(await readFile(path.join(res.folderPath!, res.files[0].name))).metadata();
+    assert.equal(meta.format, 'webp');
+    dims[p.id] = { width: meta.width, height: meta.height };
+  }
+  assert.deepEqual(dims.high, { width: 832, height: 1216 });
+  assert.deepEqual(dims.optimized, { width: 701, height: 1024 });
+  assert.deepEqual(dims.lightweight, { width: 525, height: 768 });
 });

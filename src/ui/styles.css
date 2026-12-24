@@ -313,6 +313,14 @@ details[open] > summary { color: var(--color-ink); }
 .filename-preview { background: var(--color-sidebar); color: var(--color-muted); padding: 16px; border-radius: 5px; overflow-wrap: anywhere; }
 .filename-preview small { display: block; color: var(--color-dim); margin-bottom: 6px; }
 .filename-preview code { color: var(--color-accent); font-size: var(--text-sm); }
+.export-preset-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.export-preset-card { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; padding: 9px 11px; border: 1px solid var(--color-rule-strong); border-radius: var(--radius-sm); background: var(--color-surface); color: var(--color-ink); text-align: left; cursor: pointer; transition: border-color var(--dur-micro), background var(--dur-micro); }
+.export-preset-card:hover { background: var(--color-raised); border-color: color-mix(in oklch, var(--color-accent) 45%, var(--color-rule-strong)); }
+.export-preset-card.active { border-color: var(--color-accent); background: color-mix(in oklch, var(--color-accent) 10%, var(--color-surface)); }
+.export-preset-title { display: inline-flex; align-items: center; gap: 6px; font-size: var(--text-sm); line-height: 1.3; }
+.export-preset-card small { font-size: 11px; color: var(--color-muted); line-height: 1.35; }
+.export-preset-card.active small { color: var(--color-ink); }
+@media (max-width: 600px) { .export-preset-grid { grid-template-columns: 1fr; } }
 .export-result { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 16px; padding-top: 24px; border-top: 1px solid var(--color-rule); }
 .export-result strong { color: var(--color-success); }
 .export-result p { color: var(--color-muted); margin-top: 5px; font-size: var(--text-xs); }
