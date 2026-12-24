@@ -719,9 +719,11 @@ test('Chat agent undo rewinds to previous response, restores prompt, and exclude
     assert.equal(turn3Alt.messages?.length, 6);
     const lastSent = sentHistories[sentHistories.length - 1]!;
     assert.deepEqual(
-      lastSent.map(m => m.content),
-      ['첫 번째 질문', '응답 #1', '두 번째 질문', '응답 #2', '수정된 세 번째 질문'],
+      lastSent.slice(0, 4).map(m => m.content),
+      ['첫 번째 질문', '응답 #1', '두 번째 질문', '응답 #2'],
     );
+    assert.ok(lastSent[4]!.content.startsWith('수정된 세 번째 질문'), 'Latest user message carries replacement prompt + dynamic studio context');
+    assert.ok(!lastSent.some(m => m.content === '세 번째 질문'), 'Undone turn must not appear in next LLM history');
 
     // 2. Targeted rewind to messageIndex 1 ('응답 #1') -> drops turns 2 and 3, restores '두 번째 질문'
     const undoToFirst = await (await origFetch(`${baseUrl}/api/llm/runs/${started.id}/undo`, {
@@ -749,10 +751,9 @@ test('Chat agent undo rewinds to previous response, restores prompt, and exclude
     });
     const freshDone = await waitForRunDone(baseUrl, started.id);
     assert.equal(freshDone.messages?.length, 2);
-    assert.deepEqual(
-      sentHistories[sentHistories.length - 1]!.map(m => m.content),
-      ['새로 시작하는 첫 질문'],
-    );
+    const freshSent = sentHistories[sentHistories.length - 1]!;
+    assert.equal(freshSent.length, 1);
+    assert.ok(freshSent[0]!.content.startsWith('새로 시작하는 첫 질문'));
   } finally {
     globalThis.fetch = origFetch;
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -933,25 +934,20 @@ test('Vertex AI supports both API-key (Express) and Service Account JSON (RS256 
   }
 });
 
-test('MCP import_preset_image attaches images to empty presets (with optional fitTargetSize) AND built-in GPT/Gemini image generation works', async () => {
+test('MCP import_preset_image attaches images to empty presets (with optional fitTargetSize)', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'nai-ext-img-'));
   const key = randomBytes(32);
   const store = new Store(dir, key);
   const studio = new Studio(store, { startWorker: false });
-  const app = createApp(studio);
-  const { server, baseUrl } = await listenServer(app);
-  const origFetch = globalThis.fetch;
 
   try {
-    const { csrfToken } = await (await origFetch(`${baseUrl}/api/session`)).json() as { csrfToken: string };
     const project = studio.createProject({ name: '이미지생성캐', characterTags: '1girl, pink hair, red eyes' });
     const p0 = studio.updatePreset(project.id, project.presets[0]!.id, { prompt: 'smile' });
     const p1 = studio.updatePreset(project.id, project.presets[1]!.id, { prompt: 'laughing' });
-    const p2 = studio.updatePreset(project.id, project.presets[2]!.id, { prompt: 'crying' });
 
     const squarePng = await sharp({ create: { width: 1024, height: 1024, channels: 4, background: { r: 230, g: 140, b: 180, alpha: 1 } } }).png().toBuffer();
 
-    // 1. MCP import_preset_image into an EMPTY preset with fitTargetSize: true (archives 1024x1024 original + selects 832x1216 cropped copy!)
+    // 1. fitTargetSize: true archives 1024x1024 original in history + selects 832x1216 cropped copy
     const mcpImported = await runAutomation(studio, 'import_preset_image', {
       projectId: project.id,
       presetKey: p0.key,
@@ -964,85 +960,17 @@ test('MCP import_preset_image attaches images to empty presets (with optional fi
     assert.equal(mcpImported.originalAsset?.width, 1024);
     assert.equal(studio.project(project.id).presets[0]!.resultAssetId, mcpImported.asset.id);
 
-    // 2. Built-in GPT & Gemini image generation via /api/external-image/generate
-    const gptProfile = store.addLlmProfile({
-      name: 'OpenAI Img', provider: 'openai-compatible', baseUrl: 'https://mock.gptimg.local/v1', model: 'gpt-4.1', apiKey: 'sk-gpt-img-1234',
-    });
-    const gemProfile = store.addLlmProfile({
-      name: 'Gemini Img', provider: 'gemini', baseUrl: 'https://mock.gemimg.local/v1beta', model: 'gemini-2.5-pro', apiKey: 'AIza-gem-img-5678',
-    });
-
-    let gptCalled = false;
-    let gemCalled = false;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url.startsWith(baseUrl)) return origFetch(input, init);
-
-      if (url === 'https://mock.gptimg.local/v1/images/generations') {
-        gptCalled = true;
-        const body = JSON.parse(String(init?.body ?? '{}')) as { model: string; size: string; quality: string };
-        assert.equal(body.model, 'gpt-image-1');
-        assert.equal(body.size, '1024x1536');
-        assert.equal(body.quality, 'medium');
-        return new Response(JSON.stringify({ data: [{ b64_json: squarePng.toString('base64') }] }), {
-          status: 200, headers: { 'Content-Type': 'application/json' },
-        });
-      }
-
-      if (url === 'https://mock.gemimg.local/v1beta/models/gemini-2.5-flash-image:generateContent') {
-        gemCalled = true;
-        const body = JSON.parse(String(init?.body ?? '{}')) as { generationConfig?: { responseModalities?: string[]; imageConfig?: { aspectRatio?: string } } };
-        assert.deepEqual(body.generationConfig?.responseModalities, ['TEXT', 'IMAGE']);
-        assert.equal(body.generationConfig?.imageConfig?.aspectRatio, '2:3');
-        return new Response(JSON.stringify({
-          candidates: [{ content: { role: 'model', parts: [{ inlineData: { mimeType: 'image/png', data: squarePng.toString('base64') } }] } }],
-        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
-      }
-      throw new Error(`Unexpected URL: ${url}`);
-    }) as typeof fetch;
-
-    const gptRes = await origFetch(`${baseUrl}/api/external-image/generate`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
-      body: JSON.stringify({
-        projectId: project.id,
-        presetIds: [p1.id],
-        engine: 'gpt',
-        profileId: gptProfile.id,
-        model: 'gpt-image-1',
-        quality: 'medium',
-        fitTargetSize: true,
-      }),
-    });
-    assert.equal(gptRes.status, 200);
-    const gptData = await gptRes.json() as { count: number; results: Array<{ asset: { id: string; width: number; height: number } }> };
-    assert.equal(gptCalled, true);
-    assert.equal(gptData.count, 1);
-    assert.equal(gptData.results[0]!.asset.width, 832);
-    assert.equal(gptData.results[0]!.asset.height, 1216);
-    assert.equal(studio.project(project.id).presets[1]!.resultAssetId, gptData.results[0]!.asset.id);
-
-    const gemRes = await origFetch(`${baseUrl}/api/external-image/generate`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
-      body: JSON.stringify({
-        projectId: project.id,
-        presetIds: [p2.id],
-        engine: 'gemini',
-        profileId: gemProfile.id,
-        model: 'gemini-2.5-flash-image',
-        fitTargetSize: false,
-      }),
-    });
-    assert.equal(gemRes.status, 200);
-    const gemData = await gemRes.json() as { count: number; results: Array<{ asset: { id: string; width: number; height: number } }> };
-    assert.equal(gemCalled, true);
-    assert.equal(gemData.count, 1);
-    assert.equal(gemData.results[0]!.asset.width, 1024);
-    assert.equal(studio.project(project.id).presets[2]!.resultAssetId, gemData.results[0]!.asset.id);
+    // 2. fitTargetSize: false keeps original dimensions
+    const rawImported = await runAutomation(studio, 'import_preset_image', {
+      projectId: project.id,
+      presetId: p1.id,
+      imageBase64: squarePng.toString('base64'),
+      fitTargetSize: false,
+    }) as { asset: { id: string; width: number; height: number }; fitted: boolean };
+    assert.equal(rawImported.fitted, false);
+    assert.equal(rawImported.asset.width, 1024);
+    assert.equal(studio.project(project.id).presets[1]!.resultAssetId, rawImported.asset.id);
   } finally {
-    globalThis.fetch = origFetch;
-    await new Promise<void>(resolve => server.close(() => resolve()));
     store.close();
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
@@ -1504,6 +1432,148 @@ test('Built-in AI agent supports toggleable SSE streaming across OpenAI/OpenRout
     assert.equal(claudeDone.status, 'completed');
     assert.equal(claudeDone.reply, 'Claude 스트리밍 성공!');
     assert.equal(claudeDone.usage.totalTokens, 220);
+  } finally {
+    globalThis.fetch = origFetch;
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    store.close();
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('Prompt caching: static chat system prompt, Anthropic & OpenRouter cache_control, and cachedTokens tracking across providers', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-llm-cache-'));
+  const key = randomBytes(32);
+  const store = new Store(dir, key);
+  const studio = new Studio(store, { startWorker: false });
+  const app = createApp(studio);
+  const { server, baseUrl } = await listenServer(app);
+  const origFetch = globalThis.fetch;
+
+  try {
+    const { csrfToken } = await (await origFetch(`${baseUrl}/api/session`)).json() as { csrfToken: string };
+    const f1 = studio.createFolder({ name: '캐시폴더1' });
+    const p1 = studio.createProject({ name: '캐시캐1', folderId: f1.id });
+    const p2 = studio.createProject({ name: '캐시캐2', folderId: f1.id });
+
+    const anthropicProfile = store.addLlmProfile({
+      name: 'Claude Cache', provider: 'anthropic', baseUrl: 'https://mock.anthropic.cache/v1', model: 'claude-sonnet-4-20250514', apiKey: 'sk-ant-cache', streaming: false,
+    });
+    const openRouterProfile = store.addLlmProfile({
+      name: 'OpenRouter Cache', provider: 'openai-compatible', baseUrl: 'https://openrouter.ai/api/v1', model: 'anthropic/claude-sonnet-4', apiKey: 'sk-or-cache', streaming: false,
+    });
+    const geminiProfile = store.addLlmProfile({
+      name: 'Gemini Cache', provider: 'gemini', baseUrl: 'https://mock.gemini.cache/v1beta', model: 'gemini-2.5-pro', apiKey: 'AIza-cache', streaming: false,
+    });
+
+    const anthropicSystems: string[] = [];
+    const anthropicUserTexts: string[] = [];
+    let anthropicHasToolCacheControl = false;
+    let anthropicHasUserCacheControl = false;
+    let openRouterHasSystemCacheControl = false;
+    let openRouterHasUserCacheControl = false;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith(baseUrl)) return origFetch(input, init);
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, any>;
+
+      if (url === 'https://mock.anthropic.cache/v1/messages') {
+        assert.ok(Array.isArray(body.system), 'Anthropic system must be an array of cacheable text blocks');
+        assert.deepEqual(body.system[0]?.cache_control, { type: 'ephemeral' });
+        anthropicSystems.push(String(body.system[0]?.text ?? ''));
+        if (Array.isArray(body.tools) && body.tools.at(-1)?.cache_control?.type === 'ephemeral') {
+          anthropicHasToolCacheControl = true;
+        }
+        const lastUser = [...(body.messages as any[])].reverse().find(m => m.role === 'user');
+        if (Array.isArray(lastUser?.content) && lastUser.content.at(-1)?.cache_control?.type === 'ephemeral') {
+          anthropicHasUserCacheControl = true;
+        }
+        anthropicUserTexts.push(JSON.stringify(lastUser?.content ?? ''));
+        const isFollowUp = anthropicSystems.length > 1;
+        return new Response(JSON.stringify({
+          content: [{ type: 'text', text: isFollowUp ? '두 번째 응답' : '첫 번째 응답' }],
+          usage: isFollowUp
+            ? { input_tokens: 100, cache_read_input_tokens: 900, cache_creation_input_tokens: 0, output_tokens: 40 }
+            : { input_tokens: 200, cache_read_input_tokens: 0, cache_creation_input_tokens: 800, output_tokens: 30 },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+
+      if (url === 'https://openrouter.ai/api/v1/chat/completions') {
+        const sysMsg = (body.messages as any[]).find(m => m.role === 'system');
+        if (Array.isArray(sysMsg?.content) && sysMsg.content[0]?.cache_control?.type === 'ephemeral') {
+          openRouterHasSystemCacheControl = true;
+        }
+        const lastUser = [...(body.messages as any[])].reverse().find(m => m.role === 'user');
+        if (Array.isArray(lastUser?.content) && lastUser.content.at(-1)?.cache_control?.type === 'ephemeral') {
+          openRouterHasUserCacheControl = true;
+        }
+        return new Response(JSON.stringify({
+          choices: [{ message: { role: 'assistant', content: 'OpenRouter 캐시 응답' } }],
+          usage: { prompt_tokens: 2000, completion_tokens: 50, total_tokens: 2050, prompt_tokens_details: { cached_tokens: 1500 } },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+
+      if (url === 'https://mock.gemini.cache/v1beta/models/gemini-2.5-pro:generateContent') {
+        return new Response(JSON.stringify({
+          candidates: [{ content: { role: 'model', parts: [{ text: 'Gemini 캐시 응답' }] } }],
+          usageMetadata: { promptTokenCount: 1200, cachedContentTokenCount: 900, candidatesTokenCount: 60, totalTokenCount: 1260 },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+
+      throw new Error(`Unexpected mocked URL: ${url}`);
+    }) as typeof fetch;
+
+    // 1. Anthropic: 1st turn with p1, 2nd turn after switching active project to p2 -> system prompt stays byte-for-byte identical!
+    const antRun = await (await origFetch(`${baseUrl}/api/llm/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ profileId: anthropicProfile.id, mode: 'chat', projectId: p1.id, instruction: '안녕 첫 질문' }),
+    })).json() as LlmRunState;
+    const antFirst = await waitForRunDone(baseUrl, antRun.id);
+    assert.equal(antFirst.status, 'completed');
+    assert.equal(antFirst.usage.inputTokens, 1000);
+    assert.equal(antFirst.usage.cacheCreationTokens, 800);
+    assert.equal(antFirst.usage.cachedTokens ?? 0, 0);
+
+    await origFetch(`${baseUrl}/api/llm/runs/${antRun.id}/message`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ message: '이제 두 번째 캐릭터로 작업하자', projectId: p2.id }),
+    });
+    const antSecond = await waitForRunDone(baseUrl, antRun.id);
+    assert.equal(antSecond.status, 'completed');
+    assert.equal(anthropicSystems.length, 2);
+    assert.equal(anthropicSystems[0], anthropicSystems[1], 'Static chat system prompt must remain byte-for-byte identical across context changes');
+    assert.ok(!anthropicSystems[0]!.includes(p1.id), 'Dynamic project ID must not leak into static system prompt');
+    assert.ok(anthropicUserTexts[0]!.includes(p1.id), 'Dynamic studio state attaches to latest user message');
+    assert.ok(anthropicUserTexts[1]!.includes(p2.id), 'Updated dynamic studio state attaches to follow-up user message');
+    assert.equal(anthropicHasToolCacheControl, true);
+    assert.equal(anthropicHasUserCacheControl, true);
+    assert.equal(antSecond.usage.inputTokens, 2000);
+    assert.equal(antSecond.usage.cachedTokens, 900);
+    assert.equal(antSecond.usage.cacheCreationTokens, 800);
+
+    // 2. OpenRouter Claude cache_control + prompt_tokens_details.cached_tokens
+    const orRun = await (await origFetch(`${baseUrl}/api/llm/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ profileId: openRouterProfile.id, mode: 'chat', instruction: '오픈라우터 테스트' }),
+    })).json() as LlmRunState;
+    const orDone = await waitForRunDone(baseUrl, orRun.id);
+    assert.equal(orDone.status, 'completed');
+    assert.equal(openRouterHasSystemCacheControl, true);
+    assert.equal(openRouterHasUserCacheControl, true);
+    assert.equal(orDone.usage.cachedTokens, 1500);
+
+    // 3. Gemini cachedContentTokenCount
+    const gemRun = await (await origFetch(`${baseUrl}/api/llm/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
+      body: JSON.stringify({ profileId: geminiProfile.id, mode: 'chat', instruction: '제미니 테스트' }),
+    })).json() as LlmRunState;
+    const gemDone = await waitForRunDone(baseUrl, gemRun.id);
+    assert.equal(gemDone.status, 'completed');
+    assert.equal(gemDone.usage.cachedTokens, 900);
   } finally {
     globalThis.fetch = origFetch;
     await new Promise<void>(resolve => server.close(() => resolve()));

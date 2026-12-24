@@ -40,7 +40,7 @@ export function HistoryModal({ project, preset, assets, onClose, onEdit, refresh
       <section className="history-current-panel">
         <div className="section-heading">
           <h3>현재 채택된 이미지</h3>
-          {currentAsset?.generation && <span className="mono muted">Seed {currentAsset.generation.seed}</span>}
+          {(currentAsset?.generation ?? currentAsset?.generationSummary) && <span className="mono muted">Seed {(currentAsset.generation ?? currentAsset.generationSummary)!.seed}</span>}
         </div>
         {currentAsset ? <div className="history-featured-card">
           <div className="history-featured-img">
@@ -70,7 +70,7 @@ export function HistoryModal({ project, preset, assets, onClose, onEdit, refresh
             </div>
             <div className="asset-meta">
               <span>{old.width} × {old.height}</span>
-              <span>{old.generation ? `Seed ${old.generation.seed}` : old.kind}</span>
+              <span>{(old.generation ?? old.generationSummary) ? `Seed ${(old.generation ?? old.generationSummary)!.seed}` : old.kind}</span>
               <span>{dateTime(old.createdAt)}</span>
             </div>
             <div className="button-row">
@@ -92,7 +92,8 @@ export function LightboxModal({ project, preset, asset, onClose, onOpenHistory }
   onClose: () => void;
   onOpenHistory: () => void;
 }) {
-  return <Dialog className="lightbox-dialog" title={`${project.name} · ${preset.label}`} subtitle={`${preset.key} · ${asset.width} × ${asset.height}${asset.generation ? ` · Seed ${asset.generation.seed}` : ''}`} onClose={onClose} footer={<>
+  const assetSeed = (asset.generation ?? asset.generationSummary)?.seed;
+  return <Dialog className="lightbox-dialog" title={`${project.name} · ${preset.label}`} subtitle={`${preset.key} · ${asset.width} × ${asset.height}${assetSeed !== undefined ? ` · Seed ${assetSeed}` : ''}`} onClose={onClose} footer={<>
     <Button onClick={() => { onClose(); onOpenHistory(); }}><History size={15} />이전 이미지 기록 보기</Button>
     <a className="button" href={asset.url} target="_blank" rel="noreferrer"><ExternalLink size={15} />새 탭 원본</a>
     <Button variant="primary" onClick={onClose}>닫기</Button>

@@ -2,10 +2,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID, randomBytes, createCipheriv, createDecipheriv } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { gzipSync } from 'node:zlib';
 import path from 'node:path';
-import { DEFAULT_SETTINGS, type Settings, type Account, type Project, type ProjectFolder, type ProjectSnapshot, type LlmProfile, type LlmProviderKind, type VertexAuthMode, type LlmServiceTier, type LlmReasoningEffort, type GeminiSafetyThreshold, type LlmRunState, type RisuPromptPreset, type RisuPromptPresetSummary, type Asset, type Job, type StylePreset, type GuideModule, type InpaintMask, type StudioState, type TrashedProject } from '../shared/types.js';
+import { DEFAULT_SETTINGS, type Settings, type Account, type Project, type Preset, type ProjectFolder, type ProjectSnapshot, type LlmProfile, type LlmProviderKind, type VertexAuthMode, type LlmServiceTier, type LlmReasoningEffort, type GeminiSafetyThreshold, type LlmRunState, type RisuPromptPreset, type RisuPromptPresetSummary, type Asset, type Job, type StylePreset, type GuideModule, type InpaintMask, type StudioState, type StorageBucketInfo, type TrashedProject } from '../shared/types.js';
 import { DEFAULT_GUIDE_MODULES } from './design-workflow.js';
 import { BUILTIN_RISU_PRESET_ID, loadBuiltinRisuPreset } from './risup.js';
+
+export const BUILTIN_MODULE_VERSION = 2;
 
 type Table = 'projects' | 'folders' | 'assets' | 'jobs' | 'accounts' | 'styles' | 'modules' | 'masks';
 type StoredAccount = Account & { encryptedToken: string };
@@ -55,6 +58,7 @@ export class Store {
   readonly importsDir: string;
   stateVersion = 1;
   private cachedStateJson: string | null = null;
+  private cachedStateGzip: Buffer | null = null;
   private txDepth = 0;
   private readonly key: Buffer;
   constructor(readonly dataDir: string, key?: Buffer) {
@@ -84,36 +88,20 @@ export class Store {
       const existing = this.get<GuideModule>('modules', def.id);
       if (!existing) {
         const ts = now();
-        this.put<GuideModule>('modules', { ...def, createdAt: ts, updatedAt: ts });
-      } else if (def.id === 'builtin-design-workflow') {
-        let nextContent = existing.content;
-        let nextDesc = existing.description;
-        let dirty = false;
-        if (nextContent.includes("Preserve the user's chosen style and framing.")) {
-          nextContent = nextContent.replace("Preserve the user's chosen style and framing.", "Preserve the user's chosen style and background, while choosing framing and image dimensions individually per preset via presets[].framing, presets[].width, and presets[].height.");
-          dirty = true;
-        }
-        const ageSentence = ' Small stature does not imply a child; if age is unstated, record an appropriate adult presentation without fabricating an age tag.';
-        if (nextContent.includes(ageSentence)) {
-          nextContent = nextContent.replace(ageSentence, '');
-          dirty = true;
-        }
-        if (!nextContent.includes('detachCharacterDesign') && nextContent.includes('Distinguish stable eye structure from gaze, eyelid opening, brows and tears.')) {
-          nextContent = nextContent.replace(
-            'Distinguish stable eye structure from gaze, eyelid opening, brows and tears.',
-            'Distinguish stable eye structure from gaze, eyelid opening, brows and tears. For any preset that needs a different outfit, undressed/NSFW state, multi-character scene, or standalone prompt that would clash with the shared character outfit/tags, set presets[].detachCharacterDesign to true and write the complete standalone tags/prose in that preset (global studio style/quality/background still apply).',
-          );
-          dirty = true;
-        }
-        if (nextDesc === 'AI가 시트를 읽고 외형·눈·감정 프리셋을 설계할 때 따르는 핵심 내장 지침입니다. 직접 수정하거나 기본값으로 복원할 수 있습니다.') {
-          nextDesc = def.description;
-          dirty = true;
-        }
-        if (dirty) {
-          this.put<GuideModule>('modules', { ...existing, description: nextDesc, content: nextContent, updatedAt: now() });
-        }
-      } else if (def.id === 'builtin-preset-catalog' && existing.content.startsWith('# 프리셋 묶음 카탈로그·구도 가이드')) {
-        this.put<GuideModule>('modules', { ...existing, description: def.description, content: def.content, updatedAt: now() });
+        this.put<GuideModule>('modules', { ...def, builtinVersion: BUILTIN_MODULE_VERSION, userEdited: false, createdAt: ts, updatedAt: ts });
+      } else if (existing.builtin && !existing.userEdited && (existing.builtinVersion ?? 0) < BUILTIN_MODULE_VERSION) {
+        const isUnmodifiedWorkflow = def.id === 'builtin-design-workflow'
+          && existing.content.startsWith('For character design requests, design a coherent character,')
+          && existing.content.endsWith('A schema pass proves neither correct tag meaning nor creative quality.');
+        const isLegacyCatalog = def.id === 'builtin-preset-catalog'
+          && existing.content.startsWith('# 프리셋 묶음 카탈로그·구도 가이드');
+        const shouldRefreshContent = existing.userEdited === false || isUnmodifiedWorkflow || isLegacyCatalog || existing.content === def.content;
+        this.put<GuideModule>('modules', {
+          ...existing,
+          ...(shouldRefreshContent ? { name: def.name, description: def.description, content: def.content, userEdited: false } : { userEdited: true }),
+          builtinVersion: BUILTIN_MODULE_VERSION,
+          updatedAt: now(),
+        });
       }
     }
     if (!this.getRisuPreset(BUILTIN_RISU_PRESET_ID)) {
@@ -160,10 +148,14 @@ export class Store {
     this.setMeta('paused', true);
   }
   meta<T = unknown>(key: string): T | undefined { const row = this.db.prepare('SELECT value FROM meta WHERE key=?').get(key) as { value: string } | undefined; return row ? JSON.parse(row.value) as T : undefined; }
-  private bumpVersion() { this.stateVersion++; this.cachedStateJson = null; }
+  private bumpVersion() { this.stateVersion++; this.cachedStateJson = null; this.cachedStateGzip = null; }
   invalidateStateCache() { this.bumpVersion(); }
   setMeta(key: string, value: unknown) { this.db.prepare('INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, JSON.stringify(value)); this.bumpVersion(); }
   list<T>(table: Table): T[] { return (this.db.prepare(`SELECT value FROM ${table} ORDER BY rowid`).all() as { value: string }[]).map(r => JSON.parse(r.value) as T); }
+  listAssetIds(): Set<string> {
+    const rows = this.db.prepare('SELECT id FROM assets').all() as { id: string }[];
+    return new Set(rows.map(r => r.id));
+  }
   get<T>(table: Table, key: string): T | undefined { const row = this.db.prepare(`SELECT value FROM ${table} WHERE id=?`).get(key) as { value: string } | undefined; return row ? JSON.parse(row.value) as T : undefined; }
   put<T extends { id: string }>(table: Table, value: T) { this.db.prepare(`INSERT INTO ${table}(id,value) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value`).run(value.id, JSON.stringify(value)); this.bumpVersion(); return value; }
   remove(table: Table, key: string) { this.db.prepare(`DELETE FROM ${table} WHERE id=?`).run(key); this.bumpVersion(); }
@@ -203,7 +195,7 @@ export class Store {
     return Array.isArray(raw) ? raw.filter((v): v is string => typeof v === 'string') : null;
   }
   updateSeenAssetIds(assetIds: string[], replace = false): string[] {
-    const validIds = new Set(this.list<Asset>('assets').map(a => a.id));
+    const validIds = this.listAssetIds();
     const base = replace ? [] : (this.seenAssetIds() ?? []);
     const merged = new Set<string>();
     for (const item of base) if (validIds.has(item)) merged.add(item);
@@ -216,7 +208,7 @@ export class Store {
     const seen = this.seenAssetIds();
     if (seen === null) return new Set();
     const seenSet = new Set(seen);
-    const validAssets = assetIdSet ?? new Set(this.list<Asset>('assets').map(a => a.id));
+    const validAssets = assetIdSet ?? this.listAssetIds();
     const unseen = new Set<string>();
     for (const p of this.list<Project>('projects')) {
       for (const s of p.presets) {
@@ -228,7 +220,7 @@ export class Store {
     return unseen;
   }
   presetStatusSummary(project: Project, assetIdSet?: Set<string>, unseenSet?: Set<string>) {
-    const validAssets = assetIdSet ?? new Set(this.list<Asset>('assets').map(a => a.id));
+    const validAssets = assetIdSet ?? this.listAssetIds();
     const unseen = unseenSet ?? this.unseenAssetIdSet(validAssets);
     const completedKeys: string[] = [];
     const uncreatedKeys: string[] = [];
@@ -279,7 +271,116 @@ export class Store {
     this.bumpVersion();
   }
   state(): StudioState { return { settings: this.settings, projects: this.list<Project>('projects'), folders: this.list<ProjectFolder>('folders'), assets: this.list<Asset>('assets'), jobs: this.list<Job>('jobs'), accounts: this.accounts(), styles: this.list<StylePreset>('styles').map(({ raw: _, ...s }) => s), modules: this.list<GuideModule>('modules'), masks: this.list<InpaintMask>('masks'), paused: this.paused, activeAccountId: this.meta<string>('activeAccountId') ?? null, seenAssetIds: this.seenAssetIds(), trashedProjectCount: this.trashedProjectCount() }; }
-  serializedState(): string { if (!this.cachedStateJson) this.cachedStateJson = JSON.stringify(this.state()); return this.cachedStateJson; }
+  private buildSlimHttpState(): StudioState {
+    const projects = this.list<Project>('projects');
+    const selectedByAssetId = new Map<string, { project: Project; preset: Preset }>();
+    for (const project of projects) {
+      for (const preset of project.presets) {
+        if (preset.resultAssetId) selectedByAssetId.set(preset.resultAssetId, { project, preset });
+      }
+    }
+    const assets: Asset[] = this.list<Asset>('assets').map(asset => {
+      if (!asset.generation) return asset;
+      const { generation, ...rest } = asset;
+      const sel = selectedByAssetId.get(asset.id);
+      let designOutdated = false;
+      if (sel) {
+        const { project, preset } = sel;
+        const detached = Boolean(preset.detachCharacterDesign);
+        designOutdated = Boolean(
+          asset.stale
+          || (!detached && project.characterTags.trim() && !generation.prompt.includes(project.characterTags))
+          || (preset.prompt.trim() && !generation.prompt.includes(preset.prompt))
+          || (generation.settings.model.startsWith('v5') && [detached ? '' : project.characterNaturalLanguage, preset.naturalLanguage].some(value => Boolean(value?.trim()) && !generation.prompt.includes(value!))),
+        );
+      }
+      return {
+        ...rest,
+        generationSummary: {
+          seed: generation.seed,
+          model: generation.settings.model,
+          ...(generation.accountId ? { accountId: generation.accountId } : {}),
+        },
+        ...(designOutdated ? { designOutdated: true } : {}),
+      };
+    });
+    const jobs: Job[] = this.list<Job>('jobs').map(job => ({
+      ...job,
+      prompt: '',
+      negativePrompt: '',
+      basePrompt: undefined,
+      baseNegativePrompt: undefined,
+      characterPrompts: undefined,
+      references: [],
+    }));
+    return {
+      settings: this.settings,
+      projects,
+      folders: this.list<ProjectFolder>('folders'),
+      assets,
+      jobs,
+      accounts: this.accounts(),
+      styles: this.list<StylePreset>('styles').map(({ raw: _, ...s }) => s),
+      modules: this.list<GuideModule>('modules'),
+      masks: this.list<InpaintMask>('masks'),
+      paused: this.paused,
+      activeAccountId: this.meta<string>('activeAccountId') ?? null,
+      seenAssetIds: this.seenAssetIds(),
+      trashedProjectCount: this.trashedProjectCount(),
+    };
+  }
+  serializedState(): string {
+    if (!this.cachedStateJson) this.cachedStateJson = JSON.stringify(this.buildSlimHttpState());
+    return this.cachedStateJson;
+  }
+  serializedStateGzip(): Buffer {
+    if (!this.cachedStateGzip) this.cachedStateGzip = gzipSync(Buffer.from(this.serializedState(), 'utf8'), { level: 1 });
+    return this.cachedStateGzip;
+  }
+  private collectTrimmableSnapshots(keepPerProject = 5): Array<{ id: string; bytes: number }> {
+    const activeProjectIds = new Set((this.db.prepare('SELECT id FROM projects').all() as { id: string }[]).map(r => r.id));
+    const rows = this.db.prepare('SELECT id, project_id, source, LENGTH(value) AS bytes FROM snapshots ORDER BY project_id, created_at DESC, rowid DESC').all() as Array<{ id: string; project_id: string; source: string; bytes: number }>;
+    const byProject = new Map<string, typeof rows>();
+    for (const r of rows) {
+      const list = byProject.get(r.project_id) ?? [];
+      list.push(r);
+      byProject.set(r.project_id, list);
+    }
+    const toDelete: Array<{ id: string; bytes: number }> = [];
+    for (const [projectId, list] of byProject.entries()) {
+      if (!activeProjectIds.has(projectId)) {
+        for (const row of list) toDelete.push({ id: row.id, bytes: Number(row.bytes ?? 0) });
+        continue;
+      }
+      if (list.length <= keepPerProject) continue;
+      const keep = new Set(list.slice(0, keepPerProject).map(r => r.id));
+      const latestAi = list.find(r => r.source === 'ai-plan');
+      if (latestAi) keep.add(latestAi.id);
+      for (const row of list) {
+        if (!keep.has(row.id)) toDelete.push({ id: row.id, bytes: Number(row.bytes ?? 0) });
+      }
+    }
+    return toDelete;
+  }
+  snapshotStats(keepPerProject = 5): StorageBucketInfo {
+    const trimmable = this.collectTrimmableSnapshots(keepPerProject);
+    let bytes = 0;
+    for (const item of trimmable) bytes += item.bytes;
+    return { count: trimmable.length, bytes };
+  }
+  trimOldSnapshots(keepPerProject = 5): { deletedCount: number; freedBytes: number } {
+    const toDelete = this.collectTrimmableSnapshots(keepPerProject);
+    if (!toDelete.length) return { deletedCount: 0, freedBytes: 0 };
+    let freedBytes = 0;
+    this.transaction(() => {
+      const stmt = this.db.prepare('DELETE FROM snapshots WHERE id=?');
+      for (const item of toDelete) {
+        stmt.run(item.id);
+        freedBytes += item.bytes;
+      }
+    });
+    return { deletedCount: toDelete.length, freedBytes };
+  }
   addSnapshot(snap: ProjectSnapshot, maxPerProject = 25) {
     this.db.prepare('INSERT INTO snapshots(id,project_id,folder_id,batch_id,source,created_at,value) VALUES(?,?,?,?,?,?,?)')
       .run(snap.id, snap.projectId, snap.folderId ?? null, snap.batchId ?? null, snap.source, snap.createdAt, JSON.stringify(snap));
@@ -330,7 +431,7 @@ export class Store {
     const stored = JSON.parse(row.value) as StoredLlmProfile;
     return stored.encryptedApiKey ? this.decrypt(stored.encryptedApiKey) : '';
   }
-  addLlmProfile(input: { name: string; provider: LlmProviderKind; baseUrl: string; model: string; apiKey: string; copilotIntegrationId?: string; vertexAuthMode?: VertexAuthMode; vertexProjectId?: string; vertexLocation?: string; maxTurns?: number; serviceTier?: LlmServiceTier; temperature?: number | null; topP?: number | null; maxTokens?: number | null; frequencyPenalty?: number | null; presencePenalty?: number | null; reasoningEffort?: LlmReasoningEffort; geminiSafetyThreshold?: GeminiSafetyThreshold; streaming?: boolean; isDefault?: boolean }): LlmProfile {
+  addLlmProfile(input: { name: string; provider: LlmProviderKind; baseUrl: string; model: string; apiKey: string; vertexAuthMode?: VertexAuthMode; vertexProjectId?: string; vertexLocation?: string; maxTurns?: number; serviceTier?: LlmServiceTier; temperature?: number | null; topP?: number | null; maxTokens?: number | null; frequencyPenalty?: number | null; presencePenalty?: number | null; reasoningEffort?: LlmReasoningEffort; geminiSafetyThreshold?: GeminiSafetyThreshold; streaming?: boolean; isDefault?: boolean }): LlmProfile {
     const existing = this.listLlmProfiles();
     const isDefault = input.isDefault === true || existing.length === 0;
     const ts = now();
@@ -352,7 +453,6 @@ export class Store {
       baseUrl: input.provider === 'github-copilot' ? '' : (input.baseUrl.trim() || (input.provider === 'vertex' ? 'https://aiplatform.googleapis.com/v1' : '')).replace(/\/+$/, ''),
       model: input.model.trim(),
       keyHint: makeLlmKeyHint(key, input.provider),
-      ...(input.copilotIntegrationId ? { copilotIntegrationId: input.copilotIntegrationId.trim() } : {}),
       ...(vertexAuthMode ? { vertexAuthMode } : {}),
       ...(vertexProjectId ? { vertexProjectId } : {}),
       ...(vertexLocation ? { vertexLocation } : {}),
@@ -383,7 +483,7 @@ export class Store {
     const { encryptedApiKey: _, ...pub } = profile;
     return pub;
   }
-  updateLlmProfile(profileId: string, patch: { name?: string; provider?: LlmProviderKind; baseUrl?: string; model?: string; apiKey?: string; copilotIntegrationId?: string; vertexAuthMode?: VertexAuthMode; vertexProjectId?: string; vertexLocation?: string; maxTurns?: number; serviceTier?: LlmServiceTier; temperature?: number | null; topP?: number | null; maxTokens?: number | null; frequencyPenalty?: number | null; presencePenalty?: number | null; reasoningEffort?: LlmReasoningEffort; geminiSafetyThreshold?: GeminiSafetyThreshold; streaming?: boolean; isDefault?: boolean }): LlmProfile {
+  updateLlmProfile(profileId: string, patch: { name?: string; provider?: LlmProviderKind; baseUrl?: string; model?: string; apiKey?: string; vertexAuthMode?: VertexAuthMode; vertexProjectId?: string; vertexLocation?: string; maxTurns?: number; serviceTier?: LlmServiceTier; temperature?: number | null; topP?: number | null; maxTokens?: number | null; frequencyPenalty?: number | null; presencePenalty?: number | null; reasoningEffort?: LlmReasoningEffort; geminiSafetyThreshold?: GeminiSafetyThreshold; streaming?: boolean; isDefault?: boolean }): LlmProfile {
     const row = this.db.prepare('SELECT value FROM llm_profiles WHERE id=?').get(profileId) as { value: string } | undefined;
     if (!row) throw new Error('AI API 프로필을 찾을 수 없습니다.');
     const cur = JSON.parse(row.value) as StoredLlmProfile;
@@ -401,7 +501,6 @@ export class Store {
         ? { baseUrl: nextProvider === 'github-copilot' ? '' : ((patch.baseUrl ?? cur.baseUrl).trim() || (nextProvider === 'vertex' ? 'https://aiplatform.googleapis.com/v1' : cur.baseUrl)).replace(/\/+$/, '') }
         : {}),
       ...(patch.model !== undefined ? { model: patch.model.trim() } : {}),
-      ...(patch.copilotIntegrationId !== undefined ? { copilotIntegrationId: patch.copilotIntegrationId.trim() } : {}),
       ...(patch.vertexAuthMode !== undefined ? { vertexAuthMode: patch.vertexAuthMode } : {}),
       ...(nextProvider === 'vertex' ? { vertexProjectId: nextVertexProjectId, vertexLocation: (patch.vertexLocation !== undefined ? patch.vertexLocation.trim() : cur.vertexLocation) || 'global' } : {}),
       ...(patch.maxTurns !== undefined ? { maxTurns: Math.min(20, Math.max(1, Math.round(patch.maxTurns))) } : {}),

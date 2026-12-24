@@ -1,0 +1,496 @@
+import { z } from 'zod';
+import type { Asset, GuideModule, Job, Project } from '../shared/types.js';
+import { Studio, StudioError } from './studio.js';
+import { buildDesignBrief, DESIGN_WORKFLOW } from './design-workflow.js';
+import { designSourceFingerprint, promptContextFingerprint } from './design.js';
+import { inlineToolSchema, mcpFolderId } from './mcp-schema.js';
+import {
+  addPresetPackSchema,
+  agentPlanSchema,
+  batchSchema,
+  exportSchema,
+  folderListSchema,
+  folderSchema,
+  manageReferencesSchema,
+  moveProjectsSchema,
+  projectCreateSchema,
+  readModuleSchema,
+  renamePresetsSchema,
+  setPresetSeedSchema,
+  updateStylePromptsSchema,
+  validateAgentTags,
+} from './validation.js';
+import { BUILTIN_PRESET_CATALOG_MODULE_ID } from './preset-catalog.js';
+import { lookupPromptTags, tagLookupSchema } from './tag-lookup.js';
+import { inspectPromptPlan } from './prompt-policy.js';
+import { resolveFolderPoseGuardMode } from './pose-policy.js';
+import type { ToolDef } from './llm-providers.js';
+
+export function prependTopSystemPrompt(studio: Studio, body: string): string {
+  const top = studio.store.settings.agentSystemPrompt?.trim();
+  return top ? `${top}\n\n---\n\n${body}` : body;
+}
+
+export function buildCompactBriefForAgent(studio: Studio, project: Project) {
+  const settings = studio.resolveProjectSettings(project);
+  const style = studio.resolveProjectStyle(project);
+  const assetIds = studio.store.listAssetIds();
+  const unseenAssetIds = studio.store.unseenAssetIdSet(assetIds);
+  const presetStatusSummary = studio.store.presetStatusSummary(project, assetIds, unseenAssetIds);
+  const brief = buildDesignBrief(
+    project,
+    settings,
+    studio.store.list<GuideModule>('modules'),
+    style ? { id: style.id, name: style.name } : null,
+    studio.folderSiblings(project),
+    { assetIds, unseenAssetIds },
+  );
+  return {
+    systemPrompt: prependTopSystemPrompt(
+      studio,
+      `${brief.instructions}\n\n[Model Prompt Rules (${brief.targetModel})]\n- Mode: ${brief.promptPolicy.mode}\n- Tag rules: ${brief.promptPolicy.tagRules.join(' ')}\n- Natural language: ${JSON.stringify(brief.promptPolicy.naturalLanguage)}\n- Eyes: ${brief.promptPolicy.eyes.join(' ')}\n\nYou are running inside Nyoru Studio's fast built-in agent. The target character's complete brief is ALREADY provided in the user message — do NOT waste turns calling list_characters/get_design_brief unless the user asks about a different character. Call read_module only when requested or relevant, lookup_prompt_tags only for uncertain tags. If there are 30 or fewer presets, submit the full design in one apply_character_plan call. LARGE PRESET BATCHING (CRITICAL): If creating/updating more than ~25–30 presets, NEVER cram all of them into one apply_character_plan call (huge single-turn JSON triggers upstream ~8 min API timeouts) — split them into sequential batches of 20–25 presets per apply_character_plan call (Batch 1: design + presets 1–25; Batch 2+: omit design and pass next 20–25 presets using the returned sourceRevision/sourceFingerprint). Reply concisely in Korean when done.`,
+    ),
+    compactBrief: {
+      projectId: brief.projectId,
+      name: brief.name,
+      exportName: brief.exportName,
+      sourceRevision: brief.sourceRevision,
+      sourceFingerprint: brief.sourceFingerprint,
+      targetModel: brief.targetModel,
+      promptContextFingerprint: brief.promptContextFingerprint,
+      appliedStylePreset: brief.appliedStylePreset,
+      settingsSummary: {
+        model: settings.model,
+        width: settings.width,
+        height: settings.height,
+        background: settings.background,
+        ...(settings.background === 'custom' ? { backgroundPrompt: settings.backgroundPrompt ?? '' } : {}),
+        allowAnlas: settings.allowAnlas,
+        allowAiStyleEdit: settings.allowAiStyleEdit,
+        allowAiCharacterPosition: Boolean(settings.allowAiCharacterPosition),
+        preventDuplicateFolderPresetPoses: resolveFolderPoseGuardMode(settings) !== 'off',
+        folderPoseGuardMode: resolveFolderPoseGuardMode(settings),
+      },
+      sheet: brief.sheet,
+      existingCharacterTags: brief.existingCharacterTags,
+      existingCharacterNaturalLanguage: brief.existingCharacterNaturalLanguage,
+      existingNegativeTags: brief.existingNegativeTags,
+      existingCompanionCharacters: brief.existingCompanionCharacters,
+      existingDesign: brief.existingDesign,
+      ...(brief.siblingPresetPoses ? { siblingPresetPoses: brief.siblingPresetPoses } : {}),
+      presetStatusSummary,
+      requiredPresets: brief.requiredPresets,
+      availableModules: brief.availableModules,
+    },
+  };
+}
+
+/**
+ * 100% static system prompt for chat mode so switching selected character/folder or toggling modules
+ * between follow-up turns NEVER invalidates provider prefix caches!
+ */
+export function buildStaticChatSystemPrompt(studio: Studio): string {
+  const body = `You are Nyoru Studio's full-capability built-in AI Agent. You can handle end-to-end A-to-Z requests across folders, characters, designs, presets, references, modules, styles, generation queue, and exports using the provided tools.
+
+[Core Design Rules]
+${DESIGN_WORKFLOW}
+
+Always read get_design_brief before calling apply_character_plan for any character so sourceRevision/sourceFingerprint/promptContextFingerprint are fresh.
+IMPORTANT TOKEN EFFICIENCY & TIMEOUT PREVENTION:
+- When designing multiple characters, process ONE character at a time (get_design_brief -> apply_character_plan) — NEVER call get_design_brief for many characters in a row before saving plans, or context tokens will snowball! For bulk folder design, the user can also use the "폴더 일괄 설계" tab where each character runs in an isolated minimal-token context.
+- LARGE PRESET BATCHING (CRITICAL): NEVER generate more than ~25 presets in a single apply_character_plan call! Trying to output 50–250 presets in one tool call causes upstream API/OpenRouter timeouts (~8 min limit). Whenever creating or updating 30+ presets, ALWAYS split them into sequential batches of 20–25 presets per apply_character_plan call:
+  1) Batch 1: save character design + first 20–25 presets.
+  2) Batch 2+: omit design (already saved) and pass the next 20–25 presets directly using the sourceRevision/sourceFingerprint returned by the previous apply_character_plan call (no need to re-call get_design_brief between batches).
+  3) Continue 20–25 presets per call until every requested preset is saved, then give the final summary in Korean.`;
+  return prependTopSystemPrompt(studio, body);
+}
+
+/**
+ * Dynamic per-turn studio state snapshot attached ONLY to the latest user message,
+ * keeping system + tools + prior conversation prefix 100% cache-stable!
+ */
+export function buildDynamicChatContextNote(studio: Studio, context: { folderId?: string | null; projectId?: string }): string {
+  const settings = studio.store.settings;
+  const enabledModules = studio.listEnabledModules();
+  const activeFolder = context.folderId ? studio.listFolders().find(f => f.id === context.folderId) : null;
+  let activeProjectSummary = '없음';
+  if (context.projectId) {
+    try {
+      const p = studio.project(context.projectId);
+      activeProjectSummary = `${p.name} (projectId: ${p.id}, folderId: ${p.folderId ?? 'unfiled'})`;
+    } catch { /* ignore */ }
+  }
+  return `[Current Studio Context]
+- Model: ${settings.model} (${settings.model.startsWith('v5') ? 'V5: tags + separate naturalLanguage' : 'V4.5: tags-only'})
+- Background mode: ${settings.background}${settings.background === 'custom' ? ` (${settings.backgroundPrompt ?? ''})` : ''}
+- Recommended size: ${settings.width}x${settings.height} · Allow Anlas: ${settings.allowAnlas}
+- AI Style Edit Allowed: ${settings.allowAiStyleEdit}
+- Folder Outfit Pose-Uniqueness Mode: ${resolveFolderPoseGuardMode(settings) !== 'off' ? 'ON (same-folder same-preset >= 30% instruction overlap is rejected by server; resets every 3 outfits)' : 'OFF'}
+- Currently open folder: ${activeFolder ? `${activeFolder.name} (folderId: ${activeFolder.id})` : '미분류 (unfiled)'}
+- Currently selected character: ${activeProjectSummary}
+- Enabled (ON) guide modules: ${enabledModules.length ? enabledModules.map(m => `${m.name} (${m.id}): ${m.description}`).join(' | ') : '없음'}`;
+}
+
+export function buildAgentTools(studio: Studio, allowQueueGeneration: boolean, mode: 'chat' | 'single' | 'folder' = 'single'): ToolDef[] {
+  const empty = z.object({}).strict();
+  const tools: ToolDef[] = [
+    {
+      name: 'apply_character_plan',
+      description: '캐릭터 디자인(최초 설계 시 필수, 이미 design이 있으면 생략 가능)과 요청된 프리셋(부분 수정·커스텀 프리셋 추가·불필요한 프리셋 비활성화 가능)을 저장. ★30개 이상 대량 프리셋을 만들 때는 타임아웃 방지를 위해 반드시 20~25개씩 나눠 여러 번 호출하세요(2회차부터는 design 생략 가능, 직전 반환된 sourceRevision/sourceFingerprint 그대로 사용). 멀티 캐릭터(NAI 캐릭터 1~6)는 companionCharacters와 presets[].basePrompt + presets[].characters[]로 분리 작성 가능(연결 캐릭터는 외형 프롬프트만 상속, 레퍼런스 자동 이동 없음). 기존 프리셋의 key를 이미지 유지한 채 바꾸려면 presets[].presetId 또는 presets[].previousKey를 함께 전달. 다른 의상·특수 장면·독립 인원 변경(예: 2명 프로젝트에서 1명 단독 또는 3~6명 장면)이 필요한 프리셋은 presets[].detachCharacterDesign: true로 설정하면 캐릭터 1과 기본 동반 캐릭터 모두에서 분리되어 characters를 비우면 1명, companionId 없는 characters[]를 넣으면 2~6명으로 자유 구성 가능',
+      parameters: inlineToolSchema(agentPlanSchema),
+    },
+    {
+      name: 'rename_presets',
+      description: '기존 프리셋의 파일명 key(및 선택적으로 label)를 생성된 이미지·기록을 100% 유지한 채 변경. 키 변경 시 절대 delete_presets 후 새로 만들지 말고 이 도구를 사용하세요.',
+      parameters: inlineToolSchema(renamePresetsSchema),
+    },
+    {
+      name: 'manage_references',
+      description: '사용자가 명시적으로 요청했을 때 캐릭터 레퍼런스(참고 이미지)를 관리. 다른 캐릭터의 레퍼런스 복사(copy_from_character), 프리셋 결과 이미지 등록(add_from_preset), 스튜디오 에셋 ID로 추가(add_from_assets), 로컬 이미지 파일 추가(add_from_files), 모드·강도·충실도·같은 의상·활성화 변경(update), 제거(remove). projectIds 또는 folderId(폴더 UUID 또는 unfiled)로 여러 캐릭터에 일괄 적용 가능. 요청이 없으면 임의로 건드리지 말 것',
+      parameters: inlineToolSchema(manageReferencesSchema.extend({ folderId: mcpFolderId.optional() })),
+    },
+    {
+      name: 'lookup_prompt_tags',
+      description: '불확실한 NAI/Danbooru 태그(1~30개)의 정확한 표기·뜻·별칭 조회',
+      parameters: inlineToolSchema(tagLookupSchema),
+    },
+    {
+      name: 'read_character',
+      description: '캐릭터의 시트·외형 태그·프리셋 전체 및 완성(completed)/미생성(uncreated)/알림(hasAlert·alertKeys) 상태 조회. 사용자가 "알림 부분/미생성 부분/완성 부분 수정해 줘"라고 요청할 때 대상 프리셋을 정확히 찾는 데 사용',
+      parameters: inlineToolSchema(z.object({ projectId: z.string() }).strict()),
+    },
+    {
+      name: 'list_characters',
+      description: '캐릭터 ID·이름·폴더·설계 상태·완성/미생성/알림 프리셋 개수 및 alertPresetKeys 요약 목록 조회 (folderId 생략 시 전체, 미분류는 unfiled)',
+      parameters: inlineToolSchema(folderListSchema.extend({ folderId: mcpFolderId.optional() })),
+    },
+  ];
+  if (mode === 'chat') {
+    tools.unshift(
+      { name: 'list_folders', description: '폴더 목록과 캐릭터 수 조회', parameters: inlineToolSchema(empty) },
+      { name: 'create_folder', description: '새 폴더 만들기', parameters: inlineToolSchema(folderSchema) },
+      { name: 'move_characters', description: '지정한 캐릭터들을 폴더(또는 unfiled)로 이동', parameters: inlineToolSchema(moveProjectsSchema.extend({ folderId: mcpFolderId })) },
+      { name: 'create_character', description: '새 캐릭터 생성 (이름·시트·폴더 지정 가능. 기본은 빈 프리셋으로 생성, 기본 16개 감정이 필요하면 includeDefaultPresets: true)', parameters: inlineToolSchema(projectCreateSchema.extend({ folderId: mcpFolderId.optional() })) },
+      { name: 'get_design_brief', description: '특정 캐릭터의 시트·모델 규칙·지문·활성 프리셋·ON 모듈 목록 조회 (apply_character_plan 전 필수)', parameters: inlineToolSchema(z.object({ projectId: z.string() }).strict()) },
+      { name: 'delete_presets', description: '캐릭터의 불필요한 프리셋 삭제 (all: true로 전체 삭제 또는 presetIds 배열로 선택 삭제)', parameters: inlineToolSchema(z.object({ projectId: z.string().min(1), all: z.boolean().optional(), presetIds: z.array(z.string().min(1)).min(1).max(1000).optional() }).strict()) },
+      { name: 'set_preset_seed', description: '사용자가 요청한 경우 특정 프리셋 시드 고정/해제', parameters: inlineToolSchema(setPresetSeedSchema) },
+      { name: 'get_generation_settings', description: '현재 스튜디오 생성 설정·화풍·모델 확인', parameters: inlineToolSchema(empty) },
+      { name: 'get_queue_status', description: '생성 대기열·계정 잔량 상태 조회', parameters: inlineToolSchema(empty) },
+      { name: 'export_assets', description: '완성된 에셋 WebP ZIP 내보내기 (projectIds, presetKeys 예: ["eating","drinking"], presetIds, assetIds로 특정 프리셋만 필터링 가능)', parameters: inlineToolSchema(exportSchema) },
+    );
+  }
+  if (studio.listEnabledModules().length > 0) {
+    tools.unshift(
+      {
+        name: 'read_module',
+        description: 'ON 가이드 모듈 1개의 본문 읽기 (OFF 모듈은 차단됨)',
+        parameters: inlineToolSchema(readModuleSchema),
+      },
+      ...(mode === 'chat' ? [{
+        name: 'list_modules',
+        description: '현재 ON(활성) 상태인 가이드 모듈 목록 조회',
+        parameters: inlineToolSchema(empty),
+      }] : []),
+    );
+  }
+  if (studio.isModuleEnabled(BUILTIN_PRESET_CATALOG_MODULE_ID)) {
+    tools.push({
+      name: 'add_preset_pack',
+      description: 'ON 카탈로그의 빈 프리셋 묶음 추가. read_module에서 packId 확인 후 최신 projectId/sourceRevision 전달. 기존 슬롯·이미지 보존, 프롬프트 작성·이미지 생성 없음',
+      parameters: inlineToolSchema(addPresetPackSchema),
+    });
+  }
+  if (studio.store.settings.allowAiStyleEdit) {
+    tools.push({
+      name: 'update_style_prompts',
+      description: '사용자가 화풍/퀄리티 수정을 허용했으므로 요청 시 공통 화풍·퀄리티 수정 및 프리셋 저장',
+      parameters: inlineToolSchema(updateStylePromptsSchema),
+    });
+  }
+  if (allowQueueGeneration) {
+    tools.push({
+      name: 'queue_generation',
+      description: '사용자가 자동 생성 예약을 허용한 경우 빈 프리셋 생성 예약',
+      parameters: inlineToolSchema(batchSchema),
+    });
+    if (mode === 'chat') {
+      tools.push(
+        { name: 'pause_generation', description: '생성 대기열 일시정지', parameters: inlineToolSchema(empty) },
+        { name: 'resume_generation', description: '생성 대기열 재개', parameters: inlineToolSchema(empty) },
+      );
+    }
+  }
+  return tools;
+}
+
+export interface AgentTurnContext {
+  initialFingerprints: Map<string, string>;
+  agentMutatedFingerprints: Map<string, string>;
+}
+
+export function createAgentTurnContext(studio: Studio): AgentTurnContext {
+  const initialFingerprints = new Map<string, string>();
+  for (const proj of studio.store.list<Project>('projects')) {
+    initialFingerprints.set(proj.id, designSourceFingerprint(proj));
+  }
+  return { initialFingerprints, agentMutatedFingerprints: new Map() };
+}
+
+export async function executeAgentTool(
+  studio: Studio,
+  tool: string,
+  args: Record<string, unknown>,
+  allowQueueGeneration: boolean,
+  turnCtx?: AgentTurnContext,
+): Promise<{ ok: boolean; body: unknown }> {
+  try {
+    switch (tool) {
+      case 'list_folders':
+        return { ok: true, body: studio.listFolders() };
+      case 'create_folder':
+        return { ok: true, body: studio.createFolder(args) };
+      case 'move_characters': {
+        const parsed = moveProjectsSchema.extend({ folderId: mcpFolderId }).parse(args);
+        return { ok: true, body: studio.moveProjects(parsed) };
+      }
+      case 'create_character': {
+        const spec = projectCreateSchema.extend({ folderId: mcpFolderId.optional() }).parse(args);
+        validateAgentTags(spec.characterTags ?? '');
+        validateAgentTags(spec.negativeTags ?? '');
+        validateAgentTags(spec.characterNaturalLanguage ?? '');
+        for (const c of spec.companionCharacters ?? []) {
+          validateAgentTags(c.characterTags ?? '');
+          validateAgentTags(c.characterNaturalLanguage ?? '');
+          validateAgentTags(c.negativeTags ?? '');
+        }
+        const created = studio.createProject({ ...spec, includeDefaultPresets: spec.includeDefaultPresets ?? false });
+        const settings = studio.resolveProjectSettings(created);
+        const fp = designSourceFingerprint(created);
+        turnCtx?.agentMutatedFingerprints.set(created.id, fp);
+        return { ok: true, body: { ...created, sourceRevision: created.revision, sourceFingerprint: fp, targetModel: settings.model, promptContextFingerprint: promptContextFingerprint(settings) } };
+      }
+      case 'get_design_brief': {
+        const { projectId } = z.object({ projectId: z.string().min(1) }).strict().parse(args);
+        const proj = studio.project(projectId);
+        const settings = studio.resolveProjectSettings(proj);
+        const st = studio.resolveProjectStyle(proj);
+        const assetIds = studio.store.listAssetIds();
+        const unseenAssetIds = studio.store.unseenAssetIdSet(assetIds);
+        const presetStatusSummary = studio.store.presetStatusSummary(proj, assetIds, unseenAssetIds);
+        const brief = buildDesignBrief(proj, settings, studio.store.list<GuideModule>('modules'), st ? { id: st.id, name: st.name } : null, studio.folderSiblings(proj), { assetIds, unseenAssetIds });
+        turnCtx?.agentMutatedFingerprints.set(proj.id, brief.sourceFingerprint);
+        return {
+          ok: true,
+          body: {
+            projectId: brief.projectId,
+            name: brief.name,
+            exportName: brief.exportName,
+            sourceRevision: brief.sourceRevision,
+            sourceFingerprint: brief.sourceFingerprint,
+            targetModel: brief.targetModel,
+            promptContextFingerprint: brief.promptContextFingerprint,
+            appliedStylePreset: brief.appliedStylePreset,
+            background: settings.background,
+            width: settings.width,
+            height: settings.height,
+            allowAnlas: settings.allowAnlas,
+            allowAiCharacterPosition: Boolean(settings.allowAiCharacterPosition),
+            preventDuplicateFolderPresetPoses: resolveFolderPoseGuardMode(settings) !== 'off',
+            folderPoseGuardMode: resolveFolderPoseGuardMode(settings),
+            ...(brief.siblingPresetPoses ? { siblingPresetPoses: brief.siblingPresetPoses } : {}),
+            presetStatusSummary,
+            sheet: brief.sheet,
+            existingCharacterTags: brief.existingCharacterTags,
+            existingCharacterNaturalLanguage: brief.existingCharacterNaturalLanguage,
+            existingNegativeTags: brief.existingNegativeTags,
+            existingCompanionCharacters: brief.existingCompanionCharacters,
+            existingDesign: brief.existingDesign,
+            requiredPresets: brief.requiredPresets.map(p => ({
+              id: p.id,
+              key: p.key,
+              label: p.label,
+              existingBasePrompt: p.existingBasePrompt,
+              existingPrompt: p.existingPrompt,
+              existingFraming: p.existingFraming,
+              existingBackground: p.existingBackground,
+              detachCharacterDesign: p.detachCharacterDesign,
+              characterPosition: p.characterPosition,
+              useCharacterCoords: p.useCharacterCoords,
+              existingCharacters: p.existingCharacters,
+              hasImage: p.hasImage,
+              assetStatus: p.assetStatus,
+              hasAlert: p.hasAlert,
+            })),
+            availableModules: brief.availableModules,
+          },
+        };
+      }
+      case 'delete_presets': {
+        const parsed = z.object({ projectId: z.string().min(1), all: z.boolean().optional(), presetIds: z.array(z.string().min(1)).min(1).max(1000).optional() }).strict().parse(args);
+        const res = studio.deletePresets(parsed.projectId, { all: parsed.all, presetIds: parsed.presetIds });
+        const latest = studio.project(parsed.projectId);
+        const fp = designSourceFingerprint(latest);
+        turnCtx?.agentMutatedFingerprints.set(latest.id, fp);
+        return { ok: true, body: { ...res, sourceRevision: latest.revision, sourceFingerprint: fp } };
+      }
+      case 'rename_presets': {
+        const res = studio.renamePresets(args);
+        const fp = designSourceFingerprint(res.project);
+        turnCtx?.agentMutatedFingerprints.set(res.project.id, fp);
+        return { ok: true, body: { ok: true, projectId: res.project.id, renamed: res.renamed, sourceRevision: res.project.revision, sourceFingerprint: fp } };
+      }
+      case 'manage_references': {
+        const parsed = manageReferencesSchema.extend({ folderId: mcpFolderId.optional() }).parse(args);
+        const res = await studio.manageReferences(parsed);
+        for (const t of res.targets) {
+          if (t.skipped) continue;
+          try {
+            const latest = studio.project(t.projectId);
+            turnCtx?.agentMutatedFingerprints.set(latest.id, designSourceFingerprint(latest));
+          } catch { /* ignore */ }
+        }
+        return { ok: true, body: res };
+      }
+      case 'set_preset_seed': {
+        const parsed = setPresetSeedSchema.parse(args);
+        const preset = studio.setPresetSeed(parsed);
+        const latest = studio.project(parsed.projectId);
+        const fp = designSourceFingerprint(latest);
+        turnCtx?.agentMutatedFingerprints.set(latest.id, fp);
+        return { ok: true, body: { preset, sourceRevision: latest.revision, sourceFingerprint: fp } };
+      }
+      case 'list_modules':
+        return { ok: true, body: { modules: studio.listEnabledModules() } };
+      case 'read_module':
+        return { ok: true, body: studio.readEnabledModule(args) };
+      case 'add_preset_pack': {
+        const result = studio.addPresetPack(args);
+        turnCtx?.agentMutatedFingerprints.set(result.projectId, result.sourceFingerprint);
+        return { ok: true, body: result };
+      }
+      case 'lookup_prompt_tags':
+        return { ok: true, body: await lookupPromptTags(tagLookupSchema.parse(args), fetch, studio.tagLookupOptions()) };
+      case 'apply_character_plan': {
+        let candidateArgs: Record<string, unknown> = args;
+        if (turnCtx && typeof args.projectId === 'string' && args.projectId.trim()) {
+          try {
+            const live = studio.project(args.projectId.trim());
+            const liveFp = designSourceFingerprint(live);
+            const expectedFp = turnCtx.agentMutatedFingerprints.get(live.id) ?? turnCtx.initialFingerprints.get(live.id);
+            const externallyModified = expectedFp !== undefined && expectedFp !== liveFp;
+            if (!externallyModified) {
+              const liveSettings = studio.resolveProjectSettings(live);
+              candidateArgs = {
+                ...args,
+                sourceRevision: live.revision,
+                sourceFingerprint: liveFp,
+                targetModel: liveSettings.model,
+                promptContextFingerprint: promptContextFingerprint(liveSettings),
+              };
+            }
+          } catch { /* let agentPlanSchema / studio.project report 404 normally */ }
+        }
+        const plan = agentPlanSchema.parse(candidateArgs);
+        const saved = studio.saveAgentPlan(plan);
+        const savedFp = designSourceFingerprint(saved);
+        turnCtx?.agentMutatedFingerprints.set(saved.id, savedFp);
+        return { ok: true, body: { ok: true, projectId: saved.id, revision: saved.revision, sourceRevision: saved.revision, sourceFingerprint: savedFp, presetCount: saved.presets.length, promptReview: inspectPromptPlan(plan, studio.resolveProjectSettings(saved)) } };
+      }
+      case 'read_character': {
+        const { projectId } = z.object({ projectId: z.string().min(1) }).strict().parse(args);
+        const p = studio.project(projectId);
+        const settings = studio.resolveProjectSettings(p);
+        const fp = designSourceFingerprint(p);
+        const assetIds = studio.store.listAssetIds();
+        const unseenIds = studio.store.unseenAssetIdSet(assetIds);
+        const presetStatusSummary = studio.store.presetStatusSummary(p, assetIds, unseenIds);
+        turnCtx?.agentMutatedFingerprints.set(p.id, fp);
+        return {
+          ok: true,
+          body: {
+            id: p.id,
+            name: p.name,
+            folderId: p.folderId ?? null,
+            sourceRevision: p.revision,
+            sourceFingerprint: fp,
+            targetModel: settings.model,
+            promptContextFingerprint: promptContextFingerprint(settings),
+            presetStatusSummary,
+            sheet: p.sheet,
+            characterTags: p.characterTags,
+            characterNaturalLanguage: p.characterNaturalLanguage,
+            negativeTags: p.negativeTags,
+            companionCharacters: p.companionCharacters ?? [],
+            design: p.design,
+            references: p.references.map(r => {
+              const asset = studio.store.get<Asset>('assets', r.assetId);
+              return {
+                assetId: r.assetId,
+                enabled: r.enabled,
+                mode: r.mode,
+                strength: r.strength,
+                fidelity: r.fidelity,
+                preferSameOutfit: Boolean(r.preferSameOutfit),
+                filename: asset?.filename ?? null,
+                width: asset?.width ?? null,
+                height: asset?.height ?? null,
+              };
+            }),
+            presets: p.presets.map(s => {
+              const completed = Boolean(s.resultAssetId && assetIds.has(s.resultAssetId));
+              return { id: s.id, key: s.key, label: s.label, enabled: s.enabled, detachCharacterDesign: Boolean(s.detachCharacterDesign), basePrompt: s.basePrompt ?? '', characterPosition: s.characterPosition ?? null, useCharacterCoords: s.useCharacterCoords ?? null, characters: s.characters ?? [], hasImage: completed, assetStatus: completed ? ('completed' as const) : ('uncreated' as const), hasAlert: Boolean(completed && s.resultAssetId && unseenIds.has(s.resultAssetId)), resultAssetId: s.resultAssetId ?? null, framing: s.framing ?? '', background: s.background ?? '', prompt: s.prompt };
+            }),
+          },
+        };
+      }
+      case 'list_characters': {
+        const input = folderListSchema.extend({ folderId: mcpFolderId.optional() }).parse(args ?? {});
+        const matching = studio.store.list<Project>('projects').filter(p => input.folderId === undefined || (p.folderId ?? null) === input.folderId);
+        const offset = input.offset ?? 0;
+        const sliced = matching.slice(offset, input.limit === undefined ? undefined : offset + input.limit);
+        const assetIds = studio.store.listAssetIds();
+        const unseenIds = studio.store.unseenAssetIdSet(assetIds);
+        return {
+          ok: true,
+          body: sliced.map(p => {
+            const summary = studio.store.presetStatusSummary(p, assetIds, unseenIds);
+            return {
+              id: p.id,
+              name: p.name,
+              folderId: p.folderId ?? null,
+              presetCount: p.presets.length,
+              imageCount: summary.completed,
+              completedPresetCount: summary.completed,
+              uncreatedPresetCount: summary.uncreated,
+              alertPresetCount: summary.alert,
+              ...(summary.alertKeys.length ? { alertPresetKeys: summary.alertKeys } : {}),
+              referenceCount: p.references.length,
+              activeReferenceCount: p.references.filter(r => r.enabled).length,
+            };
+          }),
+        };
+      }
+      case 'get_generation_settings':
+        return { ok: true, body: studio.store.settings };
+      case 'get_queue_status':
+        return { ok: true, body: { paused: studio.store.paused, jobs: studio.store.list<Job>('jobs').slice(-30).map(j => ({ id: j.id, projectName: j.projectName, presetLabel: j.presetLabel, status: j.status, error: j.error })) } };
+      case 'update_style_prompts':
+        return { ok: true, body: studio.updateStylePromptsByAgent(args) };
+      case 'queue_generation':
+        if (!allowQueueGeneration) throw new StudioError('사용자가 자동 생성 예약을 허용하지 않았습니다.', 403);
+        return { ok: true, body: studio.enqueueAgent(batchSchema.parse(args)) };
+      case 'pause_generation':
+        if (!allowQueueGeneration) throw new StudioError('사용자가 자동 생성 제어를 허용하지 않았습니다.', 403);
+        return { ok: true, body: studio.pause() };
+      case 'resume_generation':
+        if (!allowQueueGeneration) throw new StudioError('사용자가 자동 생성 제어를 허용하지 않았습니다.', 403);
+        return { ok: true, body: studio.resume() };
+      case 'export_assets':
+        return { ok: true, body: await studio.export(exportSchema.parse(args)) };
+      default:
+        throw new StudioError(`내장 에이전트에서 허용되지 않는 도구입니다: ${tool}`, 403);
+    }
+  } catch (error) {
+    return { ok: false, body: { error: error instanceof Error ? error.message : '도구 실행 실패' } };
+  }
+}

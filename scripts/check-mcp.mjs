@@ -67,11 +67,11 @@ try {
 
   const toolList = await client.listTools({}, { timeout: 10000 });
   const expected = [
-    'list_characters', 'read_character', 'create_character', 'apply_character_plan', 'set_preset_seed', 'update_style_prompts',
-    'list_modules', 'read_module', 'run_studio_agent',
+    'list_characters', 'read_character', 'create_character', 'apply_character_plan', 'rename_presets', 'manage_references', 'delete_presets', 'set_preset_seed', 'update_style_prompts',
+    'list_modules', 'read_module', 'run_studio_agent', 'add_preset_pack',
     'get_generation_settings', 'queue_generation', 'get_queue_status', 'pause_generation',
     'resume_generation', 'export_assets', 'import_character_files', 'get_design_brief', 'lookup_prompt_tags',
-    'get_asset_for_edit', 'import_edited_asset',
+    'import_preset_image',
     'list_folders', 'create_folder', 'move_characters',
   ];
   assert.deepEqual(toolList.tools.map(tool => tool.name).sort(), expected.sort());
@@ -91,7 +91,7 @@ try {
   assert.deepEqual((await success('get_generation_settings')).settings, locked);
 
   const project = await success('create_character', {
-    name: 'MCP 임시 캐릭터', exportName: 'MCP Sample', sheet: '분홍 머리와 고양이 귀. 밝고 호기심이 많은 캐릭터.', folderId: folder.id,
+    name: 'MCP 임시 캐릭터', exportName: 'MCP Sample', sheet: '분홍 머리와 고양이 귀. 밝고 호기심이 많은 캐릭터.', folderId: folder.id, includeDefaultPresets: true,
   });
   assert.equal(project.presets.length, 16);
   assert.equal(project.folderId, folder.id);
@@ -129,12 +129,15 @@ try {
     // Deliberately repeated protocol fixture, not evidence of creative quality.
     presets:project.presets.map(preset=>({key:preset.key,label:preset.label,prompt:'smile, looking at viewer',interpretation:`${preset.label} 표현을 저장하는 테스트용 설명.`})),
   };
-  await rejected('apply_character_plan',{...plan,presets:plan.presets.slice(0,1)});
+  await rejected('apply_character_plan',{...plan,design:undefined});
   assert.equal(studio.project(project.id).characterTags,'');
   const planned = await success('apply_character_plan', plan);
-  assert.match(planned.characterTags,/pink hair, short hair, bob cut/);
-  assert.match(planned.characterTags,/black jacket, white shirt/);
-  assert.equal(planned.presets.find(preset => preset.key === 'happy').prompt, 'smile, looking at viewer');
+  assert.equal(planned.ok, true);
+  assert.equal(planned.presetCount, 16);
+  const storedAfterPlan = studio.project(project.id);
+  assert.match(storedAfterPlan.characterTags,/pink hair, short hair, bob cut/);
+  assert.match(storedAfterPlan.characterTags,/black jacket, white shirt/);
+  assert.equal(storedAfterPlan.presets.find(preset => preset.key === 'happy').prompt, 'smile, looking at viewer');
 
   const beforeInvalid = studio.project(project.id);
   const currentPlan={...plan,sourceRevision:beforeInvalid.revision,sourceFingerprint:designSourceFingerprint(beforeInvalid)};
@@ -181,37 +184,22 @@ try {
   assert.equal(generationCalls, 0);
   assert.equal(subscriptionCalls, 0);
 
-  // The bridge must return image content, not just an asset URL that a model cannot inspect.
+  // Host-generated image import into preset via import_preset_image
   const originalImage = await sharp({ create: { width: 12, height: 16, channels: 4, background: '#ff9dc8' } }).png().toBuffer();
-  const repairedImage = await sharp({ create: { width: 12, height: 16, channels: 4, background: '#704455' } }).png().toBuffer();
-  const source = await studio.saveAsset(project.id, happy.id, originalImage, 'imported', 'original.png');
-  const inspection = await call('get_asset_for_edit', { assetId: source.id });
-  assert.notEqual(inspection.isError, true);
-  const preview = inspection.content.find(item => item.type === 'image');
-  assert.ok(preview, 'get_asset_for_edit must expose an MCP image content block');
-  assert.equal(preview.mimeType, 'image/webp');
-  assert.equal((await sharp(Buffer.from(preview.data, 'base64')).metadata()).width, 12);
-  const editContext = JSON.parse(inspection.content.find(item => item.type === 'text').text);
-  assert.equal(editContext.assetId, source.id);
-  assert.equal(editContext.preview, undefined, 'do not duplicate image bytes inside text context');
-  assert.deepEqual(await readFile(editContext.sourcePath), originalImage);
-  assert.deepEqual(editContext.lockedSettings, locked);
-  const repairedPath = path.join(temp, 'codex-repaired.png');
-  await writeFile(repairedPath, repairedImage);
-  const repair = await success('import_edited_asset', { sourceAssetId: source.id, contextToken: editContext.contextToken, imagePath: repairedPath, summary: 'Protocol fixture edit, not AI quality evidence.' });
-  assert.equal(repair.adopted, true);
-  assert.equal(repair.asset.kind, 'edited');
-  assert.equal(studio.project(project.id).presets.find(preset => preset.id === happy.id).resultAssetId, repair.asset.id);
-  assert.deepEqual(await readFile(studio.assetPath(source.id)), originalImage);
-  assert.deepEqual(await readFile(studio.assetPath(repair.asset.id)), repairedImage);
-  await rejected('import_edited_asset', { sourceAssetId: source.id, contextToken: editContext.contextToken, imagePath: 'relative.png', summary: 'invalid path' });
+  const importedPath = path.join(temp, 'host-generated.png');
+  await writeFile(importedPath, originalImage);
+  const presetImport = await success('import_preset_image', { projectId: project.id, presetId: happy.id, imagePath: importedPath, summary: 'Protocol fixture import, not AI quality evidence.' });
+  assert.equal(presetImport.selected, true);
+  assert.equal(studio.project(project.id).presets.find(preset => preset.id === happy.id).resultAssetId, presetImport.asset.id);
+  assert.deepEqual(await readFile(studio.assetPath(presetImport.asset.id)), originalImage);
+  await rejected('import_preset_image', { projectId: project.id, presetId: happy.id, imagePath: 'relative.png' });
   assert.deepEqual(store.settings, locked);
   assert.equal(generationCalls, 0); assert.equal(subscriptionCalls, 0);
 
   await client.close();
   client = undefined;
   assert.equal((await fetch(`${base}/api/health`, { signal: AbortSignal.timeout(3000) })).status, 200, 'closing MCP leaves the independent local server alive');
-  console.log('MCP smoke check passed: 22 tools, real STDIO, folder creation/filtering/moves/import scope, model-specific design brief, full-plan requirement, protected settings, image edit handoff and preserved originals, imports, queue, disconnect; 0 provider calls. Creative quality requires human assessment.');
+  console.log('MCP smoke check passed: 26 tools, real STDIO, folder creation/filtering/moves/import scope, model-specific design brief, full-plan requirement, protected settings, preset image import, imports, queue, disconnect; 0 provider calls. Creative quality requires human assessment.');
 } finally {
   await client?.close().catch(() => {});
   await transport?.close().catch(() => {});

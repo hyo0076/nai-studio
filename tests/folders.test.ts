@@ -11,7 +11,6 @@ import { createApp, runAutomation } from '../src/server/index.js';
 import { Store } from '../src/server/store.js';
 import { Studio } from '../src/server/studio.js';
 import { designSourceFingerprint } from '../src/server/design.js';
-import { getAssetForEdit } from '../src/server/codex-repair.js';
 import type { Project, ProjectFolder } from '../src/shared/types.js';
 
 const token = 'isolated-folder-test-token';
@@ -79,7 +78,6 @@ test('folder move validates the entire selection atomically and preserves charac
   assert.equal(f.studio.enqueue({ projectIds: [first.id], presetIds: [first.presets[0]!.id] }).queued, 1);
   const image = await f.studio.saveAsset(first.id, first.presets[1]!.id, pixels, 'imported', 'original.png');
   const before = f.store.state(), fingerprint = designSourceFingerprint(f.studio.project(first.id));
-  const editBefore = await getAssetForEdit(f.studio, { assetId: image.id });
   assert.throws(() => f.studio.moveProjects({ projectIds: [first.id, randomUUID()], folderId: b.id }));
   assert.deepEqual(f.store.state().projects, before.projects, 'missing later ID must not move the valid first item');
   assert.throws(() => f.studio.moveProjects({ projectIds: [first.id], folderId: randomUUID() }));
@@ -92,7 +90,6 @@ test('folder move validates the entire selection atomically and preserves charac
   assert.deepEqual(f.store.state().assets, before.assets);
   assert.deepEqual(f.store.settings, before.settings);
   assert.equal(designSourceFingerprint(f.studio.project(first.id)), fingerprint);
-  assert.equal((await getAssetForEdit(f.studio, { assetId: image.id })).contextToken, editBefore.contextToken);
   assert.deepEqual(await readFile(f.studio.assetPath(image.id)), pixels);
 });
 

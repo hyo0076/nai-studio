@@ -67,7 +67,7 @@ export interface CopilotTurnOptions {
 
 export interface CopilotTurnResult {
   text: string;
-  usage: { inputTokens: number; outputTokens: number; totalTokens: number };
+  usage: { inputTokens: number; outputTokens: number; totalTokens: number; cachedTokens?: number; cacheCreationTokens?: number };
   finishReason?: string;
 }
 
@@ -470,7 +470,7 @@ export class CopilotRuntimeManager {
       throw new Error(formatCopilotError(err, trimmedToken));
     }
 
-    const usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+    const usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0, cachedTokens: 0, cacheCreationTokens: 0 };
     let streamedChars = 0;
     let reasoningChars = 0;
     let lastProgressAt = 0;
@@ -502,9 +502,13 @@ export class CopilotRuntimeManager {
       } else if (event.type === 'assistant.usage') {
         const inp = Number(event.data.inputTokens ?? 0);
         const out = Number(event.data.outputTokens ?? 0);
+        const cacheRead = Number(event.data.cacheReadTokens ?? 0);
+        const cacheWrite = Number(event.data.cacheWriteTokens ?? 0);
         usage.inputTokens += inp;
         usage.outputTokens += out;
         usage.totalTokens += inp + out;
+        usage.cachedTokens += cacheRead;
+        usage.cacheCreationTokens += cacheWrite;
         if (event.data.finishReason) finishReason = event.data.finishReason;
       } else if (event.type === 'session.error') {
         sessionError = event.data.message || event.data.errorType || 'GitHub Copilot 오류';

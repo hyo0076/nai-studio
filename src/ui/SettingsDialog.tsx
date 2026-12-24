@@ -451,6 +451,23 @@ function StoragePanel({ refresh }: { refresh: () => Promise<void> }) {
           )}
         </div>
 
+        {summary.snapshots && (
+          <div className="account-row">
+            <div className="account-heading">
+              <div><strong>롤백 스냅샷 (DB 용량)</strong><span className="tag">{summary.snapshots.count.toLocaleString()}개</span></div>
+              <span className="llm-model-badge">{formatBytes(summary.snapshots.bytes)}</span>
+            </div>
+            <p className="field-hint">캐릭터별 최근 5개(+ 최신 AI 설계 전 1개)와 유효한 캐릭터의 스냅샷만 남기고 오래된 스냅샷을 정리해 SQLite DB 용량을 줄여요.</p>
+            {renderConfirmButton(
+              'snapshots',
+              '오래된 롤백 스냅샷 정리',
+              '정말 오래된 스냅샷 정리 + DB 최적화 (최근 5개 유지)',
+              ['snapshots', 'vacuum'],
+              summary.snapshots.count === 0,
+            )}
+          </div>
+        )}
+
         <div className="account-row">
           <div className="account-heading">
             <div><strong>잔여 에셋 · 백업 (찌꺼기 정리 + DB 최적화)</strong><span className="tag">{residualCount.toLocaleString()}개</span></div>

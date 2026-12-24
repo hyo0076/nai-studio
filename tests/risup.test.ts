@@ -138,7 +138,7 @@ test('RisuAI preset HTTP import, variable toggle update, preview, and injection 
     // Order: [0]=studio system, [1]=risu system(SERIOUS_MODE), [2]=risu assistant(ASSISTANT_PRE_BLOCK), [3]=user('안녕'), [4]=risu afterChat user(STRICT_POST_CHAT)
     assert.ok(msgs.some(m => m.role === 'system' && m.content.includes('SERIOUS_MODE')));
     assert.ok(msgs.some(m => m.role === 'assistant' && m.content.includes('ASSISTANT_PRE_BLOCK')));
-    const userIdx = msgs.findIndex(m => m.role === 'user' && m.content === '안녕');
+    const userIdx = msgs.findIndex(m => m.role === 'user' && m.content.startsWith('안녕'));
     const postIdx = msgs.findIndex(m => m.role === 'user' && m.content.includes('STRICT_POST_CHAT'));
     assert.ok(userIdx > 0 && postIdx > userIdx, 'afterChat block must appear after conversation user message');
     assert.equal(capturedBody.top_p, 0.95);

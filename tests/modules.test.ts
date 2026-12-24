@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { Store } from '../src/server/store.js';
+import { BUILTIN_MODULE_VERSION, Store } from '../src/server/store.js';
 import { buildDesignBrief, BUILTIN_WORKFLOW_MODULE_ID, DEFAULT_GUIDE_MODULES, DESIGN_WORKFLOW } from '../src/server/design-workflow.js';
 import { Studio } from '../src/server/studio.js';
 import { isNewerVersion, normalizeGithubRepo } from '../src/server/updater.js';
@@ -394,6 +394,69 @@ test('per-character and per-folder style presets respect overwrite flag, and rol
     studio.rollbackProject(p1.id, { snapshotId: preDelSnap.id });
     assert.equal(studio.project(p1.id).presets.length, p1BeforeDel.presets.length - 2);
 
+    store.close();
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('Store auto-upgrades unmodified legacy built-in workflow module while preserving user-edited content', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-mod-sync-'));
+  const key = randomBytes(32);
+  try {
+    // 1. Seed a realistic legacy v1 unmodified built-in module (no builtinVersion / userEdited)
+    let store = new Store(dir, key);
+    const wf = store.get<GuideModule>('modules', BUILTIN_WORKFLOW_MODULE_ID)!;
+    store.put<GuideModule>('modules', {
+      id: wf.id,
+      name: wf.name,
+      description: wf.description,
+      content: 'For character design requests, design a coherent character, old v1 workflow text without multi-character guidance.\nA schema pass proves neither correct tag meaning nor creative quality.',
+      enabled: true,
+      builtin: true,
+      createdAt: wf.createdAt,
+      updatedAt: wf.updatedAt,
+    });
+    store.close();
+
+    // Reopening Store must auto-upgrade the unmodified built-in module to current DESIGN_WORKFLOW
+    store = new Store(dir, key);
+    const upgraded = store.get<GuideModule>('modules', BUILTIN_WORKFLOW_MODULE_ID)!;
+    assert.equal(upgraded.content, DESIGN_WORKFLOW);
+    assert.equal(upgraded.builtinVersion, BUILTIN_MODULE_VERSION);
+    assert.equal(upgraded.userEdited, false);
+
+    // 2. Legacy custom-edited v1 module (no userEdited flag, but custom content) must be preserved
+    store.put<GuideModule>('modules', {
+      id: wf.id,
+      name: wf.name,
+      description: wf.description,
+      content: 'USER_LEGACY_V1_CUSTOM_WORKFLOW',
+      enabled: true,
+      builtin: true,
+      createdAt: wf.createdAt,
+      updatedAt: wf.updatedAt,
+    });
+    store.close();
+
+    store = new Store(dir, key);
+    const legacyCustom = store.get<GuideModule>('modules', BUILTIN_WORKFLOW_MODULE_ID)!;
+    assert.equal(legacyCustom.content, 'USER_LEGACY_V1_CUSTOM_WORKFLOW');
+    assert.equal(legacyCustom.userEdited, true);
+
+    // 3. Explicit userEdited built-in module must NEVER be overwritten on subsequent startups
+    store.put<GuideModule>('modules', {
+      ...legacyCustom,
+      content: 'USER_CUSTOM_WORKFLOW_OVERRIDE',
+      userEdited: true,
+      builtinVersion: 1,
+    });
+    store.close();
+
+    store = new Store(dir, key);
+    const preserved = store.get<GuideModule>('modules', BUILTIN_WORKFLOW_MODULE_ID)!;
+    assert.equal(preserved.content, 'USER_CUSTOM_WORKFLOW_OVERRIDE');
+    assert.equal(preserved.userEdited, true);
     store.close();
   } finally {
     try { rmSync(dir, { recursive: true, force: true }); } catch {}

@@ -25,7 +25,8 @@ export function useDesignState(project?: Project, model?: Model) {
 }
 
 export function isOutdatedAsset(asset: Asset | undefined, project: Project, preset: Preset) {
-  if (!asset?.generation) return !!asset?.stale;
+  if (!asset) return false;
+  if (!asset.generation) return Boolean(asset.stale || asset.designOutdated);
   const detached = Boolean(preset.detachCharacterDesign);
   return !!asset.stale || (!detached && !!project.characterTags.trim() && !asset.generation.prompt.includes(project.characterTags))
     || (!!preset.prompt.trim() && !asset.generation.prompt.includes(preset.prompt))
@@ -40,8 +41,8 @@ export function DesignRequestButton({ project, variant = 'default' }: { project:
     if (!brief.request) throw new Error('디자인 요청을 불러오지 못했어요.');
     try { await navigator.clipboard.writeText(brief.request); setCopied(true); setTimeout(() => setCopied(false), 3500); }
     catch { setFallback(brief.request); }
-  })}>{copied ? <Check size={16} /> : <Copy size={16} />}{copied ? '복사됨 · Codex에 붙여넣기' : '디자인 요청 복사'}</Button><ErrorNotice message={task.error} />
-    {fallback && <Dialog title="Codex에 디자인 요청하기" subtitle="요청문을 복사해 연결된 Codex 채팅에 붙여 넣으세요." onClose={() => setFallback(null)}><div className="stack"><textarea className="design-request-text" readOnly rows={12} value={fallback} aria-label="디자인 요청문" onFocus={event => event.target.select()} /><CopyButton value={fallback} /></div></Dialog>}
+  })}>{copied ? <Check size={16} /> : <Copy size={16} />}{copied ? '복사됨 · AI 채팅에 붙여넣기' : '디자인 요청 복사'}</Button><ErrorNotice message={task.error} />
+    {fallback && <Dialog title="AI에게 디자인 요청하기" subtitle="요청문을 복사해 연결된 MCP AI 채팅에 붙여 넣으세요." onClose={() => setFallback(null)}><div className="stack"><textarea className="design-request-text" readOnly rows={12} value={fallback} aria-label="디자인 요청문" onFocus={event => event.target.select()} /><CopyButton value={fallback} /></div></Dialog>}
   </div>;
 }
 
@@ -49,10 +50,10 @@ export function CharacterDesignPanel({ project, model }: { project: Project; mod
   const status = useDesignState(project, model), design = project.design;
   const described = project.presets.filter(preset => preset.enabled && preset.prompt.trim() && preset.interpretation?.trim()).length;
   const enabled = project.presets.filter(preset => preset.enabled).length;
-  if (!design) return <div className="stack design-panel"><div className="design-empty"><FilePenLine size={26} /><h2>캐릭터 디자인 미작성</h2><p>시트의 성격과 인상을 해석해 외형·의상·식별 디테일을 정하고, 각 감정에서 드러나는 행동까지 설계해요.</p></div><DesignRequestButton project={project} variant="primary" /><p className="field-hint">복사한 요청을 MCP로 연결된 Codex 채팅에 붙여 넣으세요. 짧은 시트도 구체적인 디자인으로 확장하도록 요청해요. 이 버튼 자체가 AI 분석이나 생성을 시작하지는 않아요.</p>{!!project.characterTags && <p className="design-notice">외형 태그는 있지만, 시트 해석과 캐릭터 디자인 기록은 아직 없어요. 기존 이미지와 수동 태그는 유지돼요.</p>}</div>;
+  if (!design) return <div className="stack design-panel"><div className="design-empty"><FilePenLine size={26} /><h2>캐릭터 디자인 미작성</h2><p>시트의 성격과 인상을 해석해 외형·의상·식별 디테일을 정하고, 각 감정에서 드러나는 행동까지 설계해요.</p></div><DesignRequestButton project={project} variant="primary" /><p className="field-hint">복사한 요청을 내장 AI 에이전트나 연결된 MCP AI 채팅에 붙여 넣으세요. 짧은 시트도 구체적인 디자인으로 확장하도록 요청해요. 이 버튼 자체가 AI 분석이나 생성을 시작하지는 않아요.</p>{!!project.characterTags && <p className="design-notice">외형 태그는 있지만, 시트 해석과 캐릭터 디자인 기록은 아직 없어요. 기존 이미지와 수동 태그는 유지돼요.</p>}</div>;
   const identityLabels = { body: '체형과 실루엣', face: '얼굴', hair: '머리', eyes: '눈매·눈동자·눈 크기', skin: '피부와 특징', outfit: '의상', accessories: '소품과 장신구' } as const;
   return <div className="stack design-panel"><div><span className={`design-state ${status === 'outdated' ? 'needs-design' : ''}`}>{status === 'outdated' ? '모델별 프롬프트 갱신 필요' : status === 'checking' ? '시트와 감정 설계 확인 중' : '디자인 기록 있음'}</span><h2>캐릭터 디자인</h2><p className="design-concept">{design.concept}</p></div>{status === 'outdated' && <p className="design-notice">현재 모델과 설계 모델이 다르거나, 이전 작성 방식의 설계 또는 미완성 프롬프트예요. 요청문을 복사해 현재 시트와 감정 목록에 맞춰 디자인을 갱신하세요.</p>}
-    <DesignRequestButton project={project} /><p className="field-hint">Codex는 아래 디자인과 감정 프롬프트를 함께 작성해요. 그림체·품질·구도는 사용자의 설정을 유지해요.</p>
+    <DesignRequestButton project={project} /><p className="field-hint">AI는 아래 디자인과 감정 프롬프트를 함께 작성해요. 그림체·품질·구도는 사용자의 설정을 유지해요.</p>
     <section className="design-section"><h3>시트에서 확인한 정보</h3><ul>{design.sourceFacts.map((fact, index) => <li key={index}>{fact}</li>)}</ul></section>
     <section className="design-section"><h3>구체화한 디테일</h3>{design.inferences.length ? <dl>{design.inferences.map((item, index) => <div key={index}><dt>{item.decision}</dt><dd>{item.reason}</dd></div>)}</dl> : <p className="field-hint">추론으로 추가한 디테일이 없어요.</p>}</section>
     <section className="design-section"><h3>모든 감정에 유지할 외형</h3><p className="field-hint">눈은 가장 중요한 식별 특징이에요. 눈매·크기·눈동자의 고정된 디자인을 유지하고, 시선과 눈을 뜨는 정도는 감정에 맞게 달라져요.</p><div className="design-identity">{(Object.keys(identityLabels) as Array<keyof typeof identityLabels>).map(key => <details key={key} open><summary>{identityLabels[key]}</summary><p>{design.identity[key].description}</p>{design.identity[key].tags && <pre>{design.identity[key].tags}</pre>}</details>)}</div></section>

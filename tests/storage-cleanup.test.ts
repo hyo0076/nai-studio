@@ -63,6 +63,20 @@ test('Storage inspection and cleanup removes history, exports, orphans, and back
     mkdirSync(backupsDir, { recursive: true });
     writeFileSync(path.join(backupsDir, 'backup-old.sqlite'), Buffer.alloc(6144, 5));
 
+    // Create 9 rollback snapshots (including 1 older ai-plan) so trimming keeps recent 5 + latest ai-plan
+    studio.store.addSnapshot({
+      id: 'snap-ai-oldest',
+      projectId: proj.id,
+      folderId: proj.folderId ?? null,
+      source: 'ai-plan',
+      label: 'AI 직전 스냅샷',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      project: structuredClone(studio.project(proj.id)),
+    });
+    for (let i = 0; i < 8; i++) {
+      studio.createProjectCheckpoint(proj.id, { label: `체크포인트 ${i}` });
+    }
+
     // 1. Inspect summary
     const summaryRes = await fetch(`${baseUrl}/api/storage/summary`);
     assert.equal(summaryRes.status, 200);
@@ -73,18 +87,23 @@ test('Storage inspection and cleanup removes history, exports, orphans, and back
     assert.equal(summary.exportsCache.count, 1);
     assert.equal(summary.orphanAssets.count, 2); // 1 DB orphan + 1 disk orphan
     assert.equal(summary.backups.count, 1);
+    assert.ok((summary.snapshots?.count ?? 0) >= 3);
 
-    // 2. Clean exports + orphans + backups + vacuum (history still untouched!)
+    // 2. Clean exports + orphans + backups + snapshots + vacuum (history still untouched!)
     const safeRes = await fetch(`${baseUrl}/api/storage/cleanup`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-studio-csrf': csrfToken },
-      body: JSON.stringify({ targets: ['exports', 'orphans', 'backups', 'vacuum'] }),
+      body: JSON.stringify({ targets: ['exports', 'orphans', 'backups', 'snapshots', 'vacuum'] }),
     });
     assert.equal(safeRes.status, 200);
     const safeResult = await safeRes.json() as StorageCleanupResult;
     assert.equal(safeResult.summary.exportsCache.count, 0);
     assert.equal(safeResult.summary.orphanAssets.count, 0);
     assert.equal(safeResult.summary.backups.count, 0);
+    assert.equal(safeResult.summary.snapshots?.count, 0);
+    const remainingSnaps = studio.listProjectSnapshots(proj.id);
+    assert.equal(remainingSnaps.length, 6); // 5 newest + 1 latest ai-plan preserved!
+    assert.ok(remainingSnaps.some(s => s.source === 'ai-plan'));
     assert.equal(safeResult.summary.historyAssets.count, 1); // preserved!
     assert.equal(safeResult.summary.selectedAssets.count, 1);
     assert.equal(safeResult.summary.referenceAssets.count, 1);

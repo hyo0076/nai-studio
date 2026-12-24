@@ -185,8 +185,10 @@ test('HTTP MCP speaks the RisuAI JSON handshake without a protocol header and ad
   assert.equal(initialized.status, 202);
   const list = await f.rpc('tools/list');
   const names = list.result?.tools.map((tool: { name: string }) => tool.name) as string[];
-  assert.equal(names.length, 28);
-  for (const name of ['list_folders', 'get_design_brief', 'apply_character_plan', 'rename_presets', 'manage_references', 'import_preset_image', 'queue_generation', 'export_assets', 'get_asset_for_edit']) assert.ok(names.includes(name), name);
+  assert.equal(names.length, 26);
+  for (const name of ['list_folders', 'get_design_brief', 'apply_character_plan', 'rename_presets', 'manage_references', 'import_preset_image', 'queue_generation', 'export_assets']) assert.ok(names.includes(name), name);
+  assert.ok(!names.includes('get_asset_for_edit'));
+  assert.ok(!names.includes('import_edited_asset'));
   assert.equal((await fetch(f.url, { method: 'GET', headers: { Accept: 'text/event-stream' } })).status, 405);
   assert.equal((await fetch(f.url, { method: 'DELETE' })).status, 405);
 });
@@ -202,10 +204,14 @@ test('HTTP MCP creates scoped characters, saves complete plans, and preserves us
   assert.deepEqual(await f.tool('list_characters', { folderId: null }), []);
   assert.equal((await f.tool<Project>('read_character', { projectId: project.id })).sheet, project.sheet);
   assert.equal((await f.tool<{ sheet: string }>('get_design_brief', { projectId: project.id })).sheet, project.sheet);
-  const saved = await f.tool<Project>('apply_character_plan', mechanicalPlan(project, locked));
-  assert.ok(saved.design);
-  assert.ok(saved.presets.every(p => p.prompt && p.interpretation));
-  assert.ok(saved.presets.every(p => p.naturalLanguage));
+  const saved = await f.tool<{ ok: boolean; projectId: string; presetCount: number; savedPresetKeys: string[]; sourceRevision: number }>('apply_character_plan', mechanicalPlan(project, locked));
+  assert.equal(saved.ok, true);
+  assert.equal(saved.projectId, project.id);
+  assert.equal(saved.presetCount, project.presets.length);
+  const stored = f.studio.project(project.id);
+  assert.ok(stored.design);
+  assert.ok(stored.presets.every(p => p.prompt && p.interpretation));
+  assert.ok(stored.presets.every(p => p.naturalLanguage));
   assert.deepEqual(f.store.settings, locked);
   assert.equal(f.store.list('jobs').length, 0);
 });
@@ -215,7 +221,7 @@ test('HTTP MCP works with the SDK client and reports invalid tools or arguments 
   const client = new Client({ name: 'nai-http-mcp-test', version: '1' });
   t.after(() => client.close());
   await client.connect(new StreamableHTTPClientTransport(new URL(f.url)));
-  assert.equal((await client.listTools()).tools.length, 28);
+  assert.equal((await client.listTools()).tools.length, 26);
   const result = await client.callTool({ name: 'list_folders', arguments: {} });
   assert.notEqual(result.isError, true);
   assert.deepEqual(JSON.parse((result.content as Array<{ text: string }>)[0].text), []);
@@ -260,7 +266,7 @@ test('HTTP MCP allows named RisuAI origins and authenticated private-network pre
     assert.match(response.headers.get('access-control-allow-headers') ?? '', /content-type/i);
   }
   const result = await f.rpc('tools/list', undefined, { Origin: 'https://risuai.net' });
-  assert.equal(result.result?.tools.length, 28);
+  assert.equal(result.result?.tools.length, 26);
   for (const route of ['/api/session', '/api/integration', '/api/state']) assert.equal((await fetch(f.base + route, { headers: { Origin: 'https://risuai.net' } })).status, 403);
 });
 
@@ -283,23 +289,21 @@ test('HTTP MCP rejects hostile origins and Host headers even when the capability
   assert.equal((await fetch(f.base + '/mcp/wrong', { method: 'OPTIONS', headers: { Origin: 'https://risuai.net' } })).status, 403);
 });
 
-test('HTTP MCP sends selected image previews as MCP image content without changing the asset', async t => {
+test('HTTP MCP imports host-generated preset images via import_preset_image without altering user settings', async t => {
   const f = await fixture(t);
-  const project = f.studio.createProject({ name: 'Selected image test' });
+  const locked = structuredClone(f.store.settings);
+  const project = f.studio.createProject({ name: 'Preset image import test' });
   const pixels = await sharp({ create: { width: 24, height: 32, channels: 4, background: '#dd88aa' } }).png().toBuffer();
-  const asset = await f.studio.saveAsset(project.id, project.presets[0].id, pixels, 'imported', 'fixture.png');
-  const before = structuredClone(f.store.state());
-  const response = await f.rpc('tools/call', { name: 'get_asset_for_edit', arguments: { assetId: asset.id } });
-  assert.equal(response.result?.isError, undefined);
-  const content = response.result!.content as Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
-  assert.equal(content.length, 2);
-  assert.equal(content[0].type, 'text');
-  assert.equal(JSON.parse(content[0].text!).assetId, asset.id);
-  assert.equal(content[1].type, 'image');
-  assert.equal(content[1].mimeType, 'image/webp');
-  const metadata = await sharp(Buffer.from(content[1].data!, 'base64')).metadata();
-  assert.equal(metadata.width, 24); assert.equal(metadata.height, 32);
-  assert.deepEqual(f.store.state(), before);
+  const imported = await f.tool<{ asset: { id: string; width: number; height: number }; selected: boolean }>('import_preset_image', {
+    projectId: project.id,
+    presetId: project.presets[0]!.id,
+    imageBase64: pixels.toString('base64'),
+  });
+  assert.equal(imported.selected, true);
+  assert.equal(imported.asset.width, 24);
+  assert.equal(imported.asset.height, 32);
+  assert.equal(f.studio.project(project.id).presets[0]!.resultAssetId, imported.asset.id);
+  assert.deepEqual(f.store.settings, locked);
 });
 
 test('HTTP MCP returns bounded protocol errors for malformed or oversized bodies', async t => {

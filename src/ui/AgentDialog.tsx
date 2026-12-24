@@ -175,6 +175,8 @@ export function AgentDialog({
         next = await api<LlmRunState>(`/api/llm/runs/${activeRun.id}/message`, 'POST', {
           message: text,
           profileId: profileId || undefined,
+          folderId,
+          projectId: project?.id ?? null,
           allowQueueGeneration,
           ...tuning,
         });
@@ -333,9 +335,22 @@ export function AgentDialog({
             {toolCount > 0 && <span className="agent-run-meta">도구 {toolCount}회</span>}
           </span>
           <span className="agent-run-toggle-right">
-            {run.usage.totalTokens > 0 && (
-              <span className="agent-run-tokens">{run.usage.totalTokens.toLocaleString()} 토큰</span>
-            )}
+            {run.usage.totalTokens > 0 && (() => {
+              const cached = run.usage.cachedTokens ?? 0;
+              const cachePct = cached > 0 && run.usage.inputTokens > 0
+                ? Math.min(100, Math.round((cached / run.usage.inputTokens) * 100))
+                : 0;
+              return (
+                <>
+                  {cached > 0 && (
+                    <span className="agent-cache-badge" title={`프롬프트 캐시 적중 ${cached.toLocaleString()} / 입력 ${run.usage.inputTokens.toLocaleString()} 토큰`}>
+                      캐시 {cachePct}%
+                    </span>
+                  )}
+                  <span className="agent-run-tokens">{run.usage.totalTokens.toLocaleString()} 토큰</span>
+                </>
+              );
+            })()}
             {stepsOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
           </span>
         </button>
@@ -346,6 +361,11 @@ export function AgentDialog({
           <div className="agent-run-details">
             <div className="agent-usage">
               <span>입력 {run.usage.inputTokens.toLocaleString()}</span>
+              {(run.usage.cachedTokens ?? 0) > 0 && (
+                <span className="agent-cache-badge">
+                  캐시 적중 {(run.usage.cachedTokens ?? 0).toLocaleString()} ({run.usage.inputTokens > 0 ? Math.min(100, Math.round(((run.usage.cachedTokens ?? 0) / run.usage.inputTokens) * 100)) : 0}%)
+                </span>
+              )}
               <span>출력 {run.usage.outputTokens.toLocaleString()}</span>
               <strong>합계 {run.usage.totalTokens.toLocaleString()} 토큰</strong>
             </div>

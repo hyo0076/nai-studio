@@ -1,23 +1,25 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDownToLine, BellOff, BookOpen, Bot, ChevronRight, ExternalLink, FolderInput, FolderPlus, ImageOff, Images, Layers2, ListOrdered, LoaderCircle, Menu, PanelRightClose, PanelRightOpen, Pause, Play, Plus, RotateCcw, Search, SlidersHorizontal, Sparkles, Trash2, Trophy, X } from 'lucide-react';
 import type { Asset, Preset, Project, ProjectFolder, StudioState, UpdateCheckResult } from '../shared/types';
 import { api, errorMessage } from './api';
 import { Button, Dialog, EmptyState, ErrorNotice, Field, IconButton, useTask } from './components';
-import { SettingsDialog } from './SettingsDialog';
 import { ExportDialog, ImportDialog, jobLabels, NewProjectDialog, QueueDialog } from './StudioDialogs';
-import { ImageEditor } from './ImageEditor';
 import { Inspector } from './Inspector';
 import { AssetBoard } from './AssetBoard';
 import { ProjectContextMenu, type ProjectMenuPosition } from './ProjectContextMenu';
 import { FolderSidebar } from './FolderSidebar';
 import { FolderDialog, MoveProjectDialog } from './FolderDialogs';
-import { ReviewWorldcupModal } from './ReviewWorldcupModal';
 import { isSkipReferenceAnlasConfirm, ReferenceAnlasConfirmDialog, ReferenceDialog, setSkipReferenceAnlasConfirm } from './ReferenceDialog';
-import { RollbackDialog, type RollbackTab } from './RollbackDialog';
-import { AgentDialog } from './AgentDialog';
-import { ChangelogDialog } from './ChangelogDialog';
-import { InpaintBatchDialog } from './InpaintBatchDialog';
+import type { RollbackTab } from './RollbackDialog';
 import { applyThemeToDocument, getInitialTheme, type ThemeId } from './ThemePicker';
+
+const SettingsDialog = lazy(() => import('./SettingsDialog').then(m => ({ default: m.SettingsDialog })));
+const AgentDialog = lazy(() => import('./AgentDialog').then(m => ({ default: m.AgentDialog })));
+const ImageEditor = lazy(() => import('./ImageEditor').then(m => ({ default: m.ImageEditor })));
+const ReviewWorldcupModal = lazy(() => import('./ReviewWorldcupModal').then(m => ({ default: m.ReviewWorldcupModal })));
+const RollbackDialog = lazy(() => import('./RollbackDialog').then(m => ({ default: m.RollbackDialog })));
+const ChangelogDialog = lazy(() => import('./ChangelogDialog').then(m => ({ default: m.ChangelogDialog })));
+const InpaintBatchDialog = lazy(() => import('./InpaintBatchDialog').then(m => ({ default: m.InpaintBatchDialog })));
 
 type Modal = 'new-project' | 'import' | 'export' | 'settings' | 'modules' | 'llm' | 'accounts' | 'integration' | 'queue' | 'new-preset' | 'worldcup' | 'references' | 'rollback' | 'agent' | null;
 export type GeneratePayload = { projectIds?: string[]; presetIds?: string[]; force?: boolean };
@@ -364,6 +366,7 @@ export function App() {
     {modal === 'new-project' && <NewProjectDialog folders={state.folders ?? []} defaultFolderId={selectedFolderId ?? null} onClose={() => setModal(null)} refresh={refresh} onCreated={created => { chooseProject(created.id, created.folderId ?? null); setModal(null); }} />}
     {modal === 'import' && <ImportDialog folders={state.folders ?? []} defaultFolderId={selectedFolderId ?? null} onClose={() => setModal(null)} refresh={refresh} onImported={(id, folderId) => { if (id) chooseProject(id, folderId); }} />}
     {modal === 'export' && <ExportDialog state={state} project={project} folderId={selectedFolderId ?? null} folderProjectIds={folderProjects.map(item => item.id)} folderName={folderName} initialFolder={exportFolder} selectedAssetIds={[...selectedAssets]} onClose={() => setModal(null)} />}
+    <Suspense fallback={null}>
     {(modal === 'settings' || modal === 'modules' || modal === 'llm' || modal === 'accounts' || modal === 'integration') && <SettingsDialog state={state} theme={theme} onSelectTheme={setTheme} refresh={refresh} onOpenChangelog={() => { setPendingChangelog(null); setChangelogJustUpdated(false); setChangelogOpen(true); }} onClose={() => setModal(null)} initialTab={modal === 'modules' ? 'modules' : modal === 'llm' ? 'llm' : modal === 'accounts' ? 'accounts' : modal === 'integration' ? 'integration' : 'prompts'} />}
     {modal === 'agent' && <AgentDialog state={state} project={project} folderId={selectedFolderId ?? null} folderProjects={folderProjects} folderName={folderName} onOpenLlmSettings={() => setModal('llm')} onOpenRollback={tab => openRollback(tab)} refresh={refresh} onClose={() => setModal(null)} />}
     {modal === 'queue' && <QueueDialog state={state} currentProjectId={project?.id} currentFolderId={selectedFolderId ?? null} refresh={refresh} onClose={() => setModal(null)} />}
@@ -402,6 +405,7 @@ export function App() {
     />}
     {editingAsset && <ImageEditor asset={editingAsset} presetId={editingAsset.presetId || preset?.id} onClose={() => setEditingAsset(null)} onSaved={refresh} />}
     {inpaintTargetPresetIds && project && <InpaintBatchDialog project={project} presetIds={inpaintTargetPresetIds} state={state} refresh={refresh} onClose={() => setInpaintTargetPresetIds(null)} />}
+    </Suspense>
     {folderEditor && <FolderDialog folder={folderEditor === 'new' ? undefined : folderEditor} count={folderEditor === 'new' ? 0 : state.projects.filter(item => item.folderId === folderEditor.id).length} styles={state.styles} onOpenRollback={folderEditor === 'new' ? undefined : () => { setSelectedFolderId(folderEditor.id); setFolderEditor(null); openRollback('folder'); }} refresh={refresh} onClose={() => setFolderEditor(null)} onSaved={folder => { if (folderEditor === 'new') { setSelectedFolderId(folder.id); setSelectedProjectId(''); } setFolderEditor(null); }} onRemoved={id => { if (selectedFolderId === id) setSelectedFolderId(null); setFolderEditor(null); }} />}
     {movingProject && <MoveProjectDialog project={movingProject.project} folders={state.folders ?? []} refresh={refresh} onClose={() => setMovingProject(null)} onMoved={folderId => { if (movingProject.wasSelected) { setSelectedFolderId(folderId); setSelectedProjectId(movingProject.project.id); } setMovingProject(null); }} />}
     {confirmDeleteProject && (() => {

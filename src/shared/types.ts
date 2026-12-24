@@ -167,7 +167,6 @@ export interface LlmProfile {
   baseUrl: string;
   model: string;
   keyHint: string;
-  copilotIntegrationId?: string;
   vertexAuthMode?: VertexAuthMode;
   vertexProjectId?: string;
   vertexLocation?: string;
@@ -246,7 +245,7 @@ export interface LlmRunState {
   totalProjects: number;
   completedProjects: number;
   failedProjects: number;
-  usage: { inputTokens: number; outputTokens: number; totalTokens: number };
+  usage: { inputTokens: number; outputTokens: number; totalTokens: number; cachedTokens?: number; cacheCreationTokens?: number };
   messages?: LlmChatMessage[];
   steps: LlmRunStep[];
   liveStatus?: string;
@@ -259,6 +258,8 @@ export interface Asset {
   kind: 'generated' | 'imported' | 'edited' | 'reference'; url: string; stale?: boolean;
   edit?: { sourceAssetId: string; contextToken: string; summary: string; provider: 'codex-built-in' };
   generation?: { prompt: string; negativePrompt: string; seed: number; settings: Settings; accountId?: string };
+  generationSummary?: { seed: number; model: Model; accountId?: string };
+  designOutdated?: boolean;
 }
 export type JobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'uncertain' | 'waiting';
 export interface Job {
@@ -275,7 +276,7 @@ export interface Account {
 }
 export type StyleGenerationSettings = Omit<Settings, 'stylePrompt' | 'qualityPrompt' | 'suffixPrompt' | 'negativePrompt'>;
 export interface StylePreset { id: string; name: string; stylePrompt: string; qualityPrompt: string; suffixPrompt: string; negativePrompt: string; generation?: Partial<StyleGenerationSettings>; source?: string; raw?: unknown }
-export interface GuideModule { id: string; name: string; description: string; content: string; enabled: boolean; builtin?: boolean; createdAt: string; updatedAt: string }
+export interface GuideModule { id: string; name: string; description: string; content: string; enabled: boolean; builtin?: boolean; userEdited?: boolean; builtinVersion?: number; createdAt: string; updatedAt: string }
 export interface StudioState { settings: Settings; projects: Project[]; folders: ProjectFolder[]; assets: Asset[]; jobs: Job[]; accounts: Account[]; styles: StylePreset[]; modules: GuideModule[]; masks?: InpaintMask[]; paused: boolean; activeAccountId: string | null; seenAssetIds?: string[] | null; trashedProjectCount?: number }
 export interface ExportOptions { projectIds?: string[]; presetIds?: string[]; presetKeys?: string[]; assetIds?: string[]; quality?: number; maxSide?: number; folders?: boolean }
 export interface ExportFile { name: string; size: number; assetId: string }
@@ -296,6 +297,7 @@ export interface StorageSummary {
   exportsCache: StorageBucketInfo;
   orphanAssets: StorageBucketInfo;
   backups: StorageBucketInfo;
+  snapshots?: StorageBucketInfo;
   databaseBytes: number;
   convertibleToWebp: {
     selected: StorageBucketInfo;
@@ -303,7 +305,7 @@ export interface StorageSummary {
     reference: StorageBucketInfo;
   };
 }
-export type StorageCleanupTarget = 'history' | 'exports' | 'orphans' | 'backups' | 'vacuum';
+export type StorageCleanupTarget = 'history' | 'exports' | 'orphans' | 'backups' | 'snapshots' | 'vacuum';
 export interface StorageCleanupResult {
   deletedCount: number;
   freedBytes: number;

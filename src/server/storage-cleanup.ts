@@ -260,6 +260,7 @@ export function inspectStudioStorage(studio: Studio): StorageSummary {
   const classified = classifyStudioAssets(studio);
   const exportsCache = scanDirectoryRecursive(studio.store.exportsDir);
   const backups = scanDirectoryRecursive(path.join(studio.store.dataDir, 'backups'));
+  const snapshots = studio.store.snapshotStats();
   const databaseBytes = getDatabaseBytes(studio.store.dataDir);
   const totalBytes =
     classified.selectedInfo.bytes +
@@ -278,6 +279,7 @@ export function inspectStudioStorage(studio: Studio): StorageSummary {
     exportsCache,
     orphanAssets: classified.orphanInfo,
     backups,
+    snapshots,
     databaseBytes,
     convertibleToWebp: classified.convertibleToWebp,
   };
@@ -341,6 +343,12 @@ export function cleanupStudioStorage(studio: Studio, rawTargets: StorageCleanupT
     const cleared = clearDirectoryContents(path.join(studio.store.dataDir, 'backups'));
     deletedCount += cleared.count;
     freedBytes += cleared.bytes;
+  }
+
+  if (targetSet.has('snapshots')) {
+    const trimmed = studio.store.trimOldSnapshots(5);
+    deletedCount += trimmed.deletedCount;
+    freedBytes += trimmed.freedBytes;
   }
 
   if (targetSet.has('vacuum')) {

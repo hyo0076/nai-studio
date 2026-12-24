@@ -47,7 +47,6 @@ const PROVIDER_PRESETS: QuickPreset[] = [
   { label: 'Vertex AI (JSON)', name: 'Vertex AI (JSON)', provider: 'vertex', baseUrl: 'https://aiplatform.googleapis.com/v1', model: 'gemini-2.5-pro', vertexAuthMode: 'service-account', vertexLocation: 'global' },
   { label: 'Anthropic Claude', name: 'Claude', provider: 'anthropic', baseUrl: 'https://api.anthropic.com/v1', model: 'claude-sonnet-4-20250514' },
   { label: 'GitHub Copilot (공식)', name: 'GitHub Copilot', provider: 'github-copilot', baseUrl: '', model: 'gpt-4.1' },
-  { label: 'GitHub / 프록시', name: 'GitHub', provider: 'openai-compatible', baseUrl: 'https://api.individual.githubcopilot.com/chat/completions', model: 'openai/gpt-4.1', warnTos: true },
   { label: 'DeepSeek', name: 'DeepSeek', provider: 'openai-compatible', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
   { label: '로컬/프록시', name: '로컬 LLM', provider: 'openai-compatible', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' },
 ];
@@ -69,7 +68,6 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
   const [baseUrl, setBaseUrl] = useState('https://api.openai.com/v1');
   const [model, setModel] = useState('');
   const [apiKey, setApiKey] = useState('');
-  const [copilotIntegrationId, setCopilotIntegrationId] = useState('');
   const [vertexAuthMode, setVertexAuthMode] = useState<VertexAuthMode>('api-key');
   const [vertexProjectId, setVertexProjectId] = useState('');
   const [vertexLocation, setVertexLocation] = useState('global');
@@ -248,7 +246,6 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
     setEditingId(null);
     setName('');
     setProvider('openai-compatible');
-    setCopilotIntegrationId('');
     setBaseUrl('https://api.openai.com/v1');
     setModel('');
     setApiKey('');
@@ -276,7 +273,6 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
     if (!editingId && isAutoPresetName) setName(preset.name);
     setProvider(preset.provider);
     setBaseUrl(preset.baseUrl);
-    setCopilotIntegrationId('');
     setModel(preset.model);
     if (preset.provider === 'vertex') {
       setVertexAuthMode(preset.vertexAuthMode ?? 'api-key');
@@ -305,7 +301,6 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
     setName(profile.name);
     setProvider(profile.provider);
     setBaseUrl(profile.baseUrl);
-    setCopilotIntegrationId(profile.copilotIntegrationId ?? '');
     setModel(profile.model);
     setApiKey('');
     setVertexAuthMode(profile.vertexAuthMode ?? (profile.keyHint.startsWith('SA:') ? 'service-account' : 'api-key'));
@@ -331,7 +326,6 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
     await task.run(async () => {
       const normalizedBaseUrl = provider === 'github-copilot' ? '' : baseUrl.trim();
       const sharedTuning = {
-        copilotIntegrationId: provider === 'openai-compatible' ? copilotIntegrationId.trim() : '',
         ...(provider === 'vertex' ? {
           vertexAuthMode,
           vertexProjectId: vertexProjectId.trim(),
@@ -548,7 +542,6 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
             setProvider(next);
             if (next === 'github-copilot') {
               setBaseUrl('');
-              setCopilotIntegrationId('');
               setShowTosWarning(false);
             } else if (next === 'vertex' && (!baseUrl.trim() || /api\.openai\.com|generativelanguage\.googleapis\.com|api\.anthropic\.com/.test(baseUrl))) {
               setBaseUrl('https://aiplatform.googleapis.com/v1');
@@ -725,10 +718,6 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
           </Field>
         </div>
       )}
-
-      {provider === 'openai-compatible' && <Field label="Copilot-Integration-Id (선택)" hint="사용 권한이 있는 통합 ID를 입력하세요. 비워 두면 헤더를 보내지 않습니다.">
-        <input value={copilotIntegrationId} onChange={event => setCopilotIntegrationId(event.target.value)} maxLength={256} spellCheck={false} placeholder="Integration ID" />
-      </Field>}
 
       {provider === 'github-copilot' ? (
         <Field

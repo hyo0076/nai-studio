@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { request as httpRequest } from 'node:http';
+import { gunzipSync } from 'node:zlib';
 import sharp from 'sharp';
 import AdmZip from 'adm-zip';
 import tar from 'tar-stream';
@@ -364,4 +365,52 @@ test('import routes preserve source files, report unsupported inputs and validat
   assert.equal(invalidResult.projects.length, 0);
   assert.ok(invalidResult.warnings.length > 0);
   assert.equal(f.store.list('projects').length, 1, 'invalid sibling metadata does not leave a partially imported project');
+});
+
+test('GET /api/state serves slim gzipped state with generationSummary & designOutdated, and GET /api/assets/:id returns full generation metadata', async t => {
+  const f = await fixture(t);
+  const project = await f.json<Project>('/api/projects', 'POST', { name: '슬림상태캐', characterTags: '1girl, pink hair' }, 201);
+  const png = await sharp({ create: { width: 8, height: 8, channels: 4, background: '#f8a' } }).png().toBuffer();
+  const saved = await f.studio.saveAsset(project.id, project.presets[0]!.id, png, 'generated', 'neutral.png', true, {
+    prompt: `1girl, pink hair, ${'giant prompt '.repeat(200)}`,
+    negativePrompt: 'giant negative '.repeat(50),
+    seed: 123456789,
+    settings: { ...f.store.settings, model: 'v5-full' },
+  });
+
+  // Request with Accept-Encoding: gzip using node:http so we verify wire gzip encoding
+  const rawGzip = await new Promise<{ status: number; encoding: string | undefined; vary: string | undefined; body: Buffer }>((resolve, reject) => {
+    const req = httpRequest(`${f.base}/api/state`, { headers: { 'Accept-Encoding': 'gzip' } }, res => {
+      const chunks: Buffer[] = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => resolve({
+        status: res.statusCode ?? 0,
+        encoding: res.headers['content-encoding'],
+        vary: res.headers.vary,
+        body: Buffer.concat(chunks),
+      }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+  assert.equal(rawGzip.status, 200);
+  assert.equal(rawGzip.encoding, 'gzip');
+  assert.match(rawGzip.vary ?? '', /Accept-Encoding/i);
+  const state = JSON.parse(gunzipSync(rawGzip.body).toString('utf8')) as { assets: Asset[] };
+  const slimAsset = state.assets.find(a => a.id === saved.id)!;
+  assert.equal(slimAsset.generation, undefined, 'Heavy generation blob must be omitted from /api/state');
+  assert.equal(slimAsset.generationSummary?.seed, 123456789);
+  assert.equal(slimAsset.generationSummary?.model, 'v5-full');
+  assert.ok(!slimAsset.designOutdated);
+
+  // Changing characterTags marks the asset as designOutdated in /api/state
+  await f.json(`/api/projects/${project.id}`, 'PATCH', { characterTags: '1girl, blue hair' });
+  const stateAfterEdit = await f.json<{ assets: Asset[] }>('/api/state');
+  assert.equal(stateAfterEdit.assets.find(a => a.id === saved.id)?.designOutdated, true);
+
+  // Lazy detail endpoint returns the complete generation record
+  const fullAsset = await f.json<Asset>(`/api/assets/${saved.id}`);
+  assert.equal(fullAsset.generation?.seed, 123456789);
+  assert.ok(fullAsset.generation?.prompt.includes('giant prompt'));
+  await f.json('/api/assets/nonexistent-id', 'GET', undefined, 404);
 });

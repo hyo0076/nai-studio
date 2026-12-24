@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import AdmZip from 'adm-zip';
 import sharp from 'sharp';
@@ -61,16 +62,47 @@ export async function createExport(items: ExportItem[], options: ExportOptions, 
   try {
     const zip = new AdmZip();
     const files: ExportResult['files'] = [];
+    const encoded = new Array<Buffer>(planned.length);
+    const concurrency = Math.min(6, Math.max(2, (os.cpus()?.length || 4) - 1), planned.length);
+    let nextIndex = 0;
     let totalBytes = 0;
-    for (const item of planned) {
-      // Buffer input avoids libvips retaining a source file handle on Windows.
-      let pipeline = sharp(await readFile(item.filePath), { limitInputPixels: 64 * 1024 * 1024, failOn: 'error' }).rotate();
-      if (maxSide) pipeline = pipeline.resize({ width: maxSide, height: maxSide, fit: 'inside', withoutEnlargement: true });
-      const buffer = await pipeline.webp({ quality, alphaQuality: 100 }).toBuffer();
-      totalBytes += buffer.length;
-      if (totalBytes > 500 * 1024 * 1024) throw new Error('내보내기 용량이 500 MB를 넘었습니다. 나누어 내보내 주세요.');
+    let firstError: unknown = null;
+
+    const worker = async () => {
+      while (!firstError) {
+        const index = nextIndex++;
+        if (index >= planned.length) return;
+        const item = planned[index]!;
+        try {
+          // Buffer input avoids libvips retaining a source file handle on Windows.
+          let pipeline = sharp(await readFile(item.filePath), { limitInputPixels: 64 * 1024 * 1024, failOn: 'error' }).rotate();
+          if (maxSide) pipeline = pipeline.resize({ width: maxSide, height: maxSide, fit: 'inside', withoutEnlargement: true });
+          const buffer = await pipeline.webp({ quality, alphaQuality: 100 }).toBuffer();
+          totalBytes += buffer.length;
+          if (totalBytes > 500 * 1024 * 1024) {
+            throw new Error('내보내기 용량이 500 MB를 넘었습니다. 나누어 내보내 주세요.');
+          }
+          encoded[index] = buffer;
+        } catch (err) {
+          if (!firstError) firstError = err;
+          return;
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    if (firstError) throw firstError;
+
+    const createdDirs = new Set<string>();
+    for (let i = 0; i < planned.length; i++) {
+      const item = planned[i]!;
+      const buffer = encoded[i]!;
       const target = path.join(folderPath, ...item.name.split('/'));
-      await mkdir(path.dirname(target), { recursive: true });
+      const parentDir = path.dirname(target);
+      if (!createdDirs.has(parentDir)) {
+        await mkdir(parentDir, { recursive: true });
+        createdDirs.add(parentDir);
+      }
       await writeFile(target, buffer, { flag: 'wx' });
       zip.addFile(item.name, buffer);
       files.push({ name: item.name, size: buffer.length, assetId: item.asset.id });
