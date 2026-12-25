@@ -112,7 +112,23 @@ export const manageReferencesSchema = z.object({
   preferSameOutfit: z.boolean().optional(),
   enabled: z.boolean().optional(),
 }).strict();
-export const exportSchema = z.object({ projectIds: z.array(makeName()).optional(), presetIds: z.array(makeName()).optional(), presetKeys: z.array(makeName()).optional(), assetIds: z.array(makeName()).optional(), quality: z.number().int().min(1).max(100).optional(), maxSide: z.number().int().min(0).max(8192).optional(), folders: z.boolean().optional() }).strict();
+export const pixelArtOptionsSchema = z.object({
+  enabled: z.boolean(),
+  gridSize: z.number().int().min(24).max(320).default(112),
+  palette: z.enum(['auto', 'pico8', 'gameboy', 'nes', 'pastel']).default('auto'),
+  colors: z.number().int().min(4).max(128).default(32),
+  dither: z.enum(['none', 'bayer', 'floyd']).default('bayer'),
+  scale: z.number().int().min(1).max(8).default(4),
+  format: z.enum(['webp', 'png']).default('webp'),
+  hardAlpha: z.boolean().optional(),
+  outline: z.boolean().optional(),
+  vividness: z.number().min(0).max(1).optional(),
+}).strict();
+export const pixelArtPreviewSchema = z.object({
+  assetId: makeName(),
+  pixelArt: pixelArtOptionsSchema,
+}).strict();
+export const exportSchema = z.object({ projectIds: z.array(makeName()).optional(), presetIds: z.array(makeName()).optional(), presetKeys: z.array(makeName()).optional(), assetIds: z.array(makeName()).optional(), quality: z.number().int().min(1).max(100).optional(), maxSide: z.number().int().min(0).max(8192).optional(), folders: z.boolean().optional(), pixelArt: pixelArtOptionsSchema.optional() }).strict();
 const forbidden = /(?:\b(?:artist|style|quality|aesthetic|masterpiece|photorealistic|watercolor|oil painting|rendering|illustration style)\b|화풍|그림체|퀄리티)/i;
 const protectedBackground = /\b(?:(?:white|black|transparent|simple|colored|colourful|colorful) background|background removal)\b/i;
 export function validateAgentTags(value: string, options: { allowBackground?: boolean } = {}) {

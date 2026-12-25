@@ -437,3 +437,46 @@ test('POST /api/exports/:id/open-folder validates CSRF, export ID, and opens onl
   assert.equal(opened.folderPath, exported.folderPath);
   assert.deepEqual(f.openedFolders, [exported.folderPath]);
 });
+
+test('POST /api/export/pixel-preview and pixel-art POST /api/export require CSRF and render crisp pixel art', async t => {
+  const f = await fixture(t);
+  const project = await f.json<Project>('/api/projects', 'POST', { name: '도트캐' }, 201);
+  const png = await sharp({ create: { width: 64, height: 96, channels: 4, background: { r: 240, g: 140, b: 190, alpha: 1 } } }).png().toBuffer();
+  const saved = await f.studio.saveAsset(project.id, project.presets[0]!.id, png, 'generated', 'neutral.png', true);
+
+  const pixelArt = { enabled: true, gridSize: 48, palette: 'gameboy' as const, colors: 4, dither: 'bayer' as const, scale: 3, format: 'png' as const, hardAlpha: true, outline: false };
+
+  // CSRF required
+  assert.equal((await fetch(`${f.base}/api/export/pixel-preview`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ assetId: saved.id, pixelArt }),
+  })).status, 403);
+
+  // Unknown asset returns 404
+  await f.json('/api/export/pixel-preview', 'POST', { assetId: 'missing-asset-id', pixelArt }, 404);
+
+  // Valid preview returns base64 PNG with exact 32x48 grid -> 96x144 output
+  const preview = await f.json<{ dataUrl: string; width: number; height: number; gridWidth: number; gridHeight: number; scale: number; paletteSize: number; bytes: number; format: string }>('/api/export/pixel-preview', 'POST', { assetId: saved.id, pixelArt });
+  assert.ok(preview.dataUrl.startsWith('data:image/png;base64,'));
+  assert.equal(preview.gridWidth, 32);
+  assert.equal(preview.gridHeight, 48);
+  assert.equal(preview.width, 96);
+  assert.equal(preview.height, 144);
+  assert.equal(preview.scale, 3);
+  assert.equal(preview.paletteSize, 4);
+  assert.equal(preview.format, 'png');
+  assert.ok(preview.bytes > 0);
+
+  // Full export via HTTP creates .png files inside ZIP
+  const exported = await f.json<{ id: string; files: Array<{ name: string }>; downloadUrl: string }>('/api/export', 'POST', {
+    projectIds: [project.id],
+    folders: false,
+    pixelArt,
+  });
+  assert.equal(exported.files[0]!.name, '도트캐_neutral.png');
+  const dl = await f.request(exported.downloadUrl);
+  assert.equal(dl.status, 200);
+  const zip = new AdmZip(Buffer.from(await dl.arrayBuffer()));
+  assert.deepEqual(zip.getEntries().map(e => e.entryName), ['도트캐_neutral.png']);
+});

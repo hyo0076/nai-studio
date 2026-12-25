@@ -11,7 +11,8 @@ import { z, ZodError } from 'zod';
 import { BUILTIN_MODULE_VERSION, Store } from './store.js';
 import { Studio, StudioError } from './studio.js';
 import { EMOTIONS, type Job, type Asset, type Project, type StylePreset, type GuideModule, type InpaintMask } from '../shared/types.js';
-import { name, settingsSchema, batchSchema, exportSchema, projectCreateSchema, agentPlanSchema, manageReferencesSchema, mcpRunAgentSchema, validateAgentTags, folderIdSchema, folderListSchema, importCharacterFilesSchema } from './validation.js';
+import { name, settingsSchema, batchSchema, exportSchema, pixelArtPreviewSchema, projectCreateSchema, agentPlanSchema, manageReferencesSchema, mcpRunAgentSchema, validateAgentTags, folderIdSchema, folderListSchema, importCharacterFilesSchema } from './validation.js';
+import { convertToPixelArt } from './pixel-art.js';
 import { mcpFolderId } from './mcp-schema.js';
 import { buildDesignBrief, DEFAULT_GUIDE_MODULES } from './design-workflow.js';
 import { designSourceFingerprint, designStatus, promptContextFingerprint } from './design.js';
@@ -252,6 +253,23 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.post('/api/projects/:id/assets/clear',async(req,res)=>res.json(await studio.clearProjectImages(String(req.params.id))));
   app.post('/api/assets/:id/select',(req,res)=>res.json(studio.selectAsset(String(req.params.id))));
   app.post('/api/export',async(req,res)=>res.json(await studio.export(req.body)));
+  app.post('/api/export/pixel-preview',async(req,res)=>{
+    const { assetId, pixelArt } = pixelArtPreviewSchema.parse(req.body);
+    const filePath = studio.assetPath(assetId);
+    const rawInput = await readFile(filePath);
+    const rendered = await convertToPixelArt(rawInput, { ...pixelArt, enabled: true });
+    res.json({
+      dataUrl: `data:${rendered.mime};base64,${rendered.buffer.toString('base64')}`,
+      width: rendered.width,
+      height: rendered.height,
+      gridWidth: rendered.gridWidth,
+      gridHeight: rendered.gridHeight,
+      scale: rendered.scale,
+      paletteSize: rendered.paletteSize,
+      bytes: rendered.buffer.length,
+      format: rendered.format,
+    });
+  });
   app.get('/api/storage/summary',(_req,res)=>res.json(inspectStudioStorage(studio)));
   app.post('/api/storage/cleanup',(req,res)=>{const input=z.object({targets:z.array(z.enum(['history','exports','orphans','backups','snapshots','vacuum'])).min(1).max(10)}).strict().parse(req.body);res.json(cleanupStudioStorage(studio,input.targets));});
   app.get('/api/storage/compress-webp',(_req,res)=>res.json(webpCompressor.getState()));

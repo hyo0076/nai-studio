@@ -1,7 +1,7 @@
-import { useRef, useState } from 'react';
-import { Archive, ArrowUpToLine, ChevronsUp, Download, FileText, FolderInput, FolderOpen, ImagePlus, Pause, Play, Plus, RotateCcw, Trash2, Upload, X } from 'lucide-react';
-import { WEBP_EXPORT_PRESETS, type ExportResult, type JobStatus, type Project, type ProjectFolder, type StudioState } from '../shared/types';
-import { api, bytes, dateTime } from './api';
+import { useEffect, useRef, useState } from 'react';
+import { Archive, ArrowUpToLine, ChevronLeft, ChevronRight, ChevronsUp, Download, FileText, FolderInput, FolderOpen, ImagePlus, Pause, Play, Plus, RotateCcw, Sparkles, Trash2, Upload, X } from 'lucide-react';
+import { DEFAULT_PIXEL_ART_OPTIONS, PIXEL_ART_PRESETS, WEBP_EXPORT_PRESETS, type ExportResult, type JobStatus, type PixelArtDitherMode, type PixelArtFormat, type PixelArtOptions, type PixelArtPaletteMode, type Project, type ProjectFolder, type StudioState } from '../shared/types';
+import { api, bytes, dateTime, errorMessage } from './api';
 import { FolderSelect } from './FolderDialogs';
 import { Button, Dialog, EmptyState, ErrorNotice, Field, IconButton, Toggle, useTask } from './components';
 
@@ -62,6 +62,18 @@ export function WebpExportPresetPicker({ quality, maxSide, onSelect }: { quality
   );
 }
 
+interface PixelPreviewResponse {
+  dataUrl: string;
+  width: number;
+  height: number;
+  gridWidth: number;
+  gridHeight: number;
+  scale: number;
+  paletteSize: number;
+  bytes: number;
+  format: PixelArtFormat;
+}
+
 export function ExportDialog({ state, project: initialProject, folderId, folderProjectIds: initialFolderProjectIds, folderName: initialFolderName, initialFolder = false, selectedAssetIds: initialSelectedAssetIds, onClose }: { state: StudioState; folderId: string | null; folderProjectIds: string[]; folderName: string; initialFolder?: boolean; project?: Project; selectedAssetIds: string[]; onClose: () => void }) {
   const [targets] = useState(() => ({ projectId: initialProject?.id, folderId, folderProjectIds: [...initialFolderProjectIds], folderName: initialFolderName, selectedAssetIds: [...initialSelectedAssetIds] }));
   const project = state.projects.find(item => item.id === targets.projectId);
@@ -70,13 +82,305 @@ export function ExportDialog({ state, project: initialProject, folderId, folderP
   const folderProjectIds = folderExists ? targets.folderProjectIds.filter(id => state.projects.some(item => item.id === id && (item.folderId ?? null) === targets.folderId)) : [];
   const selectedAssetIds = targets.selectedAssetIds;
   const [scope, setScope] = useState<'current' | 'folder' | 'all' | 'selected'>(initialFolder ? 'folder' : selectedAssetIds.length ? 'selected' : project ? 'current' : 'folder');
-  const [quality, setQuality] = useState(state.settings.exportQuality); const [maxSide, setMaxSide] = useState(state.settings.exportMaxSide); const [folders, setFolders] = useState(true); const [result, setResult] = useState<ExportResult | null>(null);
-  const task = useTask(); const openFolderTask = useTask(); const available = state.assets.filter(asset => asset.kind !== 'reference' && state.projects.some(item => item.presets.some(preset => preset.resultAssetId === asset.id)));
-  const scopedProjects = scope === 'folder' ? state.projects.filter(p => folderProjectIds.includes(p.id)) : state.projects;
-  const count = scope === 'selected' ? selectedAssetIds.filter(id => available.some(asset => asset.id === id)).length : scope === 'current' ? available.filter(asset => asset.projectId === project?.id && project.presets.some(preset => preset.resultAssetId === asset.id)).length : available.filter(asset => scopedProjects.some(p => p.presets.some(preset => preset.resultAssetId === asset.id))).length;
+  const [quality, setQuality] = useState(state.settings.exportQuality);
+  const [maxSide, setMaxSide] = useState(state.settings.exportMaxSide);
+  const [folders, setFolders] = useState(true);
+  const [pixelArt, setPixelArt] = useState<PixelArtOptions>(() => ({ ...DEFAULT_PIXEL_ART_OPTIONS }));
+  const [previewIdx, setPreviewIdx] = useState(0);
+  const [previewData, setPreviewData] = useState<PixelPreviewResponse | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const previewReqSeq = useRef(0);
+  const [result, setResult] = useState<ExportResult | null>(null);
+  const task = useTask(); const openFolderTask = useTask();
+  const assetById = new Map(state.assets.map(asset => [asset.id, asset]));
+  const scopedProjects = scope === 'current'
+    ? (project ? [project] : [])
+    : scope === 'folder'
+      ? state.projects.filter(p => folderProjectIds.includes(p.id))
+      : state.projects;
+  const scopedEntries: Array<{ assetId: string; url: string; label: string }> = [];
+  const seenAssetIds = new Set<string>();
+  const selectedSet = scope === 'selected' ? new Set(selectedAssetIds) : null;
+  for (const item of scopedProjects) {
+    for (const preset of item.presets) {
+      if (!preset.resultAssetId) continue;
+      if (selectedSet && !selectedSet.has(preset.resultAssetId)) continue;
+      if (seenAssetIds.has(preset.resultAssetId)) continue;
+      const found = assetById.get(preset.resultAssetId);
+      if (!found || found.kind === 'reference') continue;
+      seenAssetIds.add(found.id);
+      scopedEntries.push({ assetId: found.id, url: found.url, label: `${item.name} · ${preset.label || preset.key}` });
+    }
+  }
+  const count = scopedEntries.length;
+  const clampedIdx = count > 0 ? Math.min(previewIdx, count - 1) : 0;
+  const previewEntry = scopedEntries[clampedIdx] ?? null;
+
+  useEffect(() => {
+    setPreviewIdx(0);
+  }, [scope]);
+
+  useEffect(() => {
+    if (!pixelArt.enabled || !previewEntry) {
+      setPreviewData(null);
+      setPreviewError(null);
+      setPreviewLoading(false);
+      return;
+    }
+    const seq = ++previewReqSeq.current;
+    setPreviewLoading(true);
+    const timer = window.setTimeout(() => {
+      void api<PixelPreviewResponse>('/api/export/pixel-preview', 'POST', {
+        assetId: previewEntry.assetId,
+        pixelArt,
+      }).then(res => {
+        if (previewReqSeq.current !== seq) return;
+        setPreviewData(res);
+        setPreviewError(null);
+      }).catch(err => {
+        if (previewReqSeq.current !== seq) return;
+        setPreviewError(errorMessage(err));
+      }).finally(() => {
+        if (previewReqSeq.current === seq) setPreviewLoading(false);
+      });
+    }, 160);
+    return () => window.clearTimeout(timer);
+  }, [pixelArt, previewEntry?.assetId]);
+
+  const updatePixelArt = (patch: Partial<PixelArtOptions>) => {
+    setPixelArt(cur => ({ ...cur, ...patch }));
+    setResult(null);
+  };
+
   const safeName = (project?.exportName || project?.name || '캐릭터').replace(/[<>:"/\\|?*\x00-\x1F]/g, '_');
-  return <Dialog title="에셋 내보내기" subtitle="사용할 이미지를 WebP 파일로 묶어 저장해요." onClose={onClose} footer={<><span className="muted">{count}개 에셋</span><Button onClick={onClose}>닫기</Button><Button busy={task.busy} disabled={count === 0} variant="primary" onClick={() => void task.run(async () => { if (count === 0 || (scope === 'folder' && !folderProjectIds.length)) return; setResult(await api<ExportResult>('/api/export', 'POST', { ...(scope === 'current' ? { projectIds: [project!.id] } : scope === 'selected' ? { assetIds: selectedAssetIds } : scope === 'folder' ? { projectIds: folderProjectIds } : {}), quality, maxSide, folders })); })}><Archive size={16} />내보내기</Button></>}>
-    <div className="stack"><Field label="내보낼 범위"><select value={scope} onChange={event => { setScope(event.target.value as typeof scope); setResult(null); }}><option value="current" disabled={!project}>{project ? '현재 캐릭터' : '캐릭터 없음 또는 삭제됨'}</option><option value="folder" disabled={!folderExists}>폴더 · {folderName}{!folderExists ? ' (삭제됨)' : ''}</option><option value="all">모든 폴더의 캐릭터</option><option value="selected" disabled={!selectedAssetIds.length}>선택한 에셋 ({selectedAssetIds.length})</option></select></Field>{scope === 'folder' && folderExists && folderProjectIds.length > 0 && <div className="inline-note"><Download size={16} /><p className="grow">시트·프리셋 설정·원본 이미지까지 폴더 내용물을 통째로 백업하고 싶다면 오른쪽 버튼으로 바로 받을 수 있어요.</p><a className="button" href={`/api/folders/${targets.folderId ?? 'unfiled'}/export-bundle`} download><Download size={14} />폴더 통째로 백업 (.zip)</a></div>}<WebpExportPresetPicker quality={quality} maxSide={maxSide} onSelect={(nextQuality, nextMaxSide) => { setQuality(nextQuality); setMaxSide(nextMaxSide); setResult(null); }} /><div className="form-grid"><Field label={`WebP 품질 · ${quality}`}><input type="range" min={1} max={100} value={quality} onChange={event => { setQuality(Number(event.target.value)); setResult(null); }} /></Field><Field label="긴 변 최대 크기 (px)" hint="0은 원본 크기 유지"><input type="number" min={0} max={8192} value={maxSide} onChange={event => { setMaxSide(Number(event.target.value)); setResult(null); }} /></Field></div><Toggle label="캐릭터별 폴더로 나누기" checked={folders} onChange={value => { setFolders(value); setResult(null); }} /><div className="filename-preview"><small>파일명 예시</small><code>{folders ? `${safeName}/` : ''}{safeName}_neutral.webp</code></div><ErrorNotice message={task.error || openFolderTask.error} />{result && <div className="export-result"><div><strong>내보내기 완료</strong><p>{result.files.length}개 파일 · {bytes(result.totalBytes)}</p></div><div className="export-result-actions"><Button busy={openFolderTask.busy} onClick={() => void openFolderTask.run(async () => { await api(`/api/exports/${result.id}/open-folder`, 'POST', {}); })}><FolderOpen size={16} />폴더 열기</Button><a className="button primary" href={result.downloadUrl} download><Download size={16} />ZIP 다운로드</a></div>{result.folderPath && <p className="export-path">{result.folderPath}</p>}<details><summary>포함된 파일 보기</summary><ul>{result.files.map(file => <li key={file.name}><span>{file.name}</span><small>{bytes(file.size)}</small></li>)}</ul></details></div>}</div>
+  const exportExt = pixelArt.enabled ? pixelArt.format : 'webp';
+
+  return <Dialog
+    title="에셋 내보내기"
+    subtitle={pixelArt.enabled ? '선택한 이미지를 선명한 도트 그림(무손실)으로 변환해 묶어 저장해요.' : '사용할 이미지를 WebP 파일로 묶어 저장해요.'}
+    onClose={onClose}
+    className={pixelArt.enabled ? 'export-dialog-wide' : undefined}
+    footer={<>
+      <span className="muted">{count}개 에셋</span>
+      <Button onClick={onClose}>닫기</Button>
+      <Button
+        busy={task.busy}
+        disabled={count === 0}
+        variant="primary"
+        onClick={() => void task.run(async () => {
+          if (count === 0 || (scope === 'folder' && !folderProjectIds.length)) return;
+          setResult(await api<ExportResult>('/api/export', 'POST', {
+            ...(scope === 'current' ? { projectIds: [project!.id] } : scope === 'selected' ? { assetIds: selectedAssetIds } : scope === 'folder' ? { projectIds: folderProjectIds } : {}),
+            quality,
+            maxSide,
+            folders,
+            ...(pixelArt.enabled ? { pixelArt } : {}),
+          }));
+        })}
+      >
+        <Archive size={16} />{pixelArt.enabled ? '도트 변환 후 내보내기' : '내보내기'}
+      </Button>
+    </>}
+  >
+    <div className="stack">
+      <Field label="내보낼 범위">
+        <select value={scope} onChange={event => { setScope(event.target.value as typeof scope); setResult(null); }}>
+          <option value="current" disabled={!project}>{project ? '현재 캐릭터' : '캐릭터 없음 또는 삭제됨'}</option>
+          <option value="folder" disabled={!folderExists}>폴더 · {folderName}{!folderExists ? ' (삭제됨)' : ''}</option>
+          <option value="all">모든 폴더의 캐릭터</option>
+          <option value="selected" disabled={!selectedAssetIds.length}>선택한 에셋 ({selectedAssetIds.length})</option>
+        </select>
+      </Field>
+
+      {scope === 'folder' && folderExists && folderProjectIds.length > 0 && (
+        <div className="inline-note">
+          <Download size={16} />
+          <p className="grow">시트·프리셋 설정·원본 이미지까지 폴더 내용물을 통째로 백업하고 싶다면 오른쪽 버튼으로 바로 받을 수 있어요.</p>
+          <a className="button" href={`/api/folders/${targets.folderId ?? 'unfiled'}/export-bundle`} download><Download size={14} />폴더 통째로 백업 (.zip)</a>
+        </div>
+      )}
+
+      <Toggle
+        label="도트 그림으로 변환 (Pixel Art · 무손실 저장)"
+        hint="고화질 원본은 그대로 유지한 채, 내보내는 에셋만 일관된 픽셀 격자·팔레트·디더링 도트 그림으로 변환해요."
+        checked={pixelArt.enabled}
+        onChange={enabled => updatePixelArt({ enabled })}
+      />
+
+      {!pixelArt.enabled ? (
+        <>
+          <WebpExportPresetPicker quality={quality} maxSide={maxSide} onSelect={(nextQuality, nextMaxSide) => { setQuality(nextQuality); setMaxSide(nextMaxSide); setResult(null); }} />
+          <div className="form-grid">
+            <Field label={`WebP 품질 · ${quality}`}>
+              <input type="range" min={1} max={100} value={quality} onChange={event => { setQuality(Number(event.target.value)); setResult(null); }} />
+            </Field>
+            <Field label="긴 변 최대 크기 (px)" hint="0은 원본 크기 유지">
+              <input type="number" min={0} max={8192} value={maxSide} onChange={event => { setMaxSide(Number(event.target.value)); setResult(null); }} />
+            </Field>
+          </div>
+        </>
+      ) : (
+        <div className="pixel-art-panel">
+          <div className="field">
+            <span className="field-label"><Sparkles size={13} style={{ display: 'inline', verticalAlign: '-2px', marginRight: 5 }} />도트 스타일 프리셋</span>
+            <div className="pixel-preset-grid" role="group" aria-label="도트 스타일 프리셋">
+              {PIXEL_ART_PRESETS.map(p => {
+                const o = p.options;
+                const active = pixelArt.gridSize === o.gridSize
+                  && pixelArt.palette === o.palette
+                  && (o.palette !== 'auto' || pixelArt.colors === o.colors)
+                  && pixelArt.dither === o.dither
+                  && pixelArt.scale === o.scale
+                  && pixelArt.format === o.format
+                  && Boolean(pixelArt.outline) === Boolean(o.outline);
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className={`export-preset-card ${active ? 'active' : ''}`}
+                    aria-pressed={active}
+                    onClick={() => updatePixelArt({ ...o })}
+                  >
+                    <span className="export-preset-title">
+                      <strong>{p.label}</strong>
+                      {p.recommended && <span className="tag accent">추천</span>}
+                    </span>
+                    <small>{p.summary}</small>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {previewEntry && (
+            <div className="pixel-preview-box">
+              <div className="pixel-preview-header">
+                <span className="pixel-preview-label">실시간 미리보기 · {previewEntry.label}</span>
+                {count > 1 && (
+                  <div className="pixel-preview-nav">
+                    <button type="button" className="button" aria-label="이전 에셋 미리보기" onClick={() => setPreviewIdx(i => (i - 1 + count) % count)}>
+                      <ChevronLeft size={14} />
+                    </button>
+                    <span>{clampedIdx + 1} / {count}</span>
+                    <button type="button" className="button" aria-label="다음 에셋 미리보기" onClick={() => setPreviewIdx(i => (i + 1) % count)}>
+                      <ChevronRight size={14} />
+                    </button>
+                  </div>
+                )}
+              </div>
+              <div className="pixel-preview-compare">
+                <div className="pixel-preview-pane">
+                  <small>원본</small>
+                  <div className="pixel-preview-stage">
+                    <img src={previewEntry.url} alt="원본 이미지" />
+                  </div>
+                </div>
+                <div className="pixel-preview-pane">
+                  <small>도트 변환 {previewLoading ? '(변환 중…)' : ''}</small>
+                  <div className="pixel-preview-stage">
+                    {previewData ? (
+                      <img src={previewData.dataUrl} alt="도트 변환 미리보기" className="pixelated" />
+                    ) : (
+                      <span className="muted">{previewLoading ? '미리보기 생성 중…' : '미리보기 없음'}</span>
+                    )}
+                  </div>
+                </div>
+              </div>
+              {previewData && (
+                <div className="pixel-preview-meta">
+                  <span>격자 {previewData.gridWidth}×{previewData.gridHeight}px</span>
+                  <span>출력 {previewData.width}×{previewData.height}px ({previewData.scale}×)</span>
+                  <span>{previewData.paletteSize}색</span>
+                  <span>{bytes(previewData.bytes)} · 무손실 {previewData.format.toUpperCase()}</span>
+                </div>
+              )}
+              {previewError && <ErrorNotice message={previewError} />}
+            </div>
+          )}
+
+          <div className="form-grid">
+            <Field label={`도트 격자 크기 (긴 변) · ${pixelArt.gridSize}px`} hint="작을수록 굵은 레트로 도트, 클수록 눈매·선화 보존">
+              <input type="range" min={32} max={256} step={8} value={pixelArt.gridSize} onChange={event => updatePixelArt({ gridSize: Number(event.target.value) })} />
+            </Field>
+            <Field label="팔레트">
+              <select value={pixelArt.palette} onChange={event => updatePixelArt({ palette: event.target.value as PixelArtPaletteMode })}>
+                <option value="auto">자동 최적화 (원본 색 기반)</option>
+                <option value="pastel">파스텔 도트 (24색)</option>
+                <option value="nes">NES 레트로 (32색)</option>
+                <option value="pico8">PICO-8 (16색)</option>
+                <option value="gameboy">게임보이 DMG (4색)</option>
+              </select>
+            </Field>
+            {pixelArt.palette === 'auto' && (
+              <Field label={`색상 수 · ${pixelArt.colors}색`} hint="16~32색은 레트로, 48~64색은 부드러운 고화질 도트">
+                <input type="range" min={4} max={64} step={4} value={pixelArt.colors} onChange={event => updatePixelArt({ colors: Number(event.target.value) })} />
+              </Field>
+            )}
+            <Field label="디더링 (음영 표현)">
+              <select value={pixelArt.dither} onChange={event => updatePixelArt({ dither: event.target.value as PixelArtDitherMode })}>
+                <option value="bayer">Bayer 격자 (추천 · 클래식 도트)</option>
+                <option value="none">없음 (깔끔한 셀 애니메이션 느낌)</option>
+                <option value="floyd">Floyd-Steinberg (부드러운 그라데이션)</option>
+              </select>
+            </Field>
+            <Field label="출력 확대 배율 (최근접 이웃)" hint="1×는 원본 도트 픽셀 크기 그대로 저장">
+              <select value={pixelArt.scale} onChange={event => updatePixelArt({ scale: Number(event.target.value) })}>
+                <option value={1}>1× (원본 도트 크기)</option>
+                <option value={2}>2×</option>
+                <option value={3}>3×</option>
+                <option value={4}>4× (추천)</option>
+                <option value={6}>6×</option>
+                <option value={8}>8×</option>
+              </select>
+            </Field>
+            <Field label="저장 형식 (무손실 고정)">
+              <select value={pixelArt.format} onChange={event => updatePixelArt({ format: event.target.value as PixelArtFormat })}>
+                <option value="webp">무손실 WebP (추천 · 초경량)</option>
+                <option value="png">PNG (무손실)</option>
+              </select>
+            </Field>
+            <Field label={`선명도·대비 보정 · ${Math.round((pixelArt.vividness ?? 0.35) * 100)}%`} hint="축소 전 눈동자·선화가 흐려지지 않게 살려줘요">
+              <input type="range" min={0} max={1} step={0.05} value={pixelArt.vividness ?? 0.35} onChange={event => updatePixelArt({ vividness: Number(event.target.value) })} />
+            </Field>
+          </div>
+
+          <Toggle
+            label="투명 배경 경계 깔끔하게 자르기 (하드 알파)"
+            hint="반투명 테두리를 없애 스프라이트 윤곽을 또렷하게 유지해요."
+            checked={pixelArt.hardAlpha !== false}
+            onChange={hardAlpha => updatePixelArt({ hardAlpha })}
+          />
+          <Toggle
+            label="1px 어두운 도트 외곽선 자동 추가 (투명 배경용)"
+            hint="투명 배경(V5 투명·파츠 분리) 에셋 외곽에 1픽셀 도트 테두리를 둘러 RPG 스프라이트 느낌을 살려줘요."
+            checked={Boolean(pixelArt.outline)}
+            onChange={outline => updatePixelArt({ outline })}
+          />
+        </div>
+      )}
+
+      <Toggle label="캐릭터별 폴더로 나누기" checked={folders} onChange={value => { setFolders(value); setResult(null); }} />
+      <div className="filename-preview"><small>파일명 예시</small><code>{folders ? `${safeName}/` : ''}{safeName}_neutral.{exportExt}</code></div>
+      <ErrorNotice message={task.error || openFolderTask.error} />
+      {result && (
+        <div className="export-result">
+          <div>
+            <strong>내보내기 완료</strong>
+            <p>{result.files.length}개 파일 · {bytes(result.totalBytes)}</p>
+          </div>
+          <div className="export-result-actions">
+            <Button busy={openFolderTask.busy} onClick={() => void openFolderTask.run(async () => { await api(`/api/exports/${result.id}/open-folder`, 'POST', {}); })}><FolderOpen size={16} />폴더 열기</Button>
+            <a className="button primary" href={result.downloadUrl} download><Download size={16} />ZIP 다운로드</a>
+          </div>
+          {result.folderPath && <p className="export-path">{result.folderPath}</p>}
+          <details>
+            <summary>포함된 파일 보기</summary>
+            <ul>{result.files.map(file => <li key={file.name}><span>{file.name}</span><small>{bytes(file.size)}</small></li>)}</ul>
+          </details>
+        </div>
+      )}
+    </div>
   </Dialog>;
 }
 

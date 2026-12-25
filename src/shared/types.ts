@@ -279,7 +279,22 @@ export type StyleGenerationSettings = Omit<Settings, 'stylePrompt' | 'qualityPro
 export interface StylePreset { id: string; name: string; stylePrompt: string; qualityPrompt: string; suffixPrompt: string; negativePrompt: string; generation?: Partial<StyleGenerationSettings>; source?: string; raw?: unknown }
 export interface GuideModule { id: string; name: string; description: string; content: string; enabled: boolean; builtin?: boolean; userEdited?: boolean; builtinVersion?: number; createdAt: string; updatedAt: string }
 export interface StudioState { settings: Settings; projects: Project[]; folders: ProjectFolder[]; assets: Asset[]; jobs: Job[]; accounts: Account[]; styles: StylePreset[]; modules: GuideModule[]; masks?: InpaintMask[]; paused: boolean; activeAccountId: string | null; seenAssetIds?: string[] | null; trashedProjectCount?: number }
-export interface ExportOptions { projectIds?: string[]; presetIds?: string[]; presetKeys?: string[]; assetIds?: string[]; quality?: number; maxSide?: number; folders?: boolean }
+export type PixelArtPaletteMode = 'auto' | 'pico8' | 'gameboy' | 'nes' | 'pastel';
+export type PixelArtDitherMode = 'none' | 'bayer' | 'floyd';
+export type PixelArtFormat = 'webp' | 'png';
+export interface PixelArtOptions {
+  enabled: boolean;
+  gridSize: number;
+  palette: PixelArtPaletteMode;
+  colors: number;
+  dither: PixelArtDitherMode;
+  scale: number;
+  format: PixelArtFormat;
+  hardAlpha?: boolean;
+  outline?: boolean;
+  vividness?: number;
+}
+export interface ExportOptions { projectIds?: string[]; presetIds?: string[]; presetKeys?: string[]; assetIds?: string[]; quality?: number; maxSide?: number; folders?: boolean; pixelArt?: PixelArtOptions }
 export interface ExportFile { name: string; size: number; assetId: string }
 export interface ExportResult { id: string; files: ExportFile[]; totalBytes: number; downloadUrl: string; folderPath?: string }
 export interface UpdateCheckResult {
@@ -341,6 +356,51 @@ export const WEBP_EXPORT_PRESETS = [
   { id: 'optimized', label: '최적화', quality: 70, maxSide: 1024, summary: '품질 70 · 리사이즈 1024px', recommended: true },
   { id: 'lightweight', label: '쾌적화', quality: 50, maxSide: 768, summary: '품질 50 · 리사이즈 768px', recommended: false },
 ] as const;
+export const DEFAULT_PIXEL_ART_OPTIONS: PixelArtOptions = {
+  enabled: false,
+  gridSize: 112,
+  palette: 'auto',
+  colors: 32,
+  dither: 'bayer',
+  scale: 4,
+  format: 'webp',
+  hardAlpha: true,
+  outline: false,
+  vividness: 0.35,
+};
+export const PIXEL_ART_PRESETS: ReadonlyArray<{
+  id: string;
+  label: string;
+  summary: string;
+  recommended?: boolean;
+  options: Omit<PixelArtOptions, 'enabled'>;
+}> = [
+  {
+    id: 'gba',
+    label: 'GBA 초상화',
+    summary: '112px · 32색 · Bayer · 4×',
+    recommended: true,
+    options: { gridSize: 112, palette: 'auto', colors: 32, dither: 'bayer', scale: 4, format: 'webp', hardAlpha: true, outline: false, vividness: 0.35 },
+  },
+  {
+    id: 'pc98',
+    label: '고화질 도트',
+    summary: '160px · 48색 · Bayer · 4×',
+    options: { gridSize: 160, palette: 'auto', colors: 48, dither: 'bayer', scale: 4, format: 'webp', hardAlpha: true, outline: false, vividness: 0.3 },
+  },
+  {
+    id: 'sprite',
+    label: 'RPG 스프라이트',
+    summary: '72px · 24색 · 외곽선 · PNG',
+    options: { gridSize: 72, palette: 'auto', colors: 24, dither: 'none', scale: 6, format: 'png', hardAlpha: true, outline: true, vividness: 0.4 },
+  },
+  {
+    id: 'gameboy',
+    label: '게임보이 4색',
+    summary: '96px · DMG 4색 · Bayer',
+    options: { gridSize: 96, palette: 'gameboy', colors: 4, dither: 'bayer', scale: 4, format: 'png', hardAlpha: true, outline: false, vividness: 0.45 },
+  },
+];
 export const DEFAULT_SETTINGS: Settings = {
   stylePrompt: '', qualityPrompt: '', suffixPrompt: '', negativePrompt: '', addQualityTags: false, allowAiStyleEdit: false, allowAiCharacterPosition: false, preventDuplicateFolderPresetPoses: false, folderPoseGuardMode: 'off', allowMcpAgentCall: false, subagentProfileId: null,
   model: 'v4.5-full', framing: 'upper_body', background: 'white', backgroundPrompt: '', width: 832, height: 1216,

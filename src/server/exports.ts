@@ -5,6 +5,7 @@ import path from 'node:path';
 import AdmZip from 'adm-zip';
 import sharp from 'sharp';
 import type { Asset, ExportOptions, ExportResult, Preset, Project } from '../shared/types.js';
+import { convertToPixelArt } from './pixel-art.js';
 
 export interface ExportItem { asset: Asset; project: Project; preset: Preset | null; filePath: string }
 
@@ -33,12 +34,14 @@ export async function createExport(items: ExportItem[], options: ExportOptions, 
     (!options.assetIds || options.assetIds.includes(asset.id)));
   if (!selected.length) throw new Error('내보낼 이미지가 없습니다.');
   const folders = options.folders ?? true;
+  const pixelArt = options.pixelArt?.enabled ? options.pixelArt : null;
+  const ext = pixelArt ? (pixelArt.format === 'png' ? 'png' : 'webp') : 'webp';
   const seen = new Set<string>();
   const folderOwners = new Map<string, string>();
   const planned = selected.map(item => {
     const projectName = validateExportName(item.project.exportName, '캐릭터 내보내기 이름');
     const key = validateExportName(item.preset?.key ?? path.parse(item.asset.filename).name, '프리셋 키');
-    const filename = validateExportName(`${projectName}_${key}.webp`);
+    const filename = validateExportName(`${projectName}_${key}.${ext}`);
     if (folders) {
       const owner = folderOwners.get(projectName.toLocaleLowerCase('en-US'));
       if (owner && owner !== item.project.id) throw new Error(`서로 다른 캐릭터의 내보내기 폴더 이름이 겹칩니다: ${projectName}`);
@@ -75,9 +78,15 @@ export async function createExport(items: ExportItem[], options: ExportOptions, 
         const item = planned[index]!;
         try {
           // Buffer input avoids libvips retaining a source file handle on Windows.
-          let pipeline = sharp(await readFile(item.filePath), { limitInputPixels: 64 * 1024 * 1024, failOn: 'error' }).rotate();
-          if (maxSide) pipeline = pipeline.resize({ width: maxSide, height: maxSide, fit: 'inside', withoutEnlargement: true });
-          const buffer = await pipeline.webp({ quality, alphaQuality: 100 }).toBuffer();
+          const rawInput = await readFile(item.filePath);
+          let buffer: Buffer;
+          if (pixelArt) {
+            buffer = (await convertToPixelArt(rawInput, pixelArt)).buffer;
+          } else {
+            let pipeline = sharp(rawInput, { limitInputPixels: 64 * 1024 * 1024, failOn: 'error' }).rotate();
+            if (maxSide) pipeline = pipeline.resize({ width: maxSide, height: maxSide, fit: 'inside', withoutEnlargement: true });
+            buffer = await pipeline.webp({ quality, alphaQuality: 100 }).toBuffer();
+          }
           totalBytes += buffer.length;
           if (totalBytes > 500 * 1024 * 1024) {
             throw new Error('내보내기 용량이 500 MB를 넘었습니다. 나누어 내보내 주세요.');
