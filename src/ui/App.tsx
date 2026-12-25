@@ -6,6 +6,7 @@ import { Button, Dialog, EmptyState, ErrorNotice, Field, IconButton, useTask } f
 import { ExportDialog, ImportDialog, jobLabels, NewProjectDialog, QueueDialog } from './StudioDialogs';
 import { Inspector } from './Inspector';
 import { AssetBoard } from './AssetBoard';
+import { matchesPresetSearch } from './presetSearch';
 import { ProjectContextMenu, type ProjectMenuPosition } from './ProjectContextMenu';
 import { FolderSidebar } from './FolderSidebar';
 import { FolderDialog, MoveProjectDialog } from './FolderDialogs';
@@ -132,6 +133,8 @@ export function App() {
   const [rollbackTab, setRollbackTab] = useState<RollbackTab>('character');
   const [confirmClearPresets, setConfirmClearPresets] = useState(false);
   const [confirmClearImages, setConfirmClearImages] = useState(false);
+  const [presetSearch, setPresetSearch] = useState('');
+  const presetSearchRef = useRef<HTMLInputElement>(null);
   useEffect(() => { setConfirmClearPresets(false); setConfirmClearImages(false); }, [selectedProjectId]);
   const openRollback = (tab: RollbackTab) => { setRollbackTab(tab); setModal('rollback'); };
   const prepared = (item: Project) => item.presets.filter(slot => slot.enabled && !slot.resultAssetId && !slot.suppressed && slot.prompt.trim() && (slot.detachCharacterDesign || item.characterTags.trim()));
@@ -244,7 +247,28 @@ export function App() {
   const readyCount = project?.presets.filter(item => item.resultAssetId && assetMap.has(item.resultAssetId)).length || 0;
   const projectImageCount = project && state ? state.assets.filter(a => a.projectId === project.id && a.kind !== 'reference').length : 0;
   const newCount = project?.presets.filter(item => item.resultAssetId && unseenAssetIds.has(item.resultAssetId)).length || 0;
-  const displayedPresets = project?.presets.filter(item => filter === 'all' || (filter === 'ready' ? !!item.resultAssetId : filter === 'empty' ? !item.resultAssetId : Boolean(item.resultAssetId && (unseenAssetIds.has(item.resultAssetId) || pinnedNewPresetIds.has(item.id))))) || [];
+  const trimmedPresetSearch = presetSearch.trim();
+  const { displayedPresets, searchAllTabMatchCount } = useMemo(() => {
+    if (!project) return { displayedPresets: [] as Project['presets'], searchAllTabMatchCount: 0 };
+    const matchesTab = (item: Project['presets'][number]) =>
+      filter === 'all'
+      || (filter === 'ready'
+        ? !!item.resultAssetId
+        : filter === 'empty'
+          ? !item.resultAssetId
+          : Boolean(item.resultAssetId && (unseenAssetIds.has(item.resultAssetId) || pinnedNewPresetIds.has(item.id))));
+    const list: Project['presets'] = [];
+    let allTabCount = 0;
+    for (let i = 0; i < project.presets.length; i++) {
+      const item = project.presets[i]!;
+      const searchOk = !trimmedPresetSearch || matchesPresetSearch(item, i, trimmedPresetSearch);
+      if (searchOk) {
+        allTabCount++;
+        if (matchesTab(item)) list.push(item);
+      }
+    }
+    return { displayedPresets: list, searchAllTabMatchCount: allTabCount };
+  }, [project, filter, trimmedPresetSearch, unseenAssetIds, pinnedNewPresetIds]);
   const menuProject = state?.projects.find(item => item.id === projectMenu?.projectId);
   const chooseProject = (id: string, folderId?: string | null) => { const next = state?.projects.find(item => item.id === id); setSelectedFolderId(folderId === undefined ? next?.folderId ?? null : folderId); setSelectedProjectId(id); setSidebarOpen(false); setProjectMenu(null); };
   const chooseFolder = (id: string | null) => { setSelectedFolderId(id); setSelectedProjectId(state?.projects.find(item => (item.folderId ?? null) === id)?.id ?? ''); setProjectMenu(null); };
@@ -331,11 +355,41 @@ export function App() {
           <div className="workspace-heading">
             <div className="workspace-title-row">
               <h1>{project.name}</h1>
+              <div className={`preset-search-box ${trimmedPresetSearch ? 'active' : ''}`}>
+                <Search size={15} aria-hidden="true" />
+                <input
+                  ref={presetSearchRef}
+                  type="text"
+                  aria-label="프리셋 검색"
+                  value={presetSearch}
+                  onChange={event => setPresetSearch(event.target.value)}
+                  onKeyDown={event => {
+                    if (event.key === 'Escape' && presetSearch) {
+                      event.preventDefault();
+                      setPresetSearch('');
+                    }
+                  }}
+                  placeholder={`프리셋 검색 (${project.presets.length}개 · 이름, 키, 태그, 크기, #번호)`}
+                />
+                {trimmedPresetSearch && (
+                  <>
+                    <span className="preset-search-count">{displayedPresets.length}/{project.presets.length}</span>
+                    <button
+                      type="button"
+                      className="preset-search-clear"
+                      aria-label="프리셋 검색어 지우기"
+                      onClick={() => { setPresetSearch(''); presetSearchRef.current?.focus(); }}
+                    >
+                      <X size={14} />
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
           </div>
 
           <div className="asset-toolbar"><div className="asset-view-tabs" role="tablist" aria-label="에셋 상태">{([['all', '전체', project.presets.length], ['ready', '완성', readyCount], ['empty', '미생성', project.presets.length - readyCount], ['new', '알림', newCount]] as const).map(([value, label, count]) => <button role="tab" aria-selected={filter === value} className={filter === value ? 'active' : ''} onClick={() => setFilter(value)} key={value}>{label}<span>{count}</span></button>)}<button type="button" className="asset-rollback-btn" onClick={() => openRollback('character')} title="이 캐릭터의 이전 디자인·프리셋으로 되돌리기"><RotateCcw size={14} /><span>롤백</span></button></div><div className="asset-toolbar-actions"><div className="size-switcher" role="group" aria-label="타일 크기">{([['sm', 'S'], ['md', 'M'], ['lg', 'L']] as const).map(([val, lbl]) => <button type="button" key={val} className={tileSize === val ? 'active' : ''} aria-pressed={tileSize === val} onClick={() => setTileSize(val)}>{lbl}</button>)}</div><Button variant="ghost" disabled={unseenAssetIds.size === 0} onClick={markAllAssetsSeen} title="모든 새 이미지 알림 점을 한 번에 해제해요"><BellOff size={15} /><span>알림 모두 끄기{unseenAssetIds.size > 0 ? ` (${unseenAssetIds.size})` : ''}</span></Button><Button variant="ghost" disabled={!readyCount} onClick={() => setModal('worldcup')}><Trophy size={15} /><span>검수 월드컵</span></Button><Button variant="ghost" onClick={() => setModal('new-preset')}><Plus size={15} /><span>프리셋 추가</span></Button>{project.presets.length > 0 && (!confirmClearPresets ? <Button variant="ghost" disabled={task.busy} onClick={() => { setConfirmClearImages(false); setConfirmClearPresets(true); }}><Trash2 size={15} /><span>프리셋 전체 삭제</span></Button> : <><Button variant="danger" busy={task.busy} onClick={() => void task.run(async () => { await api(`/api/projects/${project.id}/presets/delete`, 'POST', { all: true }); setConfirmClearPresets(false); setSelectedPresetId(''); setSelectedPresetIds([]); })}><Trash2 size={15} /><span>정말 {project.presets.length}개 전체 삭제</span></Button><IconButton label="전체 삭제 취소" onClick={() => setConfirmClearPresets(false)}><X size={15} /></IconButton></>)}{projectImageCount > 0 && (!confirmClearImages ? <Button variant="ghost" disabled={task.busy} onClick={() => { setConfirmClearPresets(false); setConfirmClearImages(true); }} title="이 캐릭터의 프리셋 이미지를 모두 삭제해요 (프리셋과 레퍼런스는 유지)"><ImageOff size={15} /><span>이미지 전체 삭제</span></Button> : <><Button variant="danger" busy={task.busy} onClick={() => void task.run(async () => { await api(`/api/projects/${project.id}/assets/clear`, 'POST', {}); setConfirmClearImages(false); setSelectedAssets(new Set()); })}><ImageOff size={15} /><span>정말 이미지 {projectImageCount}장 전체 삭제</span></Button><IconButton label="이미지 전체 삭제 취소" onClick={() => setConfirmClearImages(false)}><X size={15} /></IconButton></>)}<IconButton label={inspectorOpen ? '편집 패널 닫기' : '편집 패널 열기'} onClick={() => setInspectorOpen(value => !value)}>{inspectorOpen ? <PanelRightClose size={18} /> : <PanelRightOpen size={18} />}</IconButton></div></div>
-          {displayedPresets.length ? <AssetBoard key={project.id} project={project} presets={displayedPresets} state={state} inspectedId={selectedPresetId} tileSize={tileSize} unseenAssetIds={unseenAssetIds} onMarkAssetSeen={markAssetSeen} syncedPresetIds={syncedPresetIds} onPresetSelectionChange={setSelectedPresetIds} onRequestGenerate={requestGenerate} onOpenInpaint={ids => setInpaintTargetPresetIds(ids)} refresh={refresh} onInspect={id => { setSelectedPresetId(id); setInspectorOpen(true); }} onEdit={asset => setEditingAsset(asset)} onExport={ids => { setSelectedAssets(new Set(ids)); setExportFolder(false); setModal('export'); }} onAssetSelectionChange={ids => setSelectedAssets(new Set(ids))} /> : <EmptyState icon={<Images size={30} />} title={filter === 'ready' ? '완성된 에셋이 아직 없어요' : filter === 'empty' ? '모든 프리셋에 이미지가 있어요' : filter === 'new' ? '확인하지 않은 새 이미지가 없어요' : '감정 프리셋을 추가하세요'} action={<Button onClick={() => filter !== 'all' ? setFilter('all') : setModal('new-preset')}>{filter !== 'all' ? '전체 보기' : '프리셋 추가'}</Button>} />}
+          {displayedPresets.length ? <AssetBoard key={project.id} project={project} presets={displayedPresets} state={state} inspectedId={selectedPresetId} tileSize={tileSize} unseenAssetIds={unseenAssetIds} onMarkAssetSeen={markAssetSeen} syncedPresetIds={syncedPresetIds} onPresetSelectionChange={setSelectedPresetIds} onRequestGenerate={requestGenerate} onOpenInpaint={ids => setInpaintTargetPresetIds(ids)} refresh={refresh} onInspect={id => { setSelectedPresetId(id); setInspectorOpen(true); }} onEdit={asset => setEditingAsset(asset)} onExport={ids => { setSelectedAssets(new Set(ids)); setExportFolder(false); setModal('export'); }} onAssetSelectionChange={ids => setSelectedAssets(new Set(ids))} /> : <EmptyState icon={trimmedPresetSearch ? <Search size={30} /> : <Images size={30} />} title={trimmedPresetSearch ? `‘${trimmedPresetSearch}’ 검색 결과가 없어요` : filter === 'ready' ? '완성된 에셋이 아직 없어요' : filter === 'empty' ? '모든 프리셋에 이미지가 있어요' : filter === 'new' ? '확인하지 않은 새 이미지가 없어요' : '감정 프리셋을 추가하세요'} action={trimmedPresetSearch ? <div className="button-row">{filter !== 'all' && searchAllTabMatchCount > 0 && <Button variant="primary" onClick={() => setFilter('all')}>전체 탭에서 보기 ({searchAllTabMatchCount}개)</Button>}<Button onClick={() => setPresetSearch('')}>검색어 지우기</Button></div> : <Button onClick={() => filter !== 'all' ? setFilter('all') : setModal('new-preset')}>{filter !== 'all' ? '전체 보기' : '프리셋 추가'}</Button>} />}
         </> : <div className="welcome folder-welcome"><div className="welcome-title"><span className="welcome-line" /><h1>{folderName}</h1><p>이 폴더에 아직 캐릭터가 없어요.<br />새 캐릭터를 만들거나 파일을 가져오세요.</p></div><div className="welcome-actions"><Button variant="primary" onClick={() => setModal('import')}><FolderInput size={17} />이 폴더로 가져오기</Button><Button onClick={() => setModal('new-project')}><Plus size={17} />캐릭터 만들기</Button></div></div>}
       </div>
       <footer className="workspace-bottom-bar">
