@@ -305,22 +305,15 @@ test('github-copilot empty baseUrl skips the SSRF guard while empty/non-Copilot 
   assert.equal(ranModels.length, 2, 'Rejected non-Copilot profiles must not reach any provider runtime');
 });
 
-test('v0.3.14 Copilot-Integration-Id rejects CRLF and Vertex token_uri/location reject injection', () => {
+test('Vertex token_uri/location reject injection and strict schema rejects unknown copilotIntegrationId', () => {
+  // Upstream c24868d removed copilotIntegrationId from llmProfileCreateSchema (.strict()).
   assert.throws(() => llmProfileCreateSchema.parse({
-    name: 'Bad Copilot',
+    name: 'Legacy Copilot',
     provider: 'openai-compatible',
     baseUrl: 'https://api.individual.githubcopilot.com/chat/completions',
     model: 'openai/gpt-4.1',
     copilotIntegrationId: 'valid\r\nX-Injected: 1',
   }));
-  const ok = llmProfileCreateSchema.parse({
-    name: 'GitHub',
-    provider: 'openai-compatible',
-    baseUrl: 'https://api.individual.githubcopilot.com/chat/completions',
-    model: 'openai/gpt-4.1',
-    copilotIntegrationId: '  my-integration  ',
-  });
-  assert.equal(ok.copilotIntegrationId, 'my-integration');
 
   const { privateKey } = generateKeyPairSync('rsa', {
     modulusLength: 2048,
