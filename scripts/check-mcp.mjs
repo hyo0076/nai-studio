@@ -67,7 +67,7 @@ try {
 
   const toolList = await client.listTools({}, { timeout: 10000 });
   const expected = [
-    'list_characters', 'read_character', 'create_character', 'apply_character_plan', 'patch_presets', 'preview_compiled_prompts', 'rename_presets', 'manage_references', 'delete_presets', 'set_preset_seed', 'update_style_prompts',
+    'list_characters', 'read_character', 'create_character', 'apply_character_plan', 'patch_presets', 'clone_presets_from_character', 'preview_compiled_prompts', 'rename_presets', 'manage_references', 'delete_presets', 'set_preset_seed', 'update_style_prompts',
     'list_modules', 'read_module', 'run_studio_agent', 'add_preset_pack',
     'get_generation_settings', 'queue_generation', 'get_queue_status', 'pause_generation',
     'resume_generation', 'export_assets', 'import_character_files', 'get_design_brief', 'lookup_prompt_tags',
@@ -199,7 +199,7 @@ try {
   await client.close();
   client = undefined;
   assert.equal((await fetch(`${base}/api/health`, { signal: AbortSignal.timeout(3000) })).status, 200, 'closing MCP leaves the independent local server alive');
-  console.log('MCP smoke check passed: 28 tools, real STDIO, folder creation/filtering/moves/import scope, model-specific design brief, full-plan requirement, protected settings, preset image import, imports, queue, disconnect; 0 provider calls. Creative quality requires human assessment.');
+  console.log(`MCP smoke check passed: ${expected.length} tools, real STDIO, folder creation/filtering/moves/import scope, model-specific design brief, full-plan requirement, protected settings, preset image import, imports, queue, disconnect; 0 provider calls. Creative quality requires human assessment.`);
 } finally {
   await client?.close().catch(() => {});
   await transport?.close().catch(() => {});

@@ -468,7 +468,7 @@ export class LlmAgentManager {
       let turns = 0;
       let toolCallsExecuted = 0;
       let finalSummary = '';
-      const maxSubTurns = Math.min(Math.max(subProfile.maxTurns || 12, 1), 12);
+      const maxSubTurns = Math.min(Math.max(subProfile.maxTurns || 20, 1), 20);
 
       if (subProfile.provider === 'github-copilot') {
         const copilotTools: CopilotToolSpec[] = subTools.map(t => ({

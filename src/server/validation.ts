@@ -272,3 +272,19 @@ export const delegateSubagentSchema = z.object({
   folderId: folderIdSchema.optional(),
   readOnly: z.boolean().optional(),
 }).strict();
+export const clonePresetsSchema = z.object({
+  sourceProjectId: makeName(),
+  targetProjectId: makeName(),
+  mode: z.enum(['full', 'layout_only']).default('full'),
+  presetKeys: z.array(makeEmotionKey()).min(1).max(256).optional(),
+  onlyMissing: z.boolean().optional(),
+  includeFraming: z.boolean().optional(),
+  addTags: makeText().optional(),
+  removeTags: z.array(makeText()).max(64).optional(),
+  replaceTags: z.array(tagReplaceSchema).max(64).optional(),
+  replaceNaturalLanguage: z.array(tagReplaceSchema).max(64).optional(),
+  copyCharacterIdentity: z.boolean().optional(),
+  overrideCharacterTags: makeText().optional(),
+  overrideCharacterNaturalLanguage: makeText().optional(),
+  overrideNegativeTags: makeText().optional(),
+}).strict();

@@ -390,6 +390,15 @@ export async function runAutomation(studio:Studio,tool:string,args:unknown,llmAg
         sourceFingerprint:designSourceFingerprint(res.project),
       };
     }
+    case 'clone_presets_from_character':{
+      const res=studio.clonePresetsFromCharacter(args);
+      return {
+        ok:true,projectId:res.project.id,mode:res.mode,matched:res.matched,updated:res.updated,added:res.added,skipped:res.skipped,totalPresets:res.totalPresets,
+        revision:res.project.revision,sourceRevision:res.project.revision,
+        sourceFingerprint:designSourceFingerprint(res.project),
+        ...('poseGuardNote' in res && res.poseGuardNote ? { poseGuardNote: res.poseGuardNote } : {}),
+      };
+    }
     case 'preview_compiled_prompts':return previewCompiledPrompts(studio,args);
     case 'rename_presets':{
       const res=studio.renamePresets(args);

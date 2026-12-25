@@ -8,6 +8,7 @@ import {
   addPresetPackSchema,
   agentPlanSchema,
   batchSchema,
+  clonePresetsSchema,
   delegateSubagentSchema,
   exportSchema,
   folderListSchema,
@@ -102,14 +103,17 @@ ${DESIGN_WORKFLOW}
 Always read get_design_brief before calling apply_character_plan for any character so sourceRevision/sourceFingerprint/promptContextFingerprint are fresh.
 IMPORTANT TOKEN EFFICIENCY & TIMEOUT PREVENTION:
 - OUTPUT TOKEN SAVING (CRITICAL):
-  1) Editing existing presets? ALWAYS use patch_presets (bulk addTags/removeTags/replaceTags or per-preset partial patches) instead of re-emitting all presets via apply_character_plan!
-  2) Creating new presets? Put shared framing/background/width/height/negativePrompt in presetDefaults, and put shared character exclusions ONCE in top-level negativeTags — NEVER copy-paste identical negativePrompt boilerplate into every preset.
-  3) Non-NAI explanation fields (design prose & presets[].interpretation) are OPTIONAL — omit them or keep them minimal on large packs/outfit variants, and keep V5 naturalLanguage tight (1–2 concrete visual sentences).
-  4) Final reply in Korean MUST be concise (5–10 lines summarizing key changes only — NEVER reprint every preset in a long list/table after saving).
-- PRE-FLIGHT AUDIT:
-  - Call preview_compiled_prompts (compact warnings-only mode by default; pass presetKeys for 1-5 specific presets to inspect full compiled text) before bulk generation or when debugging framing/clothing leaks. Do NOT call read_character or preview_compiled_prompts repeatedly on the same unchanged character.
+  1) Creating an outfit variant from an existing character OR syncing preset sizes (width/height) between characters? ALWAYS call clone_presets_from_character FIRST (mode: 'layout_only' for 0-token instant size sync; mode: 'full' with copyCharacterIdentity/overrideCharacterTags/replaceTags/replaceNaturalLanguage for instant 0-token cloning of 50-200 presets!), then call patch_presets ONLY on the specific presets that need bespoke tweaks. NEVER re-type 50-200 cloned presets from scratch via apply_character_plan!
+  2) Editing existing presets? ALWAYS use patch_presets (bulk addTags/removeTags/replaceTags or per-preset partial patches) instead of re-emitting all presets via apply_character_plan!
+  3) Creating brand-new presets? Put shared framing/background/width/height/negativePrompt in presetDefaults, and put shared character exclusions ONCE in top-level negativeTags — NEVER copy-paste identical negativePrompt boilerplate into every preset.
+  4) Non-NAI explanation fields (design prose & presets[].interpretation) are OPTIONAL — omit them or keep them minimal on large packs/outfit variants, and keep V5 naturalLanguage tight (1–2 concrete visual sentences).
+  5) Final reply in Korean MUST be concise (5–10 lines summarizing key changes only — NEVER reprint every preset in a long list/table after saving).
+- NO REDUNDANT READS (CRITICAL FOR COST):
+  - Both read_character AND get_design_brief ALREADY return every preset's width, height, framing, prompt, naturalLanguage, and negativePrompt. NEVER call both read_character and get_design_brief on the same character, and NEVER call preview_compiled_prompts just to inspect sizes or paginate all presets!
+  - Call preview_compiled_prompts ONLY in compact warnings-only mode (default onlyWarnings: true) for pre-flight conflict checks, or with 1-5 specific presetKeys when debugging.
 - SUB-AGENT DELEGATION (when delegate_subagent is available):
-  - When auditing/inspecting multiple characters (3+) or executing large mechanical/repetitive outfit adaptations & phrasing edits, delegate a coarse-grained subtask to delegate_subagent (set readOnly: true for pure lookup/audit) so your main context stays lean and cheap. For simple tag add/remove/replace on 1 character, call patch_presets directly instead of delegating.
+  - If a task can be finished in 1-2 direct calls with clone_presets_from_character + patch_presets, do it directly instead of delegating (avoids cold cache restart overhead!).
+  - When auditing/inspecting 3+ characters (readOnly: true) or doing large bespoke multi-preset rewrites, delegate ONE coarse subtask per character (do NOT split one character across 3-5 separate delegate_subagent calls).
 - When designing multiple characters, process ONE character at a time (get_design_brief -> apply_character_plan) — NEVER call get_design_brief for many characters in a row before saving plans, or context tokens will snowball! For bulk folder design, the user can also use the "폴더 일괄 설계" tab where each character runs in an isolated minimal-token context.
 - LARGE PRESET BATCHING (CRITICAL): NEVER generate more than ~25 presets in a single apply_character_plan call! Trying to output 50–250 presets in one tool call causes upstream API/OpenRouter timeouts (~8 min limit). Whenever creating or updating 30+ presets, ALWAYS split them into sequential batches of 20–25 presets per apply_character_plan call:
   1) Batch 1: save character design + first 20–25 presets (using presetDefaults & slim optional prose).
@@ -155,8 +159,10 @@ ${DESIGN_WORKFLOW}
 
 [Sub-Agent Directive]
 ${modeRule}
-- Minimize tool calls: use list_characters/read_character/preview_compiled_prompts(onlyWarnings: true) efficiently, and prefer patch_presets over apply_character_plan for edits.
-- Keep your final reply compact, factual, and free of filler.`;
+- CRITICAL TOKEN DISCIPLINE:
+  1) Both read_character and get_design_brief ALREADY include every preset's width, height, framing, prompt, naturalLanguage, and negativePrompt. NEVER call both on the same character, and NEVER paginate preview_compiled_prompts to check sizes!
+  2) For outfit variants or size syncing from another character, ALWAYS call clone_presets_from_character FIRST (0 output tokens!), then call patch_presets ONLY on presets that truly need custom edits.
+  3) Keep your final reply compact, factual, and free of filler.`;
   return prependTopSystemPrompt(studio, body);
 }
 
@@ -208,6 +214,11 @@ export function buildAgentTools(
       name: 'patch_presets',
       description: `기존 프리셋을 최소 출력 토큰으로 부분/일괄 수정 (생략한 prompt·naturalLanguage·negativePrompt·interpretation 100% 보존!). bulk(all/presetKeys/presetIds)로 태그 일괄 추가(addTags)·삭제(removeTags)·치환(replaceTags)·구도·크기·인페인트 일괄 적용, patches[]로 개별 프리셋의 바꿀 필드만 핀포인트 수정.${aiBgEnabled ? '' : ' 현재 배경 모드가 AI 지정이 아니므로 background는 넣지 마세요.'} 수정 전 자동 롤백 스냅샷 저장`,
       parameters: stripBackgroundFromSchema(inlineToolSchema(patchPresetsSchema) as Record<string, unknown>, aiBgEnabled),
+    },
+    {
+      name: 'clone_presets_from_character',
+      description: '★초저비용 0토큰 복제/동기화 도구: 다른 캐릭터(sourceProjectId)의 프리셋(키·라벨·width/height·framing·prompt·naturalLanguage·negativePrompt 등)을 대상 캐릭터(targetProjectId)로 서버에서 즉시 복제(mode: "full", 의상 태그/자연어 일괄 치환 및 외형 복사 옵션 포함)하거나, 이미지 크기(width/height)만 1:1 동기화(mode: "layout_only")합니다. 복장 바리에이션 제작·크기 맞추기 시 수백 개 프리셋을 생으로 다시 쓰지 말고 반드시 이 도구를 먼저 쓰세요! (이미지·시드·레퍼런스는 복사하지 않음, 자동 롤백 스냅샷 저장)',
+      parameters: inlineToolSchema(clonePresetsSchema),
     },
     {
       name: 'preview_compiled_prompts',
@@ -407,6 +418,10 @@ export async function executeAgentTool(
               existingPrompt: p.existingPrompt,
               existingFraming: p.existingFraming,
               existingBackground: p.existingBackground,
+              existingWidth: p.existingWidth,
+              existingHeight: p.existingHeight,
+              ...(p.existingNaturalLanguage ? { existingNaturalLanguage: p.existingNaturalLanguage } : {}),
+              ...(p.existingNegativePrompt ? { existingNegativePrompt: p.existingNegativePrompt } : {}),
               detachCharacterDesign: p.detachCharacterDesign,
               characterPosition: p.characterPosition,
               useCharacterCoords: p.useCharacterCoords,
@@ -523,6 +538,28 @@ export async function executeAgentTool(
           },
         };
       }
+      case 'clone_presets_from_character': {
+        const res = studio.clonePresetsFromCharacter(args);
+        const savedFp = designSourceFingerprint(res.project);
+        turnCtx?.agentMutatedFingerprints.set(res.project.id, savedFp);
+        return {
+          ok: true,
+          body: {
+            ok: true,
+            projectId: res.project.id,
+            mode: res.mode,
+            matched: res.matched,
+            updated: res.updated,
+            added: res.added,
+            skipped: res.skipped,
+            totalPresets: res.totalPresets,
+            revision: res.project.revision,
+            sourceRevision: res.project.revision,
+            sourceFingerprint: savedFp,
+            ...('poseGuardNote' in res && res.poseGuardNote ? { poseGuardNote: res.poseGuardNote } : {}),
+          },
+        };
+      }
       case 'preview_compiled_prompts':
         return { ok: true, body: previewCompiledPrompts(studio, args) };
       case 'read_character': {
@@ -567,7 +604,28 @@ export async function executeAgentTool(
             }),
             presets: p.presets.map(s => {
               const completed = Boolean(s.resultAssetId && assetIds.has(s.resultAssetId));
-              return { id: s.id, key: s.key, label: s.label, enabled: s.enabled, detachCharacterDesign: Boolean(s.detachCharacterDesign), basePrompt: s.basePrompt ?? '', characterPosition: s.characterPosition ?? null, useCharacterCoords: s.useCharacterCoords ?? null, characters: s.characters ?? [], hasImage: completed, assetStatus: completed ? ('completed' as const) : ('uncreated' as const), hasAlert: Boolean(completed && s.resultAssetId && unseenIds.has(s.resultAssetId)), resultAssetId: s.resultAssetId ?? null, framing: s.framing ?? '', background: s.background ?? '', prompt: s.prompt };
+              return {
+                id: s.id,
+                key: s.key,
+                label: s.label,
+                enabled: s.enabled,
+                detachCharacterDesign: Boolean(s.detachCharacterDesign),
+                basePrompt: s.basePrompt ?? '',
+                characterPosition: s.characterPosition ?? null,
+                useCharacterCoords: s.useCharacterCoords ?? null,
+                characters: s.characters ?? [],
+                hasImage: completed,
+                assetStatus: completed ? ('completed' as const) : ('uncreated' as const),
+                hasAlert: Boolean(completed && s.resultAssetId && unseenIds.has(s.resultAssetId)),
+                resultAssetId: s.resultAssetId ?? null,
+                framing: s.framing ?? '',
+                background: s.background ?? '',
+                width: s.width ?? null,
+                height: s.height ?? null,
+                prompt: s.prompt,
+                ...(s.naturalLanguage ? { naturalLanguage: s.naturalLanguage } : {}),
+                ...(s.negativePrompt ? { negativePrompt: s.negativePrompt } : {}),
+              };
             }),
           },
         };

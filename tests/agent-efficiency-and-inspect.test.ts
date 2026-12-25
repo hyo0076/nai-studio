@@ -9,7 +9,7 @@ import { Studio } from '../src/server/studio.js';
 import { runAutomation } from '../src/server/index.js';
 import { LlmAgentManager } from '../src/server/llm-agent.js';
 import { previewCompiledPrompts } from '../src/server/prompt-audit.js';
-import { buildAgentTools } from '../src/server/llm-tools.js';
+import { buildAgentTools, createAgentTurnContext, executeAgentTool } from '../src/server/llm-tools.js';
 import { mechanicalPlan } from './helpers.js';
 
 test('patch_presets applies bulk tag/field diffs and per-preset patches while preserving untouched fields and rollback snapshots', () => {
@@ -427,5 +427,102 @@ test('Windows .cmd launchers use strict CRLF line endings with no UTF-8 BOM', ()
     const text = buf.toString('utf8');
     assert.ok(text.includes('\r\n'), `${file} must use CRLF`);
     assert.equal(/(?<!\r)\n/.test(text), false, `${file} must not contain bare LF`);
+  }
+});
+
+test('read_character & get_design_brief include preset width/height/naturalLanguage and clone_presets_from_character clones & syncs at 0 output tokens', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-clone-presets-'));
+  try {
+    const store = new Store(dir, randomBytes(32));
+    const studio = new Studio(store, { startWorker: false });
+    studio.saveSettings({ model: 'v5-full', background: 'white' });
+
+    const source = studio.createProject({ name: '원본 무무', sheet: '차분한 성인 여성', includeDefaultPresets: false });
+    studio.addPreset(source.id, { key: 'neutral', label: '기본', prompt: 'school uniform, smile', naturalLanguage: 'She wears a school uniform and smiles calmly.', negativePrompt: 'hat', framing: 'upper body', width: 1024, height: 1024 });
+    studio.addPreset(source.id, { key: 'lying', label: '누움', prompt: 'school uniform, on back', naturalLanguage: 'She lies back in her school uniform.', framing: 'full body', width: 1216, height: 832 });
+    studio.updateProject(source.id, { characterTags: '1girl, pink hair, school uniform', characterNaturalLanguage: 'A calm girl in a school uniform.', negativeTags: 'glasses' });
+    studio.setPresetSeed({ projectId: source.id, presetKey: 'neutral', seed: 777777 });
+
+    // 1. Both read_character and get_design_brief expose width, height, naturalLanguage, negativePrompt!
+    const turnCtx = createAgentTurnContext(studio);
+    const readRes = await executeAgentTool(studio, 'read_character', { projectId: source.id }, false, turnCtx);
+    assert.equal(readRes.ok, true);
+    const readBody = readRes.body as any;
+    const readNeutral = readBody.presets.find((p: any) => p.key === 'neutral');
+    const readLying = readBody.presets.find((p: any) => p.key === 'lying');
+    assert.equal(readNeutral.width, 1024);
+    assert.equal(readNeutral.height, 1024);
+    assert.equal(readNeutral.naturalLanguage, 'She wears a school uniform and smiles calmly.');
+    assert.equal(readNeutral.negativePrompt, 'hat');
+    assert.equal(readLying.width, 1216);
+    assert.equal(readLying.height, 832);
+
+    const briefRes = await executeAgentTool(studio, 'get_design_brief', { projectId: source.id }, false, turnCtx);
+    assert.equal(briefRes.ok, true);
+    const briefNeutral = (briefRes.body as any).requiredPresets.find((p: any) => p.key === 'neutral');
+    assert.equal(briefNeutral.existingWidth, 1024);
+    assert.equal(briefNeutral.existingHeight, 1024);
+    assert.equal(briefNeutral.existingNaturalLanguage, 'She wears a school uniform and smiles calmly.');
+    assert.equal(briefNeutral.existingNegativePrompt, 'hat');
+
+    // 2. Full clone with server-side outfit replacement + identity copy (never copies seeds or images!)
+    const maid = studio.createProject({ name: '메이드 무무', sheet: '메이드 복장 버전', includeDefaultPresets: false });
+    const fullClone = await executeAgentTool(studio, 'clone_presets_from_character', {
+      sourceProjectId: source.id,
+      targetProjectId: maid.id,
+      mode: 'full',
+      copyCharacterIdentity: true,
+      replaceTags: [{ from: 'school uniform', to: 'maid outfit' }],
+      replaceNaturalLanguage: [{ from: 'school uniform', to: 'frilly maid outfit' }],
+    }, false, turnCtx);
+    assert.equal(fullClone.ok, true);
+    assert.equal((fullClone.body as any).added, 2);
+    const savedMaid = studio.project(maid.id);
+    assert.ok(savedMaid.characterTags.includes('maid outfit') && !savedMaid.characterTags.includes('school uniform'));
+    assert.ok(savedMaid.characterNaturalLanguage?.includes('frilly maid outfit'));
+    assert.equal(savedMaid.negativeTags, 'glasses');
+    const maidNeutral = savedMaid.presets.find(p => p.key === 'neutral')!;
+    const maidLying = savedMaid.presets.find(p => p.key === 'lying')!;
+    assert.equal(maidNeutral.width, 1024);
+    assert.equal(maidNeutral.height, 1024);
+    assert.equal(maidNeutral.seed, null, 'Seeds must never be cloned');
+    assert.ok(maidNeutral.prompt.includes('maid outfit'));
+    assert.ok(maidNeutral.naturalLanguage?.includes('frilly maid outfit'));
+    assert.equal(maidLying.width, 1216);
+    assert.equal(maidLying.height, 832);
+
+    // 3. layout_only sync copies ONLY width/height onto matching keys without touching prompts/seeds
+    const bunny = studio.createProject({ name: '바니걸 무무', includeDefaultPresets: false });
+    studio.addPreset(bunny.id, { key: 'neutral', label: '기본', prompt: 'playboy bunny, smile', width: 832, height: 1216 });
+    studio.addPreset(bunny.id, { key: 'lying', label: '누움', prompt: 'playboy bunny, on back', width: 832, height: 1216 });
+    studio.setPresetSeed({ projectId: bunny.id, presetKey: 'neutral', seed: 12345 });
+    const layoutSync = await executeAgentTool(studio, 'clone_presets_from_character', {
+      sourceProjectId: source.id,
+      targetProjectId: bunny.id,
+      mode: 'layout_only',
+    }, false, turnCtx);
+    assert.equal(layoutSync.ok, true);
+    assert.equal((layoutSync.body as any).updated, 2);
+    const syncedBunny = studio.project(bunny.id);
+    assert.equal(syncedBunny.presets.find(p => p.key === 'neutral')!.width, 1024);
+    assert.equal(syncedBunny.presets.find(p => p.key === 'neutral')!.height, 1024);
+    assert.equal(syncedBunny.presets.find(p => p.key === 'neutral')!.prompt, 'playboy bunny, smile');
+    assert.equal(syncedBunny.presets.find(p => p.key === 'neutral')!.seed, 12345);
+    assert.equal(syncedBunny.presets.find(p => p.key === 'lying')!.width, 1216);
+    assert.equal(syncedBunny.presets.find(p => p.key === 'lying')!.height, 832);
+
+    // 4. Style injection via clone_presets_from_character is strictly rejected, and readOnly subagent never sees it
+    const badClone = await executeAgentTool(studio, 'clone_presets_from_character', {
+      sourceProjectId: source.id,
+      targetProjectId: bunny.id,
+      mode: 'full',
+      addTags: 'watercolor style',
+    }, false, turnCtx);
+    assert.equal(badClone.ok, false);
+    assert.equal(buildAgentTools(studio, false, 'chat', { readOnly: true }).some(t => t.name === 'clone_presets_from_character'), false);
+
+    store.close();
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });
