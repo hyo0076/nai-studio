@@ -17,6 +17,37 @@ export interface ReleaseEntry {
 
 export const RELEASE_CHANGELOG: ReleaseEntry[] = [
   {
+    version: '0.3.16',
+    date: '2026-12-25',
+    headline: '도트 그림(Pixel Art) 무손실 내보내기 & 실시간 비교 미리보기, 0토큰 프리셋 복제·크기 동기화(clone_presets_from_character)로 AI 비용 대폭 절감 & Windows 실행기 안정화',
+    items: [
+      {
+        title: '도트 그림으로 변환 내보내기 (Pixel Art · 무손실 WebP/PNG · 실시간 비교 미리보기)',
+        summary: '고화질 원본 일러스트는 그대로 보존한 채, 내보낼 때 모든 에셋을 일관된 픽셀 격자의 도트 그림으로 일괄 변환해 저장할 수 있어요. 4종 추천 프리셋(GBA 초상화 / 고화질 도트 / RPG 스프라이트 / 게임보이 4색 휘도 매핑), 자동 최적화·파스텔·NES·PICO-8·게임보이 팔레트, Bayer 4×4 격자·Floyd-Steinberg·셀(없음) 디더링, 1×~8× 최근접 이웃(Nearest-Neighbor) 확대, 하드 알파 컷, 투명 배경용 1px 어두운 도트 외곽선 추가까지 모두 지원하며, 도트 경계가 뭉개지지 않도록 무손실 WebP/PNG로 저장돼요.',
+        howToUse: '하단 [내보내기] 또는 상단 [폴더 에셋 내보내기]에서 [도트 그림으로 변환] 스위치를 켜세요. 원본 vs 도트 변환 실시간 비교 미리보기(◀/▶로 다른 감정 슬롯 확인 가능)를 보면서 격자 크기·색상 수·디더링을 고른 뒤 바로 일괄 변환해 ZIP 또는 [폴더 열기]로 받아 쓰세요.',
+        whereToFind: '하단 고정 바 [내보내기] / 상단 [폴더 에셋 내보내기] → [도트 그림으로 변환 (Pixel Art · 무손실 저장)]',
+        aiSupport: '외부 MCP와 내장 AI 에이전트의 export_assets 호출에서도 pixelArt 옵션을 전달해 도트 일괄 내보내기가 가능해요.',
+        manualControl: '프리셋 4종 원클릭 적용 후 격자 크기(32~256px), 색상 수(4~64색), 선명도 보정, 배율(1×~8×), 무손실 WebP/PNG, 하드 알파 및 1px 외곽선을 실시간 미리보기를 보며 자유롭게 조절할 수 있어요.',
+      },
+      {
+        title: '0토큰 프리셋 복제·크기 동기화 (clone_presets_from_character) & AI·보조 모델 비용 추가 절감',
+        summary: '다른 캐릭터의 대량 프리셋(키·라벨·크기·구도·프롬프트·V5 자연어·네거티브)을 AI가 처음부터 다시 타이핑하지 않고 서버에서 0출력토큰·0.01초 만에 즉시 통복사(의상 태그·자연어 일괄 치환 옵션 포함)하거나 이미지 크기(width/height)만 1:1 동기화할 수 있는 clone_presets_from_character 도구를 추가했어요. 또한 read_character와 get_design_brief에 각 프리셋의 width·height·naturalLanguage·negativePrompt를 포함해 크기 확인용 중복 조회를 없앴고, 보조 하위 에이전트의 턴 상한을 12→20으로 높여 대형 캐릭터 작업 시 콜드 재시작으로 인한 캐시 손실을 방지했어요.',
+        howToUse: '"A 캐릭터(176프리셋)를 기반으로 메이드 복장 새 캐릭터 만들고 크기·구도도 똑같이 맞춰줘" 또는 "B 캐릭터 이미지 크기를 A 캐릭터와 똑같이 맞춰줘"처럼 자연어로 지시하면 AI가 clone_presets_from_character로 즉시 복제·동기화한 뒤 필요한 슬롯만 patch_presets로 최소 토큰 수정해요.',
+        whereToFind: '내장 [AI 에이전트] (메인 & 보조 모델) 및 외부 MCP(Codex·Antigravity·RisuAI)의 clone_presets_from_character 도구',
+        aiSupport: '내장 AI 에이전트와 외부 MCP(29개 도구) 모두 지원해요. 실행 전 자동 롤백 스냅샷이 저장되며, 이미지·시드·레퍼런스는 복사하지 않고 화풍/배경 보호 규칙도 동일하게 적용돼요.',
+        manualControl: '복제·동기화 후 마음에 들지 않으면 캐릭터 [롤백] 버튼으로 작업 직전 상태로 즉시 되돌릴 수 있어요.',
+      },
+      {
+        title: 'Windows .cmd 실행기 CRLF 정규화 및 릴리즈 패키저 자동 검증',
+        summary: 'Nyoru-Studio.cmd / NAI-Studio.cmd / Stop-Nyoru-Studio.cmd / Stop-NAI-Studio.cmd 실행 파일이 LF 줄바꿈으로 저장되어 한국어 Windows(CP949) cmd.exe에서 chcp 65001 실행 시 명령어 줄이 깨지던 문제를 해결했어요. 4개 실행기를 엄격한 CRLF(무BOM) + goto 라벨 구조로 정비하고 릴리즈 패키징 시 자동 정규화하도록 보강했어요.',
+        howToUse: 'ZIP 압축을 푼 뒤 Nyoru-Studio.cmd를 더블클릭하면 별도 설정 없이 바로 안정적으로 실행돼요.',
+        whereToFind: '앱 루트 폴더의 Nyoru-Studio.cmd / Stop-Nyoru-Studio.cmd',
+        aiSupport: '자동 테스트로 모든 .cmd 실행기의 CRLF 및 무BOM 상태를 상시 검증해요.',
+        manualControl: '기존 data 폴더와 설정은 100% 그대로 유지돼요.',
+      },
+    ],
+  },
+  {
     version: '0.3.15',
     date: '2026-12-24',
     headline: '보조(경량) 하위 에이전트 위임, 내장 AI 프롬프트 캐싱·부분 패치·충돌 감지기, 공식 GitHub Copilot SDK 로그인, WebP 프리셋·폴더 열기 & 대형 DB 초고속 경량화',
