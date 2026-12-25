@@ -2,16 +2,16 @@ import './uv-bootstrap.js';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import multer from 'multer';
 import { spawn } from 'node:child_process';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync, statSync } from 'node:fs';
-import { readFile, stat } from 'node:fs/promises';
+import { lstat, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z, ZodError } from 'zod';
 import { BUILTIN_MODULE_VERSION, Store } from './store.js';
 import { Studio, StudioError } from './studio.js';
 import { EMOTIONS, type Job, type Asset, type Project, type StylePreset, type GuideModule, type InpaintMask } from '../shared/types.js';
-import { name, settingsSchema, batchSchema, exportSchema, pixelArtPreviewSchema, projectCreateSchema, agentPlanSchema, manageReferencesSchema, mcpRunAgentSchema, validateAgentTags, folderIdSchema, folderListSchema, importCharacterFilesSchema } from './validation.js';
+import { name, text, settingsSchema, batchSchema, exportSchema, pixelArtPreviewSchema, projectCreateSchema, agentPlanSchema, manageReferencesSchema, mcpRunAgentSchema, validateAgentTags, folderIdSchema, folderListSchema, importCharacterFilesSchema } from './validation.js';
 import { convertToPixelArt } from './pixel-art.js';
 import { mcpFolderId } from './mcp-schema.js';
 import { buildDesignBrief, DEFAULT_GUIDE_MODULES } from './design-workflow.js';
@@ -22,16 +22,77 @@ import { importPresetImage } from './codex-repair.js';
 import { previewCompiledPrompts } from './prompt-audit.js';
 import { createHttpMcp } from './http-mcp.js';
 import { checkGithubUpdate, applyGithubUpdate } from './updater.js';
-import { LlmAgentManager, llmProfileCreateSchema, llmProfilePatchSchema } from './llm-agent.js';
+import { LlmAgentManager, llmProfileCreateSchema, llmProfilePatchSchema, validateLlmBaseUrlError } from './llm-agent.js';
 import { parseRisuPresetFile, renderRisuPresetPrompt } from './risup.js';
 import { inspectStudioStorage, cleanupStudioStorage, WebpCompressionManager } from './storage-cleanup.js';
+import { loadHexToken, redactSecrets, sameSecret } from './security.js';
+import { UUID_PATTERN, assertRealFileInsideDir, isPathInsideDir, readBoundedLocalFile, resolveInsideDir } from './path-safety.js';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 export const PORT = Number(process.env.NAI_STUDIO_PORT ?? 3210);
 export const DATA_DIR = process.env.NAI_STUDIO_DATA_DIR ?? path.join(ROOT, 'data');
 const PKG_VERSION = (() => { try { return (JSON.parse(readFileSync(path.join(ROOT, 'package.json'), 'utf8')) as { version?: string }).version ?? '0.3.3'; } catch { return '0.3.3'; } })();
-const uuid = /^[a-f0-9-]{36}$/i;
-function sameSecret(a: string, b: string) { const aa=Buffer.from(a),bb=Buffer.from(b);return aa.length===bb.length&&timingSafeEqual(aa,bb); }
+
+function createMemoryUpload(maxFileBytes: number, maxTotalBytes: number, maxFiles: number) {
+  const uploadTotals = new WeakMap<Request, number>();
+  const storage: multer.StorageEngine = {
+    _handleFile(req, file, callback) {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      let done = false;
+      file.stream.on('data', (chunk: Buffer) => {
+        if (done) return;
+        size += chunk.length;
+        const total = (uploadTotals.get(req) ?? 0) + chunk.length;
+        uploadTotals.set(req, total);
+        if (size > maxFileBytes || total > maxTotalBytes) {
+          done = true;
+          chunks.length = 0;
+          file.stream.resume();
+          callback(new multer.MulterError('LIMIT_FILE_SIZE'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      file.stream.on('end', () => { if (!done) { done = true; callback(null, { buffer: Buffer.concat(chunks), size }); } });
+      file.stream.on('error', error => { if (!done) { done = true; callback(error); } });
+    },
+    _removeFile(_req, file, callback) {
+      delete (file as Partial<Express.Multer.File>).buffer;
+      callback(null);
+    },
+  };
+  return multer({ storage, limits: { fileSize: maxFileBytes, files: maxFiles, fields: 10, fieldSize: 1024 * 1024 } });
+}
+
+const ALLOWED_IMPORT_EXT_RE = /\.(png|charx|json|txt|md|tar|zip)$/i;
+const MAX_IMPORT_FILE_BYTES = 200 * 1024 * 1024;
+const MAX_IMPORT_BATCH_BYTES = 500 * 1024 * 1024;
+
+async function readSafeImportFile(filename: string, maxFileBytes: number, remainingBatchBytes: number): Promise<Buffer> {
+  try {
+    const { buffer } = await readBoundedLocalFile(filename, {
+      allowedExtRe: ALLOWED_IMPORT_EXT_RE,
+      maxBytes: maxFileBytes,
+      maxBatchRemainingBytes: remainingBatchBytes,
+      messages: {
+        invalidPath: '파일 경로는 이 PC의 절대 경로여야 합니다.',
+        invalidExt: '지원하지 않는 가져오기 형식입니다.',
+        notFound: '가져올 파일을 찾을 수 없습니다.',
+        invalidTarget: '지원하지 않는 가져오기 파일 대상입니다.',
+        tooLarge: '200MB 이하의 파일만 가져올 수 있습니다.',
+        batchTooLarge: '한 번에 최대 500MB까지 가져올 수 있습니다.',
+        changed: '파일이 읽는 도중 변경되었습니다. 다시 시도하세요.',
+      },
+    });
+    return buffer;
+  } catch (error) {
+    if (error instanceof StudioError) throw error;
+    const status = (error as { status?: number }).status;
+    if (status) throw new StudioError(error instanceof Error ? error.message : '파일을 읽을 수 없습니다.', status);
+    throw error;
+  }
+}
 export function integrationInfo(port = PORT) {
   const script=path.join(ROOT,'dist','server','mcp.js');
   return { name:'nai-studio',url:`http://127.0.0.1:${port}`,command:process.execPath,args:[script],
@@ -50,26 +111,29 @@ function openLocalFolder(folderPath: string) {
 
 export function createApp(studio: Studio, options: { port?: number; automationToken?: string; shutdown?: () => void; llmAgent?: LlmAgentManager; openFolder?: (folderPath: string) => void } = {}) {
   const app=express(),csrf=randomBytes(32).toString('hex');
-  const tokenPath=path.join(studio.store.dataDir,'mcp-token');
-  const automationToken=options.automationToken??(existsSync(tokenPath)?readFileSync(tokenPath,'utf8').trim():randomBytes(32).toString('hex'));
-  if(!options.automationToken&&!existsSync(tokenPath))writeFileSync(tokenPath,automationToken,{mode:0o600,flag:'wx'});
-  const llmAgent=options.llmAgent??new LlmAgentManager();
+  const automationToken=options.automationToken!==undefined
+    ? options.automationToken.trim()
+    : loadHexToken(studio.store.dataDir,'mcp-token','MCP 연결 인증 파일이 손상되었습니다.');
+  if(!automationToken)throw new Error('자동화 인증 토큰이 비어 있습니다.');
+  const llmAgent=options.llmAgent??new LlmAgentManager({selfPort:options.port});
   const webpCompressor=new WebpCompressionManager();
   const httpMcp=createHttpMcp(studio.store.dataDir,(tool,args)=>runAutomation(studio,tool,args,llmAgent));
   app.disable('x-powered-by');
   app.use((req,res,next)=>{
-    const host=/^(127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?$/i.exec(req.headers.host??'');
-    if(!host||(host[2]&&(Number(host[2])<1||Number(host[2])>65535)))return res.status(403).json({error:'로컬 PC에서만 접근할 수 있습니다.'});
+    const host=/^(127\.0\.0\.1|localhost|\[::1\])(?::([1-9][0-9]{0,4}))?$/i.exec(req.headers.host??'');
+    if(!host||(host[2]&&Number(host[2])>65535))return res.status(403).json({error:'로컬 PC에서만 접근할 수 있습니다.'});
     res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Referrer-Policy','no-referrer');
-    res.setHeader('Content-Security-Policy',"default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'");
-    if(req.path.startsWith('/api/'))res.setHeader('Cache-Control','no-store');
+    res.setHeader('Content-Security-Policy',"default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'");
+    if(req.path.startsWith('/api/')||req.path.startsWith('/automation/'))res.setHeader('Cache-Control','no-store');
     next();
   });
   // Only the authenticated MCP URL accepts RisuAI origins. Browser APIs retain their existing origin and CSRF checks.
   app.use('/mcp',httpMcp.router);
   app.use((req,res,next)=>{
     const origin=req.get('origin');
-    if(origin){try{const u=new URL(origin);if(!['127.0.0.1','localhost'].includes(u.hostname)||!['http:','https:'].includes(u.protocol))return res.status(403).json({error:'허용되지 않은 요청 출처입니다.'});}catch{return res.status(403).json({error:'올바르지 않은 요청 출처입니다.'});}}
+    if(origin){try{const u=new URL(origin);if(u.origin!==origin||!['127.0.0.1','localhost','[::1]'].includes(u.hostname)||!['http:','https:'].includes(u.protocol))return res.status(403).json({error:'허용되지 않은 요청 출처입니다.'});}catch{return res.status(403).json({error:'올바르지 않은 요청 출처입니다.'});}}
+    const fetchSite=req.get('sec-fetch-site')?.toLowerCase();
+    if(fetchSite==='cross-site'&&((req.path.startsWith('/api/')&&req.path!=='/api/health')||req.path.startsWith('/automation/')))return res.status(403).json({error:'허용되지 않은 요청 출처입니다.'});
     next();
   });
   app.use(express.json({limit:'12mb'}));
@@ -140,7 +204,7 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.post('/api/update-apply',async(_req,res)=>res.json(await applyGithubUpdate(ROOT,studio.store.settings.githubRepo)));
   app.post('/api/styles/:id/apply',(req,res)=>res.json(studio.applyStyle(String(req.params.id))));
   const styleGenerationSchema=settingsSchema.omit({stylePrompt:true,qualityPrompt:true,suffixPrompt:true,negativePrompt:true}).partial();
-  app.post('/api/styles',(req,res)=>{const spec=z.object({name,stylePrompt:z.string(),qualityPrompt:z.string(),suffixPrompt:z.string(),negativePrompt:z.string(),generation:styleGenerationSchema.optional()}).strict().parse(req.body);res.json(studio.store.put('styles',{...spec,id:randomBytes(16).toString('hex')}));});
+  app.post('/api/styles',(req,res)=>{const spec=z.object({name,stylePrompt:text,qualityPrompt:text,suffixPrompt:text,negativePrompt:text,generation:styleGenerationSchema.optional()}).strict().parse(req.body);res.json(studio.store.put('styles',{...spec,id:randomBytes(16).toString('hex')}));});
   app.delete('/api/styles/:id',(req,res)=>{studio.store.remove('styles',String(req.params.id));res.json({ok:true});});
   app.post('/api/modules',(req,res)=>{const spec=z.object({name,description:z.string().max(1000).optional(),content:z.string().max(100000),enabled:z.boolean().optional()}).strict().parse(req.body);const ts=new Date().toISOString();res.status(201).json(studio.store.put<GuideModule>('modules',{id:randomBytes(16).toString('hex'),name:spec.name,description:spec.description?.trim()??'',content:spec.content,enabled:spec.enabled??true,builtin:false,createdAt:ts,updatedAt:ts}));});
   app.patch('/api/modules/:id',(req,res)=>{const modId=String(req.params.id);const existing=studio.store.get<GuideModule>('modules',modId);if(!existing)throw new StudioError('모듈을 찾을 수 없습니다.',404);const patch=z.object({name:name.optional(),description:z.string().max(1000).optional(),content:z.string().max(100000).optional(),enabled:z.boolean().optional()}).strict().parse(req.body);const userEdited=existing.builtin?(existing.userEdited||(patch.content!==undefined&&patch.content!==existing.content)):undefined;res.json(studio.store.put<GuideModule>('modules',{...existing,...patch,id:existing.id,builtin:existing.builtin,...(existing.builtin?{userEdited,builtinVersion:existing.builtinVersion}:{}),updatedAt:new Date().toISOString()}));});
@@ -153,8 +217,8 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.post('/api/accounts/:id/activate',(req,res)=>{const a=studio.store.accounts().find(a=>a.id===req.params.id);if(!a)throw new StudioError('계정을 찾을 수 없습니다.',404);studio.store.setMeta('activeAccountId',a.id);res.json(a);});
   // Browser-only built-in Direct API AI Agent endpoints (strictly isolated from external MCP & /automation).
   app.get('/api/llm/profiles',(_req,res)=>res.json(studio.store.listLlmProfiles()));
-  app.post('/api/llm/profiles',(req,res)=>res.status(201).json(studio.store.addLlmProfile(llmProfileCreateSchema.parse(req.body))));
-  app.patch('/api/llm/profiles/:id',(req,res)=>res.json(studio.store.updateLlmProfile(String(req.params.id),llmProfilePatchSchema.parse(req.body))));
+  app.post('/api/llm/profiles',(req,res)=>{const spec=llmProfileCreateSchema.parse(req.body);if(options.port!==undefined&&((spec.provider!=='vertex'&&spec.provider!=='github-copilot')||spec.baseUrl)){const err=validateLlmBaseUrlError(spec.baseUrl,options.port);if(err)throw new StudioError(err,400);}res.status(201).json(studio.store.addLlmProfile(spec));});
+  app.patch('/api/llm/profiles/:id',(req,res)=>{const patch=llmProfilePatchSchema.parse(req.body);if(options.port!==undefined&&patch.baseUrl){const err=validateLlmBaseUrlError(patch.baseUrl,options.port);if(err)throw new StudioError(err,400);}res.json(studio.store.updateLlmProfile(String(req.params.id),patch));});
   app.delete('/api/llm/profiles/:id',(req,res)=>{studio.store.deleteLlmProfile(String(req.params.id));res.json({ok:true});});
   app.post('/api/llm/profiles/:id/test',async(req,res)=>res.json(await llmAgent.testProfile(studio,String(req.params.id))));
   app.get('/api/llm/copilot/status',async(_req,res)=>res.json(await llmAgent.copilotStatus(studio)));
@@ -175,23 +239,11 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.post('/api/llm/runs/:id/undo',(req,res)=>res.json(llmAgent.undoChatTurn(studio,String(req.params.id),req.body)));
   app.post('/api/llm/runs/:id/cancel',(req,res)=>res.json(llmAgent.cancelRun(studio,String(req.params.id))));
   app.post('/api/llm/runs/:id/resume',(req,res)=>res.json(llmAgent.resumeRun(studio,String(req.params.id))));
-  const uploadTotals=new WeakMap<Request,number>();
-  const storage:multer.StorageEngine={
-    _handleFile(req,file,callback){
-      const chunks:Buffer[]=[];let size=0,done=false;
-      file.stream.on('data',(chunk:Buffer)=>{
-        if(done)return;size+=chunk.length;const total=(uploadTotals.get(req)??0)+chunk.length;uploadTotals.set(req,total);
-        if(total>500*1024*1024){done=true;chunks.length=0;callback(new multer.MulterError('LIMIT_FILE_SIZE'));return;}
-        chunks.push(chunk);
-      });
-      file.stream.on('end',()=>{if(!done){done=true;callback(null,{buffer:Buffer.concat(chunks),size});}});
-      file.stream.on('error',error=>{if(!done){done=true;callback(error);}});
-    },
-    _removeFile(_req,file,callback){delete (file as Partial<Express.Multer.File>).buffer;callback(null);}
-  };
-  const upload=multer({storage,limits:{fileSize:200*1024*1024,files:110,fields:10,fieldSize:1024*1024}});
+  const importUpload=createMemoryUpload(200*1024*1024,500*1024*1024,110);
+  const assetUpload=createMemoryUpload(32*1024*1024,32*1024*1024,1);
+  const presetUpload=createMemoryUpload(16*1024*1024,16*1024*1024,1);
   app.use('/api/import',(req,res,next)=>{if(Number(req.headers['content-length']??0)>500*1024*1024)return res.status(413).json({error:'한 번에 최대 500MB까지 가져올 수 있습니다.'});next();});
-  app.post('/api/import',upload.array('files',110),async(req,res)=>{
+  app.post('/api/import',importUpload.array('files',110),async(req,res)=>{
     const rawFolderId=req.body.folderId;
     const folderId=folderIdSchema.parse(rawFolderId===undefined||rawFolderId===''||rawFolderId==='null'?null:rawFolderId);
     if(folderId)studio.folder(folderId);
@@ -199,10 +251,12 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
     for(const file of (req.files as Express.Multer.File[]??[])){try{const result=await studio.importFile(Buffer.from(file.originalname,'latin1').toString('utf8'),file.buffer,folderId);all.projects.push(...result.projects);all.styles.push(...result.styles);all.warnings.push(...result.warnings);}catch(e){all.warnings.push(`${file.originalname}: ${e instanceof Error?e.message:'불러오기 실패'}`);}}
     res.json(all);
   });
-  app.post('/api/projects/:id/assets',upload.single('file'),async(req,res)=>{
+  app.use('/api/projects/:id/assets',(req,res,next)=>{if(req.method==='POST'&&Number(req.headers['content-length']??0)>34*1024*1024)return res.status(413).json({error:'파일 크기가 허용 제한(32MB)을 넘었습니다.'});next();});
+  app.post('/api/projects/:id/assets',assetUpload.single('file'),async(req,res)=>{
     if(!req.file)throw new StudioError('이미지 파일을 선택하세요.');
     const kind=z.enum(['imported','reference','edited']).parse(req.body.kind??'imported');
-    res.status(201).json(await studio.saveAsset(String(req.params.id),req.body.presetId||null,req.file.buffer,kind,req.file.originalname,kind!=='reference'));
+    const origName=Buffer.from(req.file.originalname,'latin1').toString('utf8');
+    res.status(201).json(await studio.saveAsset(String(req.params.id),req.body.presetId||null,req.file.buffer,kind,origName,kind!=='reference'));
   });
   // Browser-only RisuAI prompt preset (.risup/.risupreset/.json) & variable controller endpoints (isolated from MCP)
   // Built-in preset stays usable even when allowMcpAgentCall is enabled; external .risup imports & presets lock for license protection.
@@ -212,7 +266,8 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
     throw new StudioError('외부 AI(MCP)의 내장 AI 에이전트 호출이 허용된 상태에서는 라이선스 보호를 위해 외부 RisuAI 프리셋 기능을 사용할 수 없습니다. 기본 내장 프리셋은 계속 사용할 수 있어요.', 403);
   };
   app.get('/api/llm/risu-presets',(_req,res)=>res.json(studio.store.listRisuPresets()));
-  app.post('/api/llm/risu-presets/import',upload.single('file'),(req,res)=>{
+  app.use('/api/llm/risu-presets/import',(req,res,next)=>{if(req.method==='POST'&&Number(req.headers['content-length']??0)>18*1024*1024)return res.status(413).json({error:'프리셋 파일 크기가 허용 제한(16MB)을 넘었습니다.'});next();});
+  app.post('/api/llm/risu-presets/import',presetUpload.single('file'),(req,res)=>{
     assertRisuPresetAllowed();
     if(!req.file)throw new StudioError('불러올 .risup / .risupreset / .json 파일을 선택하세요.');
     const origName=Buffer.from(req.file.originalname,'latin1').toString('utf8');
@@ -245,7 +300,7 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
     const folderId=rawId==='unfiled'?null:rawId;
     const bundle=await studio.exportFolderBundle(folderId);
     res.setHeader('Content-Type','application/zip');
-    res.setHeader('Content-Disposition',`attachment; filename*=UTF-8''${encodeURIComponent(bundle.filename)}`);
+    res.setHeader('Content-Disposition',`attachment; filename="folder-full-backup.zip"; filename*=UTF-8''${encodeURIComponent(bundle.filename)}`);
     res.send(bundle.buffer);
   });
   app.delete('/api/assets/:id',async(req,res)=>{await studio.deleteAsset(String(req.params.id));res.json({ok:true});});
@@ -256,7 +311,14 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.post('/api/export/pixel-preview',async(req,res)=>{
     const { assetId, pixelArt } = pixelArtPreviewSchema.parse(req.body);
     const filePath = studio.assetPath(assetId);
-    const rawInput = await readFile(filePath);
+    let realFilePath: string;
+    try {
+      realFilePath = await assertRealFileInsideDir(studio.store.assetsDir, filePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new StudioError('이미지를 찾을 수 없습니다.', 404);
+      throw new StudioError('허용되지 않은 이미지 파일 경로입니다.', 403);
+    }
+    const rawInput = await readFile(realFilePath);
     const rendered = await convertToPixelArt(rawInput, { ...pixelArt, enabled: true });
     res.json({
       dataUrl: `data:${rendered.mime};base64,${rendered.buffer.toString('base64')}`,
@@ -276,37 +338,108 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.post('/api/storage/compress-webp',(req,res)=>{const input=z.object({quality:z.number().int().min(50).max(100).optional(),lossless:z.boolean().optional(),includeSelected:z.boolean().optional(),includeHistory:z.boolean().optional(),includeReferences:z.boolean().optional()}).strict().parse(req.body??{});res.json(webpCompressor.start(studio,input));});
   app.post('/api/storage/compress-webp/cancel',(_req,res)=>res.json(webpCompressor.cancel()));
   app.post('/api/seen-assets',(req,res)=>{const input=z.object({assetIds:z.array(z.string().min(1).max(120)).max(50000),replace:z.boolean().optional()}).strict().parse(req.body);res.json({seenAssetIds:studio.store.updateSeenAssetIds(input.assetIds,Boolean(input.replace))});});
-  app.get('/api/exports/:id/download',(req,res)=>{const eid=String(req.params.id);if(!uuid.test(eid))throw new StudioError('잘못된 내보내기 ID입니다.');res.download(path.join(studio.store.exportsDir,eid,'assets.zip'),'NAI-Studio-assets.zip');});
-  app.post('/api/exports/:id/open-folder',(req,res)=>{
+  app.get('/api/exports/:id/download',async(req,res)=>{
     const eid=String(req.params.id);
-    if(!uuid.test(eid))throw new StudioError('잘못된 내보내기 ID입니다.');
-    const baseDir=path.resolve(studio.store.exportsDir);
-    const dir=path.resolve(baseDir,eid,'files');
-    if(!dir.startsWith(baseDir+path.sep)||!existsSync(dir)||!statSync(dir).isDirectory())throw new StudioError('내보내기 폴더를 찾을 수 없습니다.',404);
-    (options.openFolder??openLocalFolder)(dir);
-    res.json({ok:true,folderPath:dir});
+    if(!UUID_PATTERN.test(eid))throw new StudioError('잘못된 내보내기 ID입니다.');
+    let realZipPath:string;
+    try{
+      const zipPath=resolveInsideDir(studio.store.exportsDir,eid,'assets.zip');
+      realZipPath=await assertRealFileInsideDir(studio.store.exportsDir,zipPath);
+    }catch(error){
+      if((error as NodeJS.ErrnoException).code==='ENOENT')throw new StudioError('내보내기 파일을 찾을 수 없습니다.',404);
+      throw new StudioError('허용되지 않은 내보내기 경로입니다.',403);
+    }
+    res.download(realZipPath,'NAI-Studio-assets.zip');
   });
-  app.use('/assets-store',express.static(studio.store.assetsDir,{dotfiles:'deny',maxAge:86400000,immutable:true}));
-  app.use('/masks-store',express.static(studio.store.masksDir,{dotfiles:'deny',maxAge:0}));
-  // Seamless fallback while/after in-place WebP compression replaces <id>.png with <id>.webp
-  app.get('/assets-store/:file',(req,res,next)=>{
-    const file=String(req.params.file||'');
-    if(!/^[a-f0-9-]{36}\.(png|jpe?g)$/i.test(file))return next();
-    const webpPath=path.join(studio.store.assetsDir,file.replace(/\.[^.]+$/,'.webp'));
-    if(existsSync(webpPath))return res.sendFile(webpPath);
-    next();
+  app.post('/api/exports/:id/open-folder',async(req,res)=>{
+    const eid=String(req.params.id);
+    if(!UUID_PATTERN.test(eid))throw new StudioError('잘못된 내보내기 ID입니다.');
+    let realDir:string;
+    try{
+      const dir=resolveInsideDir(studio.store.exportsDir,eid,'files');
+      const info=await lstat(dir);
+      if(info.isSymbolicLink()||!info.isDirectory())throw new StudioError('허용되지 않은 내보내기 경로입니다.',403);
+      const realBase=await realpath(studio.store.exportsDir);
+      realDir=await realpath(dir);
+      if(!isPathInsideDir(realBase,realDir))throw new StudioError('허용되지 않은 내보내기 경로입니다.',403);
+    }catch(error){
+      if(error instanceof StudioError)throw error;
+      if((error as NodeJS.ErrnoException).code==='ENOENT')throw new StudioError('내보내기 폴더를 찾을 수 없습니다.',404);
+      throw new StudioError('허용되지 않은 내보내기 경로입니다.',403);
+    }
+    (options.openFolder??openLocalFolder)(realDir);
+    res.json({ok:true,folderPath:realDir});
+  });
+  const assetContentTypes:Record<string,string>={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp'};
+  const assetFilePattern=/^\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.(png|jpe?g|webp)$/i;
+  app.use('/assets-store',async(req,res)=>{
+    if(req.method!=='GET'&&req.method!=='HEAD'){res.setHeader('Allow','GET, HEAD');return res.status(405).json({error:'지원하지 않는 요청 방식입니다.'});}
+    if(/%00|\0/i.test(req.originalUrl??''))return res.status(400).json({error:'잘못된 이미지 경로입니다.'});
+    const match=assetFilePattern.exec(req.path);
+    if(!match)return res.status(404).json({error:'이미지를 찾을 수 없습니다.'});
+    const fileId=match[1]!;
+    let ext=`.${match[2]!.toLowerCase()}`;
+    let realFile:string,fileSize:number;
+    try{
+      const candidate=resolveInsideDir(studio.store.assetsDir,`${fileId}${ext}`);
+      realFile=await assertRealFileInsideDir(studio.store.assetsDir,candidate);
+      fileSize=(await lstat(realFile)).size;
+    }catch{
+      // Seamless fallback while/after in-place WebP compression replaces <id>.png/.jpg with <id>.webp
+      if(ext==='.webp')return res.status(404).json({error:'이미지를 찾을 수 없습니다.'});
+      try{
+        const fallback=resolveInsideDir(studio.store.assetsDir,`${fileId}.webp`);
+        realFile=await assertRealFileInsideDir(studio.store.assetsDir,fallback);
+        fileSize=(await lstat(realFile)).size;
+        ext='.webp';
+      }catch{return res.status(404).json({error:'이미지를 찾을 수 없습니다.'});}
+    }
+    res.setHeader('Content-Type',assetContentTypes[ext]??'application/octet-stream');
+    res.setHeader('X-Content-Type-Options','nosniff');
+    res.setHeader('Cross-Origin-Resource-Policy','same-origin');
+    res.setHeader('Content-Security-Policy',"default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; sandbox");
+    res.setHeader('Cache-Control','private, max-age=86400, immutable');
+    if(req.method==='HEAD'){res.setHeader('Content-Length',String(fileSize));return res.status(200).end();}
+    res.sendFile(path.basename(realFile),{root:path.dirname(realFile),dotfiles:'deny'},err=>{if(err&&!res.headersSent)res.status(404).json({error:'이미지를 찾을 수 없습니다.'});});
+  });
+  const maskFilePattern=/^\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.png)$/i;
+  app.use('/masks-store',async(req,res)=>{
+    if(req.method!=='GET'&&req.method!=='HEAD'){res.setHeader('Allow','GET, HEAD');return res.status(405).json({error:'지원하지 않는 요청 방식입니다.'});}
+    if(/%00|\0/i.test(req.originalUrl??''))return res.status(400).json({error:'잘못된 마스크 경로입니다.'});
+    const match=maskFilePattern.exec(req.path);
+    if(!match)return res.status(404).json({error:'마스크를 찾을 수 없습니다.'});
+    let realFile:string,fileSize:number;
+    try{
+      const candidate=resolveInsideDir(studio.store.masksDir,match[1]!);
+      realFile=await assertRealFileInsideDir(studio.store.masksDir,candidate);
+      fileSize=(await lstat(realFile)).size;
+    }catch{return res.status(404).json({error:'마스크를 찾을 수 없습니다.'});}
+    res.setHeader('Content-Type','image/png');
+    res.setHeader('X-Content-Type-Options','nosniff');
+    res.setHeader('Cross-Origin-Resource-Policy','same-origin');
+    res.setHeader('Content-Security-Policy',"default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; sandbox");
+    res.setHeader('Cache-Control','private, no-store, max-age=0');
+    if(req.method==='HEAD'){res.setHeader('Content-Length',String(fileSize));return res.status(200).end();}
+    res.sendFile(path.basename(realFile),{root:path.dirname(realFile),dotfiles:'deny'},err=>{if(err&&!res.headersSent)res.status(404).json({error:'마스크를 찾을 수 없습니다.'});});
   });
   app.post('/automation/:tool',async(req,res)=>{
-    if(!sameSecret((req.get('authorization')??'').replace(/^Bearer /,''),automationToken))return res.status(403).json({error:'MCP 연결 인증이 필요합니다.'});
+    const authHeader=req.get('authorization')??'';
+    const match=/^Bearer ([^\s]+)$/.exec(authHeader);
+    if(!match||!sameSecret(match[1]!,automationToken))return res.status(403).json({error:'MCP 연결 인증이 필요합니다.'});
     res.json(await runAutomation(studio,String(req.params.tool),req.body,llmAgent));
   });
+  app.use('/api',(_req,res)=>res.status(404).json({error:'요청한 API 경로를 찾을 수 없습니다.'}));
   const web=path.join(ROOT,'dist','web');
-  if(existsSync(web)){app.use(express.static(web));app.get('/{*path}',(_req,res)=>res.sendFile(path.join(web,'index.html')));}else app.get('/',(_req,res)=>res.type('text').send('NAI Studio 서버가 실행 중입니다. npm run build 후 다시 시작하거나 npm run dev:ui를 실행하세요.'));
+  if(existsSync(web)){app.use(express.static(web,{dotfiles:'deny'}));app.get('/{*path}',(_req,res)=>res.sendFile(path.join(web,'index.html')));}else app.get('/',(_req,res)=>res.type('text').send('NAI Studio 서버가 실행 중입니다. npm run build 후 다시 시작하거나 npm run dev:ui를 실행하세요.'));
   app.use((err:unknown,_req:Request,res:Response,_next:NextFunction)=>{
     if(res.headersSent)return;
     if(err instanceof ZodError)return res.status(400).json({error:err.issues.map(i=>`${i.path.join('.')}: ${i.message}`).join('\n')});
     if(err instanceof multer.MulterError)return res.status(413).json({error:'파일 개수 또는 크기가 가져오기 제한을 넘었습니다.'});
-    const status=err instanceof StudioError?err.status:400;res.status(status).json({error:err instanceof Error?err.message:'작업을 처리하지 못했습니다.'});
+    const bodyErr=err as {status?:number;type?:string};
+    if(bodyErr?.status===413||bodyErr?.type==='entity.too.large')return res.status(413).json({error:'요청 본문 크기가 허용 제한을 넘었습니다.'});
+    const status=err instanceof StudioError?err.status:400;
+    const rawMessage=err instanceof Error?err.message:'작업을 처리하지 못했습니다.';
+    res.status(status).json({error:httpMcp.redact(redactSecrets(rawMessage,[csrf,automationToken]))});
   });
   return app;
 }
@@ -412,7 +545,9 @@ export async function runAutomation(studio:Studio,tool:string,args:unknown,llmAg
     case 'import_character_files':{
       const input=importCharacterFilesSchema.parse(args),results=[];
       if(input.folderId)studio.folder(input.folderId);
-      for(const filename of input.paths){if(!path.isAbsolute(filename))throw new StudioError('파일 경로는 절대 경로여야 합니다.');if(!/\.(png|charx|json|txt|md|tar|zip)$/i.test(filename))throw new StudioError('지원하지 않는 가져오기 형식입니다.');const s=await stat(filename);if(!s.isFile()||s.size>200*1024*1024)throw new StudioError('200MB 이하의 파일만 가져올 수 있습니다.');results.push(await studio.importFile(path.basename(filename),await readFile(filename),input.folderId));}return results;
+      let remaining=MAX_IMPORT_BATCH_BYTES;
+      for(const filename of input.paths){const fileBytes=await readSafeImportFile(filename,MAX_IMPORT_FILE_BYTES,remaining);remaining-=fileBytes.length;results.push(await studio.importFile(path.basename(filename),fileBytes,input.folderId));}
+      return results;
     }
     default:throw new StudioError('지원하지 않는 AI 도구입니다. 사용자 전용 설정 변경은 허용되지 않습니다.',403);
   }
@@ -434,7 +569,7 @@ export function startServer(){
   const release=acquireServerLock(DATA_DIR);let store:Store;
   try{store=new Store(DATA_DIR);}catch(error){release();throw error;}
   const studio=new Studio(store);let closing=false;
-  const llmAgent=new LlmAgentManager();
+  const llmAgent=new LlmAgentManager({selfPort:PORT});
   const shutdown=(exitCode=0)=>{if(closing)return;closing=true;server.close(()=>{});void Promise.allSettled([llmAgent.close(),studio.close()]).then(()=>{store.close();release();process.exit(exitCode);});};
   let app:ReturnType<typeof createApp>;
   try{app=createApp(studio,{port:PORT,shutdown:()=>shutdown(),llmAgent});}catch(error){void llmAgent.close();void studio.close();store.close();release();throw error;}

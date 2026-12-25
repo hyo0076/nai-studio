@@ -15,6 +15,7 @@ import { parseImport } from './imports.js';
 import { createExport } from './exports.js';
 import { compileCharacterTags, designSourceFingerprint, designStatus, IDENTITY_PARTS, normalizeCharacterDesignInput, promptContextFingerprint, sourceSheetHash } from './design.js';
 import { validatePromptPlan } from './prompt-policy.js';
+import { ALLOWED_IMAGE_EXTENSIONS, UUID_PATTERN, readBoundedLocalFile, resolveInsideDir } from './path-safety.js';
 import { findSiblingPoseConflicts, resolveFolderPoseGuardMode } from './pose-policy.js';
 
 export class StudioError extends Error { constructor(message: string, readonly status = 400) { super(message); } }
@@ -602,11 +603,27 @@ export class Studio {
     const summary: Array<{ projectId: string; projectName: string; referenceCount: number; activeCount: number; skipped?: string }> = [];
 
     const readValidatedLocalImage = async (filename: string) => {
-      if (!path.isAbsolute(filename) || /^(?:\\\\|\/\/)/.test(filename)) throw new StudioError('이미지 파일은 이 PC의 절대 경로로 지정하세요.');
-      if (!/\.(png|jpe?g|webp)$/i.test(filename)) throw new StudioError('PNG, JPEG, WebP 이미지 파일만 레퍼런스로 등록할 수 있습니다.');
-      const buf = await readFile(filename);
-      if (!buf.length || buf.length > 32 * 1024 * 1024) throw new StudioError('32MB 이하의 일반 이미지 파일만 사용할 수 있습니다.');
-      return { bytes: buf, filename: path.basename(filename) };
+      try {
+        const { buffer, realPath } = await readBoundedLocalFile(filename, {
+          allowedExtRe: /\.(png|jpe?g|webp)$/i,
+          maxBytes: 32 * 1024 * 1024,
+          messages: {
+            invalidPath: '이미지 파일은 이 PC의 절대 경로로 지정하세요.',
+            invalidExt: 'PNG, JPEG, WebP 이미지 파일만 레퍼런스로 등록할 수 있습니다.',
+            notFound: '이미지 파일을 찾을 수 없습니다.',
+            invalidTarget: 'PNG, JPEG, WebP 이미지 파일만 레퍼런스로 등록할 수 있습니다.',
+            tooLarge: '32MB 이하의 일반 이미지 파일만 사용할 수 있습니다.',
+            changed: '이미지 파일이 읽는 도중 변경되었습니다. 다시 시도하세요.',
+          },
+        });
+        if (!buffer.length) throw new StudioError('32MB 이하의 일반 이미지 파일만 사용할 수 있습니다.');
+        return { bytes: buffer, filename: path.basename(realPath) };
+      } catch (error) {
+        if (error instanceof StudioError) throw error;
+        const status = (error as { status?: number }).status;
+        if (status) throw new StudioError(error instanceof Error ? error.message : '이미지 파일을 읽을 수 없습니다.', status);
+        throw error;
+      }
     };
 
     const applyNewRefs = async (
@@ -1499,7 +1516,8 @@ export class Studio {
     return this.enqueue(data);
   }
   maskPath(maskId: string) {
-    return path.join(this.store.masksDir, `${maskId}.png`);
+    if (!UUID_PATTERN.test(maskId)) throw new StudioError('허용되지 않은 마스크 파일 경로입니다.', 400);
+    return resolveInsideDir(this.store.masksDir, `${maskId}.png`);
   }
   private async normalizeMaskPng(pngBase64: string): Promise<{ buffer: Buffer; width: number; height: number }> {
     const clean = pngBase64.replace(/^data:image\/[a-z0-9+.-]+;base64,/i, '').trim();
@@ -1853,19 +1871,28 @@ export class Studio {
       }
     } finally { this.abort=undefined; this.busy=false; this.nextRun=Date.now()+job.settings.delayMs; }
   }
-  assetPath(assetId: string) { const a=this.store.get<Asset>('assets',assetId); if(!a)throw new StudioError('이미지를 찾을 수 없습니다.',404); return path.join(this.store.assetsDir,a.id+path.extname(a.url)); }
+  assetPath(assetId: string) {
+    const a=this.store.get<Asset>('assets',assetId);
+    if(!a)throw new StudioError('이미지를 찾을 수 없습니다.',404);
+    const ext=path.extname(a.url).toLowerCase();
+    if(!UUID_PATTERN.test(a.id)||!ALLOWED_IMAGE_EXTENSIONS.has(ext))throw new StudioError('허용되지 않은 이미지 파일 경로입니다.',400);
+    return resolveInsideDir(this.store.assetsDir,`${a.id}${ext}`);
+  }
   async saveAsset(projectId:string,presetId:string|null,buffer:Buffer,kind:Asset['kind'],filename:string,attach=true,generation?:Asset['generation'],stale=false,guard?:{projectRevision:number;presetRevision:number;jobId:string}):Promise<Asset> {
     const p=this.project(projectId); if(presetId)this.preset(p,presetId);
-    const meta=await sharp(buffer,{limitInputPixels:40000000}).metadata(); if(!['png','webp','jpeg'].includes(meta.format??''))throw new StudioError('PNG, WebP, JPEG 이미지만 사용할 수 있습니다.');
+    const meta=await sharp(buffer,{limitInputPixels:40000000}).metadata();
+    if(!['png','webp','jpeg'].includes(meta.format??'')||!meta.width||!meta.height||meta.width*meta.height>40000000)throw new StudioError('PNG, WebP, JPEG 이미지만 사용할 수 있습니다.');
     const assetId=id(),ext=meta.format==='jpeg'?'.jpg':'.'+meta.format;
-    const a:Asset={id:assetId,projectId,presetId,filename,mime:`image/${meta.format}`,width:meta.width!,height:meta.height!,size:buffer.length,createdAt:now(),kind,url:`/assets-store/${assetId}${ext}`,generation,stale};
-    await writeFile(path.join(this.store.assetsDir,assetId+ext),buffer,{flag:'wx'});
+    const safeFilename=(filename.replaceAll('\\','/').replace(/[\x00-\x1f]/gu,'').split('/').pop()||'').slice(0,255)||`image${ext}`;
+    const diskPath=resolveInsideDir(this.store.assetsDir,assetId+ext);
+    const a:Asset={id:assetId,projectId,presetId,filename:safeFilename,mime:`image/${meta.format}`,width:meta.width,height:meta.height,size:buffer.length,createdAt:now(),kind,url:`/assets-store/${assetId}${ext}`,generation,stale};
+    await writeFile(diskPath,buffer,{flag:'wx'});
     try{this.store.transaction(()=>{
       const current=this.project(projectId),preset=presetId?current.presets.find(x=>x.id===presetId):undefined;
       if(guard&&(!preset||preset.suppressed||current.revision!==guard.projectRevision||preset.revision!==guard.presetRevision||this.store.get<Job>('jobs',guard.jobId)?.status!=='running')){a.stale=true;attach=false;}
       this.store.put('assets',a);
       if(attach&&preset){preset.resultAssetId=a.id;preset.suppressed=false;if(kind!=='generated')preset.revision++;current.updatedAt=now();this.store.put('projects',current);}
-    });}catch(error){await unlink(path.join(this.store.assetsDir,assetId+ext)).catch(()=>{});throw error;}return a;
+    });}catch(error){await unlink(diskPath).catch(()=>{});throw error;}return a;
   }
   selectAsset(assetId:string) {const a=this.store.get<Asset>('assets',assetId);if(!a||!a.presetId)throw new StudioError('감정 프리셋에 속한 이미지가 아닙니다.');const p=this.project(a.projectId),preset=this.preset(p,a.presetId);preset.resultAssetId=a.id;preset.suppressed=false;preset.revision++;this.store.put('projects',p);return a;}
   async deleteAsset(assetId:string) {
@@ -1946,8 +1973,9 @@ export class Studio {
     });
     // Preserve the original import separately; imports never mutate the active style or execute jobs.
     if(destination)this.folder(destination);
-    const importPath=path.join(this.store.importsDir,`${id()}-${path.basename(filename).replace(/[^\p{L}\p{N}._ -]/gu,'_')}`);
-    await writeFile(importPath,buffer);
+    const baseImportName=(filename.replaceAll('\\','/').split('/').pop()||'import').replace(/[^\p{L}\p{N}._ -]/gu,'_').slice(0,120)||'import';
+    const importPath=resolveInsideDir(this.store.importsDir,`${id()}-${baseImportName}`);
+    await writeFile(importPath,buffer,{flag:'wx'});
     // Recheck after IO, then create all metadata without yielding. Deleting the folder later
     // safely moves every imported character to unfiled; no stale local copy restores it.
     let created: { p: Project; spec: (typeof prepared)[number]['spec']; keyMap: Map<string,string> }[];
@@ -1962,7 +1990,7 @@ export class Studio {
       });
     });}catch(error){await unlink(importPath).catch(()=>{});throw error;}
     for(const {p,spec,keyMap} of created){
-      if(spec.raw!==undefined)await writeFile(path.join(this.store.importsDir,`${p.id}.json`),JSON.stringify(spec.raw,null,2));
+      if(spec.raw!==undefined)await writeFile(resolveInsideDir(this.store.importsDir,`${p.id}.json`),JSON.stringify(spec.raw,null,2));
       for(const img of spec.images??[]){try{const preset=p.presets.find(x=>x.key===(keyMap.get(img.presetKey??'')??img.presetKey));await this.saveAsset(p.id,preset?.id??null,img.buffer,img.kind??'imported',img.filename,false);}catch(e){result.warnings.push(`${img.filename}: ${e instanceof Error?e.message:'이미지 저장 실패'}`);}}
       projects.push(this.project(p.id));
     }
@@ -1986,34 +2014,57 @@ export class Studio {
     const folderName = folder ? folder.name : '미분류';
     const projects = this.store.list<Project>('projects').filter(p => (p.folderId ?? null) === folderId);
     if (!projects.length) throw new StudioError('이 폴더에 내보낼 캐릭터가 없습니다.');
-    const sanitize = (raw: string, fallback: string) => (raw || fallback).replace(/[<>:"/\\|?*\x00-\x1f]/gu, '_').replace(/[. ]+$/u, '').trim() || fallback;
+    const sanitize = (raw: string, fallback: string) => {
+      let safe = (raw || fallback).replace(/[<>:"/\\|?*\x00-\x1f]/gu, '_').replace(/[. ]+$/u, '').trim();
+      if (!safe || safe === '.' || safe === '..') safe = fallback;
+      if (/^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/iu.test(safe)) safe = `_${safe}`;
+      while (Buffer.byteLength(safe, 'utf8') > 100) safe = [...safe].slice(0, -1).join('');
+      return safe || fallback;
+    };
+    const MAX_BUNDLE_BYTES = 500 * 1024 * 1024;
+    let totalBytes = 0;
     const zip = new AdmZip();
+    const addEntry = (entryName: string, data: Buffer) => {
+      totalBytes += data.length;
+      if (totalBytes > MAX_BUNDLE_BYTES) {
+        throw new StudioError('폴더 백업 용량이 500 MB를 넘습니다.', 413);
+      }
+      zip.addFile(entryName, data);
+    };
     const appliedStyle = folder?.stylePresetId ? this.store.get<StylePreset>('styles', folder.stylePresetId) ?? null : null;
-    zip.addFile('folder.json', Buffer.from(JSON.stringify({
+    const safeStyle = appliedStyle ? (({ raw: _, ...rest }) => rest)(appliedStyle) : null;
+    addEntry('folder.json', Buffer.from(JSON.stringify({
       exportedAt: now(),
       folder: folder ?? { id: null, name: folderName },
-      stylePreset: appliedStyle,
+      stylePreset: safeStyle,
       characterCount: projects.length,
     }, null, 2), 'utf8'));
     const usedDirNames = new Set<string>();
     for (const p of projects) {
-      let baseDir = sanitize(p.exportName || p.name, p.id);
+      const baseDir = sanitize(p.exportName || p.name, p.id);
       let dir = baseDir;
       let suffix = 2;
       while (usedDirNames.has(dir.toLowerCase())) dir = `${baseDir}_${suffix++}`;
       usedDirNames.add(dir.toLowerCase());
-      zip.addFile(`${dir}/character.json`, Buffer.from(JSON.stringify(p, null, 2), 'utf8'));
+      addEntry(`${dir}/character.json`, Buffer.from(JSON.stringify(p, null, 2), 'utf8'));
       if (p.sheet?.trim()) {
-        zip.addFile(`${dir}/sheet.txt`, Buffer.from(p.sheet, 'utf8'));
+        addEntry(`${dir}/sheet.txt`, Buffer.from(p.sheet, 'utf8'));
       }
+      const usedImageNames = new Set<string>();
       for (const preset of p.presets) {
         if (!preset.resultAssetId) continue;
         const asset = this.store.get<Asset>('assets', preset.resultAssetId);
         if (!asset) continue;
         try {
           const buf = await readFile(this.assetPath(asset.id));
-          const ext = path.extname(asset.url) || '.png';
-          zip.addFile(`${dir}/images/${sanitize(preset.key, preset.id)}${ext}`, buf);
+          const ext = path.extname(asset.url).toLowerCase();
+          if (!ALLOWED_IMAGE_EXTENSIONS.has(ext)) continue;
+          const baseImg = sanitize(preset.key, preset.id);
+          let imgName = baseImg;
+          let imgSuffix = 2;
+          while (usedImageNames.has(imgName.toLowerCase())) imgName = `${baseImg}_${imgSuffix++}`;
+          usedImageNames.add(imgName.toLowerCase());
+          addEntry(`${dir}/images/${imgName}${ext}`, buf);
         } catch { /* skip missing asset file */ }
       }
       for (let i = 0; i < p.references.length; i++) {
@@ -2022,8 +2073,9 @@ export class Studio {
         if (!asset) continue;
         try {
           const buf = await readFile(this.assetPath(asset.id));
-          const ext = path.extname(asset.url) || '.png';
-          zip.addFile(`${dir}/references/ref_${i + 1}${ext}`, buf);
+          const ext = path.extname(asset.url).toLowerCase();
+          if (!ALLOWED_IMAGE_EXTENSIONS.has(ext)) continue;
+          addEntry(`${dir}/references/ref_${i + 1}${ext}`, buf);
         } catch { /* skip missing reference file */ }
       }
     }

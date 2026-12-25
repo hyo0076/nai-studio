@@ -6,17 +6,20 @@ import { id, now } from './store.js';
 import { resolveFolderPoseGuardMode } from './pose-policy.js';
 import { renderRisuPresetMessages, type RisuStructuredMessage } from './risup.js';
 import {
+  assertSafeLlmBaseUrl,
+  BLOCKED_LLM_METADATA_HOSTS,
   callProviderTurn,
   cleanGeminiSchema,
   DEFAULT_RETRY_DELAYS_MS,
+  fetchProvider,
   getVertexAccessToken,
   isGeminiFamily,
   isRetryableProviderError,
-  isValidHttpUrl,
   makeGeminiFunctionResponse,
   resolveVertexEndpoint,
   sanitizeMessage,
   sleepAbortable,
+  validateLlmBaseUrlError,
   validateServiceAccountJsonText,
   type ProviderTurnResult,
   type ToolDef,
@@ -36,7 +39,16 @@ import {
 import { mcpFolderId } from './mcp-schema.js';
 import { delegateSubagentSchema } from './validation.js';
 
-export { cleanGeminiSchema, getVertexAccessToken, resolveVertexEndpoint, validateServiceAccountJsonText };
+export {
+  assertSafeLlmBaseUrl,
+  BLOCKED_LLM_METADATA_HOSTS,
+  cleanGeminiSchema,
+  fetchProvider,
+  getVertexAccessToken,
+  resolveVertexEndpoint,
+  validateLlmBaseUrlError,
+  validateServiceAccountJsonText,
+};
 
 const serviceTierSchema = z.enum(['auto', 'flex']);
 const vertexAuthModeSchema = z.enum(['api-key', 'service-account']);
@@ -68,11 +80,12 @@ export const llmProfileCreateSchema = z.object({
   streaming: z.boolean().optional(),
   isDefault: z.boolean().optional(),
 }).strict().superRefine((val, ctx) => {
-  if (val.provider !== 'vertex' && val.provider !== 'github-copilot' && (!val.baseUrl || !isValidHttpUrl(val.baseUrl))) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['baseUrl'], message: '올바른 http:// 또는 https:// API 주소를 입력해 주세요.' });
-  }
-  if (val.provider === 'vertex' && val.baseUrl && !isValidHttpUrl(val.baseUrl)) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['baseUrl'], message: '올바른 http:// 또는 https:// API 주소를 입력해 주세요.' });
+  if (val.provider !== 'vertex' && val.provider !== 'github-copilot') {
+    const err = validateLlmBaseUrlError(val.baseUrl);
+    if (err) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['baseUrl'], message: err });
+  } else if (val.provider === 'vertex' && val.baseUrl) {
+    const err = validateLlmBaseUrlError(val.baseUrl);
+    if (err) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['baseUrl'], message: err });
   }
   if (val.provider === 'github-copilot' && val.apiKey.trim().startsWith('ghp_')) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['apiKey'], message: '구형 클래식 PAT(ghp_)는 GitHub Copilot에서 지원되지 않습니다. [GitHub 로그인]을 사용하거나 gho_ / github_pat_ 토큰을 입력해 주세요.' });
@@ -114,8 +127,9 @@ export const llmProfilePatchSchema = z.object({
   streaming: z.boolean().optional(),
   isDefault: z.boolean().optional(),
 }).strict().superRefine((val, ctx) => {
-  if (val.baseUrl !== undefined && val.baseUrl !== '' && !isValidHttpUrl(val.baseUrl)) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['baseUrl'], message: '올바른 http:// 또는 https:// API 주소를 입력해 주세요.' });
+  if (val.baseUrl !== undefined && val.baseUrl !== '') {
+    const err = validateLlmBaseUrlError(val.baseUrl);
+    if (err) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['baseUrl'], message: err });
   }
   if (val.apiKey !== undefined && val.apiKey.trim().startsWith('{')) {
     try {
@@ -297,12 +311,14 @@ export class LlmAgentManager {
   private readonly runs = new Map<string, { state: LlmRunState; abort: AbortController }>();
   private readonly retryDelaysMs: readonly number[];
   private readonly sleepDetectGapMs: number;
+  private readonly selfPort?: number;
   private readonly copilotRuntimes = new Map<string, CopilotRuntimeManager>();
   private readonly injectedCopilotRuntime?: CopilotRuntimeManager;
 
-  constructor(options: { retryDelaysMs?: readonly number[]; sleepDetectGapMs?: number; copilotRuntime?: CopilotRuntimeManager } = {}) {
+  constructor(options: { retryDelaysMs?: readonly number[]; sleepDetectGapMs?: number; selfPort?: number; copilotRuntime?: CopilotRuntimeManager } = {}) {
     this.retryDelaysMs = options.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
     this.sleepDetectGapMs = options.sleepDetectGapMs ?? 15_000;
+    this.selfPort = options.selfPort;
     this.injectedCopilotRuntime = options.copilotRuntime;
   }
 
@@ -431,6 +447,9 @@ export class LlmAgentManager {
           ok: false,
           body: { error: '보조(경량) 하위 에이전트 프로필이 설정되지 않았거나 삭제되었습니다. [설정 → 내장 AI API]에서 보조 모델을 선택해 주세요.' },
         };
+      }
+      if ((subProfile.provider !== 'vertex' && subProfile.provider !== 'github-copilot') || subProfile.baseUrl.trim()) {
+        assertSafeLlmBaseUrl(subProfile.baseUrl, this.selfPort);
       }
       subApiKey = studio.store.llmApiKey(subProfile.id);
       const readOnly = spec.readOnly === true;
@@ -687,6 +706,9 @@ export class LlmAgentManager {
   async testProfile(studio: Studio, profileId: string) {
     const profile = studio.store.getLlmProfile(profileId);
     if (!profile) throw new StudioError('AI API 프로필을 찾을 수 없습니다.', 404);
+    if ((profile.provider !== 'vertex' && profile.provider !== 'github-copilot') || profile.baseUrl.trim()) {
+      assertSafeLlmBaseUrl(profile.baseUrl, this.selfPort);
+    }
     const apiKey = studio.store.llmApiKey(profileId);
     if (profile.provider === 'github-copilot') {
       const result = await this.getCopilotRuntime(studio).runAgentTurn({
@@ -704,13 +726,21 @@ export class LlmAgentManager {
     const initMessages = isGeminiFamily(profile.provider)
       ? [{ role: 'user', parts: [{ text: 'Reply with OK.' }] }]
       : [{ role: 'user', content: 'Reply with OK.' }];
-    const result = await callProviderTurn(
-      profile.provider, profile.baseUrl, profile.model, apiKey,
-      'You are a connectivity test. Reply briefly with OK.',
-      initMessages, [], AbortSignal.timeout(25_000),
-      { ...extractTuning(profile), streaming: false },
-    );
-    return { ok: true as const, reply: result.text.trim() || 'OK', usage: result.usage };
+    try {
+      const result = await callProviderTurn(
+        profile.provider, profile.baseUrl, profile.model, apiKey,
+        'You are a connectivity test. Reply briefly with OK.',
+        initMessages, [], AbortSignal.timeout(25_000),
+        { ...extractTuning(profile), streaming: false },
+        undefined,
+        this.selfPort,
+      );
+      return { ok: true as const, reply: result.text.trim() || 'OK', usage: result.usage };
+    } catch (error) {
+      if (error instanceof StudioError) throw error;
+      const rawMsg = error instanceof Error ? error.message : '연결 테스트에 실패했습니다.';
+      throw new Error(sanitizeMessage(rawMsg, apiKey));
+    }
   }
 
   startRun(studio: Studio, rawInput: unknown): LlmRunState {
@@ -720,6 +750,9 @@ export class LlmAgentManager {
       ? profiles.find(p => p.id === input.profileId)
       : (profiles.find(p => p.isDefault) ?? profiles[0]);
     if (!baseProfile) throw new StudioError('먼저 [설정 → 내장 AI API]에서 사용할 API 프로필을 등록해 주세요.');
+    if ((baseProfile.provider !== 'vertex' && baseProfile.provider !== 'github-copilot') || baseProfile.baseUrl.trim()) {
+      assertSafeLlmBaseUrl(baseProfile.baseUrl, this.selfPort);
+    }
     const profile: LlmProfile = {
       ...baseProfile,
       ...(input.serviceTier !== undefined ? { serviceTier: input.serviceTier } : {}),
@@ -831,6 +864,9 @@ export class LlmAgentManager {
       ?? profiles.find(p => p.isDefault)
       ?? profiles[0];
     if (!baseProfile) throw new StudioError('먼저 [설정 → 내장 AI API]에서 사용할 API 프로필을 등록해 주세요.');
+    if ((baseProfile.provider !== 'vertex' && baseProfile.provider !== 'github-copilot') || baseProfile.baseUrl.trim()) {
+      assertSafeLlmBaseUrl(baseProfile.baseUrl, this.selfPort);
+    }
     const profile: LlmProfile = {
       ...baseProfile,
       ...(input.serviceTier !== undefined ? { serviceTier: input.serviceTier } : {}),
@@ -1118,6 +1154,9 @@ export class LlmAgentManager {
     const profiles = studio.store.listLlmProfiles();
     const profile = profiles.find(p => p.id === existing.profileId) ?? profiles.find(p => p.isDefault) ?? profiles[0];
     if (!profile) throw new StudioError('먼저 [설정 → 내장 AI API]에서 사용할 API 프로필을 등록해 주세요.');
+    if ((profile.provider !== 'vertex' && profile.provider !== 'github-copilot') || profile.baseUrl.trim()) {
+      assertSafeLlmBaseUrl(profile.baseUrl, this.selfPort);
+    }
     const apiKey = studio.store.llmApiKey(profile.id);
 
     const abort = new AbortController();
@@ -1188,6 +1227,7 @@ export class LlmAgentManager {
           profile.provider, profile.baseUrl, profile.model, apiKey, systemPrompt, messages, tools, signal,
           extractTuning(profile),
           live => { state.liveStatus = `${prefix}${live}`; },
+          this.selfPort,
         );
       } catch (error) {
         if (signal.aborted) throw error;
