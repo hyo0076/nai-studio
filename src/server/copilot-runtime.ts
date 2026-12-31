@@ -103,7 +103,7 @@ export class CopilotRuntimeManager {
   private preferredAccountId: string | null = null;
   private closed = false;
 
-  constructor(dataDir: string, appVersion = '0.3.16') {
+  constructor(dataDir: string, appVersion = '0.3.17') {
     this.baseDirectory = path.join(dataDir, 'copilot');
     this.appVersion = appVersion;
   }
