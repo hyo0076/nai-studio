@@ -1,6 +1,6 @@
 [package]
 name = "nyoru-studio"
-version = "0.3.17"
+version = "0.3.18"
 description = "Nyoru Studio — Local character asset studio for NovelAI & MCP"
 authors = ["hyo0076"]
 edition = "2021"
