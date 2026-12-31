@@ -67,6 +67,7 @@ try {
 
   const toolList = await client.listTools({}, { timeout: 10000 });
   const expected = [
+    'inspect_studio',
     'list_characters', 'read_character', 'create_character', 'apply_character_plan', 'patch_presets', 'clone_presets_from_character', 'preview_compiled_prompts', 'rename_presets', 'manage_references', 'delete_presets', 'set_preset_seed', 'update_style_prompts',
     'list_modules', 'read_module', 'run_studio_agent', 'add_preset_pack',
     'get_generation_settings', 'queue_generation', 'get_queue_status', 'pause_generation',
@@ -101,6 +102,20 @@ try {
   assert.deepEqual(await success('list_characters', { folderId: 'unfiled' }), []);
   assert.ok(project.presets.every(preset=>preset.prompt===''), 'new slots are not completed character expressions');
   assert.equal((await success('read_character', { projectId: project.id })).sheet, project.sheet);
+  const snap = await success('inspect_studio', {
+    includeFolders: true,
+    folderName: 'MCP 첫 번째 봇',
+    projectIds: [project.id],
+    characterFields: 'identity_only',
+    includeSettings: true,
+    includeModules: 'list',
+  });
+  assert.equal(snap.resolvedFolder.id, folder.id);
+  assert.equal(snap.folders.length, 2);
+  assert.equal(snap.characterDetails.length, 1);
+  assert.equal(snap.characterDetails[0].id, project.id);
+  assert.equal(snap.characterDetails[0].presets, undefined);
+  assert.equal(snap.settings.model, locked.model);
   assert.equal((await success('list_characters'))[0].id, project.id);
   await rejected('queue_generation',{projectIds:[project.id]});
   assert.equal(store.list('jobs').length,0);

@@ -13,11 +13,13 @@ import {
   exportSchema,
   folderListSchema,
   folderSchema,
+  inspectStudioSchema,
   manageReferencesSchema,
   moveProjectsSchema,
   patchPresetsSchema,
   previewCompiledPromptsSchema,
   projectCreateSchema,
+  readCharacterSchema,
   readModuleSchema,
   renamePresetsSchema,
   setPresetSeedSchema,
@@ -109,6 +111,9 @@ IMPORTANT TOKEN EFFICIENCY & TIMEOUT PREVENTION:
   4) Non-NAI explanation fields (design prose & presets[].interpretation) are OPTIONAL — omit them or keep them minimal on large packs/outfit variants, and keep V5 naturalLanguage tight (1–2 concrete visual sentences).
   5) Final reply in Korean MUST be concise (5–10 lines summarizing key changes only — NEVER reprint every preset in a long list/table after saving).
 - NO REDUNDANT READS (CRITICAL FOR COST):
+  - Check [Current Studio Context] in the latest user message FIRST — it ALREADY includes all folder IDs and the characters in the currently open folder, so skip list_folders/list_characters whenever the ID is already shown there!
+  - Whenever you need multiple pieces of studio info (another folder by folderName, multiple characters' identity/outfit tags, filtered alert/uncreated presets, multiple ON modules, settings/queue), call inspect_studio ONCE instead of chaining 3-6 separate list/read calls! Use characterFields: 'identity_only' when only checking outfit/identity tags across many characters, and presetFilter ('alert'/'uncreated') or presetKeys when checking specific presets!
+  - read_character also supports batch projectIds[], fields ('identity_only'|'compact'|'full'), statusFilter, presetKeys, and includeBrief; read_module supports moduleIds[] or allEnabled: true.
   - Both read_character AND get_design_brief ALREADY return every preset's width, height, framing, prompt, naturalLanguage, and negativePrompt. NEVER call both read_character and get_design_brief on the same character, and NEVER call preview_compiled_prompts just to inspect sizes or paginate all presets!
   - Call preview_compiled_prompts ONLY in compact warnings-only mode (default onlyWarnings: true) for pre-flight conflict checks, or with 1-5 specific presetKeys when debugging.
 - SUB-AGENT DELEGATION (when delegate_subagent is available):
@@ -129,14 +134,35 @@ IMPORTANT TOKEN EFFICIENCY & TIMEOUT PREVENTION:
 export function buildDynamicChatContextNote(studio: Studio, context: { folderId?: string | null; projectId?: string }): string {
   const settings = studio.store.settings;
   const enabledModules = studio.listEnabledModules();
-  const activeFolder = context.folderId ? studio.listFolders().find(f => f.id === context.folderId) : null;
+  const allFolders = studio.listFolders();
+  const allProjects = studio.store.list<Project>('projects');
+  const activeFolder = context.folderId ? allFolders.find(f => f.id === context.folderId) : null;
   let activeProjectSummary = '없음';
   if (context.projectId) {
     try {
       const p = studio.project(context.projectId);
-      activeProjectSummary = `${p.name} (projectId: ${p.id}, folderId: ${p.folderId ?? 'unfiled'})`;
+      activeProjectSummary = `${p.name} (projectId: ${p.id}, folderId: ${p.folderId ?? 'unfiled'}, presets: ${p.presets.length})`;
     } catch { /* ignore */ }
   }
+  const openFolderId = context.folderId ?? null;
+  const openFolderProjects = allProjects.filter(p => (p.folderId ?? null) === openFolderId);
+  const maxListedChars = 80;
+  const openFolderCharsLine = openFolderProjects.length
+    ? openFolderProjects
+        .slice(0, maxListedChars)
+        .map(p => `${p.name}[${p.presets.length}, id:${p.id}]`)
+        .join(' | ')
+      + (openFolderProjects.length > maxListedChars ? ` | ...(+${openFolderProjects.length - maxListedChars} more; use inspect_studio)` : '')
+    : '없음';
+  const unfiledCount = allProjects.filter(p => !p.folderId).length;
+  const foldersLine = allFolders.length
+    ? allFolders
+        .slice(0, 40)
+        .map(f => `${f.name}(${f.projectCount}, id:${f.id})`)
+        .join(' | ')
+      + (allFolders.length > 40 ? ` | ...(+${allFolders.length - 40} more)` : '')
+      + (unfiledCount > 0 ? ` | 미분류(${unfiledCount}, id:unfiled)` : '')
+    : (unfiledCount > 0 ? `미분류(${unfiledCount}, id:unfiled)` : '없음');
   return `[Current Studio Context]
 - Model: ${settings.model} (${settings.model.startsWith('v5') ? 'V5: tags + separate naturalLanguage' : 'V4.5: tags-only'})
 - Background mode: ${settings.background}${settings.background === 'custom' ? ` (${settings.backgroundPrompt ?? ''})` : ''}
@@ -145,6 +171,8 @@ export function buildDynamicChatContextNote(studio: Studio, context: { folderId?
 - Folder Outfit Pose-Uniqueness Mode: ${resolveFolderPoseGuardMode(settings) !== 'off' ? 'ON (same-folder same-preset >= 70% instruction overlap is rejected by server; resets every 3 outfits)' : 'OFF'}
 - Currently open folder: ${activeFolder ? `${activeFolder.name} (folderId: ${activeFolder.id})` : '미분류 (unfiled)'}
 - Currently selected character: ${activeProjectSummary}
+- Characters in open folder (${openFolderProjects.length}): ${openFolderCharsLine}
+- All folders: ${foldersLine}
 - Enabled (ON) guide modules: ${enabledModules.length ? enabledModules.map(m => `${m.name} (${m.id}): ${m.description}`).join(' | ') : '없음'}`;
 }
 
@@ -160,13 +188,15 @@ ${DESIGN_WORKFLOW}
 [Sub-Agent Directive]
 ${modeRule}
 - CRITICAL TOKEN DISCIPLINE:
-  1) Both read_character and get_design_brief ALREADY include every preset's width, height, framing, prompt, naturalLanguage, and negativePrompt. NEVER call both on the same character, and NEVER paginate preview_compiled_prompts to check sizes!
-  2) For outfit variants or size syncing from another character, ALWAYS call clone_presets_from_character FIRST (0 output tokens!), then call patch_presets ONLY on presets that truly need custom edits.
-  3) Keep your final reply compact, factual, and free of filler.`;
+  1) Use inspect_studio to fetch multiple characters/modules/filtered presets in ONE call (use characterFields: 'identity_only' when only checking outfit tags, presetFilter/presetKeys for targeted presets, read_module with moduleIds[] or allEnabled: true).
+  2) Both read_character and get_design_brief ALREADY include every preset's width, height, framing, prompt, naturalLanguage, and negativePrompt. NEVER call both on the same character, and NEVER paginate preview_compiled_prompts to check sizes!
+  3) For outfit variants or size syncing from another character, ALWAYS call clone_presets_from_character FIRST (0 output tokens!), then call patch_presets ONLY on presets that truly need custom edits.
+  4) Keep your final reply compact, factual, and free of filler.`;
   return prependTopSystemPrompt(studio, body);
 }
 
 const READ_ONLY_AGENT_TOOLS = new Set([
+  'inspect_studio',
   'list_folders',
   'list_characters',
   'read_character',
@@ -241,9 +271,14 @@ export function buildAgentTools(
       parameters: inlineToolSchema(tagLookupSchema),
     },
     {
+      name: 'inspect_studio',
+      description: '★통합 배치 조회 (1회 호출로 여러 조회 묶기): 폴더 목록(includeFolders), 폴더 이름/ID별 캐릭터 요약(folderName/folderId/characterQuery), 여러 캐릭터 상세·외형·필터링된 프리셋(projectIds[], characterFields: "identity_only"|"compact"|"full", presetFilter: "alert"|"uncreated"|"completed", presetKeys, presetQuery, includeBriefMeta), ON 모듈 본문(includeModules: "list"|"enabled_full" 또는 moduleIds[]), 설정(includeSettings), 대기열(includeQueue)을 한 번에 조회해 호출 횟수와 토큰 절감',
+      parameters: inlineToolSchema(inspectStudioSchema.extend({ folderId: mcpFolderId.optional() })),
+    },
+    {
       name: 'read_character',
-      description: '캐릭터의 시트·외형 태그·프리셋 전체 및 완성(completed)/미생성(uncreated)/알림(hasAlert·alertKeys) 상태 조회. 사용자가 "알림 부분/미생성 부분/완성 부분 수정해 줘"라고 요청할 때 대상 프리셋을 정확히 찾는 데 사용',
-      parameters: inlineToolSchema(z.object({ projectId: z.string() }).strict()),
+      description: '캐릭터 1명(projectId) 또는 여러 명(projectIds[])의 시트·외형 태그·프리셋 및 완성(completed)/미생성(uncreated)/알림(hasAlert) 상태 조회. statusFilter("alert"|"uncreated"|"completed"), presetKeys[], presetQuery, fields("full"|"compact"|"identity_only"), includeBrief 옵션으로 필요한 부분만 가볍게 필터링 가능',
+      parameters: inlineToolSchema(readCharacterSchema),
     },
     {
       name: 'list_characters',
@@ -269,7 +304,7 @@ export function buildAgentTools(
     tools.unshift(
       {
         name: 'read_module',
-        description: 'ON 가이드 모듈 1개의 본문 읽기 (OFF 모듈은 차단됨)',
+        description: 'ON 가이드 모듈 1개(moduleId), 여러 개(moduleIds[]), 또는 켜진 전체(allEnabled: true)의 본문을 한 번에 읽기 (OFF 모듈은 차단됨)',
         parameters: inlineToolSchema(readModuleSchema),
       },
       ...(mode === 'chat' ? [{
@@ -560,76 +595,25 @@ export async function executeAgentTool(
           },
         };
       }
-      case 'preview_compiled_prompts':
-        return { ok: true, body: previewCompiledPrompts(studio, args) };
-      case 'read_character': {
-        const { projectId } = z.object({ projectId: z.string().min(1) }).strict().parse(args);
-        const p = studio.project(projectId);
-        const settings = studio.resolveProjectSettings(p);
-        const fp = designSourceFingerprint(p);
-        const assetIds = studio.store.listAssetIds();
-        const unseenIds = studio.store.unseenAssetIdSet(assetIds);
-        const presetStatusSummary = studio.store.presetStatusSummary(p, assetIds, unseenIds);
-        turnCtx?.agentMutatedFingerprints.set(p.id, fp);
+      case 'inspect_studio':
         return {
           ok: true,
-          body: {
-            id: p.id,
-            name: p.name,
-            folderId: p.folderId ?? null,
-            sourceRevision: p.revision,
-            sourceFingerprint: fp,
-            targetModel: settings.model,
-            promptContextFingerprint: promptContextFingerprint(settings),
-            presetStatusSummary,
-            sheet: p.sheet,
-            characterTags: p.characterTags,
-            characterNaturalLanguage: p.characterNaturalLanguage,
-            negativeTags: p.negativeTags,
-            companionCharacters: p.companionCharacters ?? [],
-            design: p.design,
-            references: p.references.map(r => {
-              const asset = studio.store.get<Asset>('assets', r.assetId);
-              return {
-                assetId: r.assetId,
-                enabled: r.enabled,
-                mode: r.mode,
-                strength: r.strength,
-                fidelity: r.fidelity,
-                preferSameOutfit: Boolean(r.preferSameOutfit),
-                filename: asset?.filename ?? null,
-                width: asset?.width ?? null,
-                height: asset?.height ?? null,
-              };
-            }),
-            presets: p.presets.map(s => {
-              const completed = Boolean(s.resultAssetId && assetIds.has(s.resultAssetId));
-              return {
-                id: s.id,
-                key: s.key,
-                label: s.label,
-                enabled: s.enabled,
-                detachCharacterDesign: Boolean(s.detachCharacterDesign),
-                basePrompt: s.basePrompt ?? '',
-                characterPosition: s.characterPosition ?? null,
-                useCharacterCoords: s.useCharacterCoords ?? null,
-                characters: s.characters ?? [],
-                hasImage: completed,
-                assetStatus: completed ? ('completed' as const) : ('uncreated' as const),
-                hasAlert: Boolean(completed && s.resultAssetId && unseenIds.has(s.resultAssetId)),
-                resultAssetId: s.resultAssetId ?? null,
-                framing: s.framing ?? '',
-                background: s.background ?? '',
-                width: s.width ?? null,
-                height: s.height ?? null,
-                prompt: s.prompt,
-                ...(s.naturalLanguage ? { naturalLanguage: s.naturalLanguage } : {}),
-                ...(s.negativePrompt ? { negativePrompt: s.negativePrompt } : {}),
-              };
-            }),
-          },
+          body: studio.inspectStudio(args, {
+            maxResponseBytes: 140_000,
+            includeAssetReferenceMeta: true,
+            onFingerprint: (pid, fp) => { turnCtx?.agentMutatedFingerprints.set(pid, fp); },
+          }),
         };
-      }
+      case 'preview_compiled_prompts':
+        return { ok: true, body: previewCompiledPrompts(studio, args) };
+      case 'read_character':
+        return {
+          ok: true,
+          body: studio.readCharactersFiltered(args, {
+            includeAssetReferenceMeta: true,
+            onFingerprint: (pid, fp) => { turnCtx?.agentMutatedFingerprints.set(pid, fp); },
+          }),
+        };
       case 'list_characters': {
         const input = folderListSchema.extend({ folderId: mcpFolderId.optional() }).parse(args ?? {});
         const matching = studio.store.list<Project>('projects').filter(p => input.folderId === undefined || (p.folderId ?? null) === input.folderId);

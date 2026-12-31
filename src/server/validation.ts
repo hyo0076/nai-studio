@@ -54,7 +54,47 @@ export const referenceSchema = z.object({ assetId: makeName(), enabled: z.boolea
 export const projectCreateSchema = z.object({ name: makeName(), exportName: makeName().optional(), folderId: folderIdSchema.optional(), sheet: z.string().max(1000000).optional(), characterTags: makeText().optional(), characterNaturalLanguage: makeText().optional(), negativeTags: makeText().optional(), companionCharacters: z.array(companionCharacterSchema).max(5).optional(), includeDefaultPresets: z.boolean().optional() }).strict();
 export const projectPatchSchema = z.object({ name: makeName().optional(), exportName: makeName().optional(), stylePresetId: makeName().nullable().optional(), sheet: z.string().max(1000000).optional(), characterTags: makeText().optional(), characterNaturalLanguage: makeText().optional(), negativeTags: makeText().optional(), companionCharacters: z.array(companionCharacterSchema).max(5).optional(), references: z.array(referenceSchema).max(16).optional() }).strict();
 export const folderStyleSchema = z.object({ stylePresetId: makeName().nullable(), overwriteExisting: z.boolean().optional() }).strict();
-export const readModuleSchema = z.object({ moduleId: makeName() }).strict();
+export const readModuleSchema = z.object({
+  moduleId: makeName().optional(),
+  moduleIds: z.array(makeName()).min(1).max(30).optional(),
+  allEnabled: z.boolean().optional(),
+}).strict().refine(
+  v => Boolean(v.moduleId || (v.moduleIds && v.moduleIds.length > 0) || v.allEnabled),
+  'moduleId, moduleIds 또는 allEnabled 중 하나를 지정하세요.',
+);
+export const readCharacterSchema = z.object({
+  projectId: makeName().optional(),
+  projectIds: z.array(makeName()).min(1).max(50).optional(),
+  statusFilter: z.enum(['all', 'completed', 'uncreated', 'alert']).optional(),
+  presetKeys: z.array(z.string().trim().min(1).max(160)).min(1).max(256).optional(),
+  presetQuery: z.string().trim().max(200).optional(),
+  fields: z.enum(['full', 'compact', 'identity_only']).optional(),
+  includeBrief: z.boolean().optional(),
+  includeSheet: z.boolean().optional(),
+  includeDesign: z.boolean().optional(),
+}).strict().refine(
+  v => Boolean(v.projectId || (v.projectIds && v.projectIds.length > 0)),
+  'projectId 또는 projectIds를 지정하세요.',
+);
+export const inspectStudioSchema = z.object({
+  includeFolders: z.boolean().optional(),
+  folderId: folderIdSchema.optional(),
+  folderName: z.string().trim().min(1).max(160).optional(),
+  includeCharacters: z.boolean().optional(),
+  characterQuery: z.string().trim().max(160).optional(),
+  projectIds: z.array(makeName()).min(1).max(50).optional(),
+  characterFields: z.enum(['identity_only', 'compact', 'full']).optional(),
+  presetFilter: z.enum(['all', 'completed', 'uncreated', 'alert']).optional(),
+  presetKeys: z.array(z.string().trim().min(1).max(160)).min(1).max(256).optional(),
+  presetQuery: z.string().trim().max(200).optional(),
+  includeBriefMeta: z.boolean().optional(),
+  includeSheet: z.boolean().optional(),
+  includeDesign: z.boolean().optional(),
+  includeModules: z.enum(['none', 'list', 'enabled_full']).optional(),
+  moduleIds: z.array(makeName()).min(1).max(30).optional(),
+  includeSettings: z.boolean().optional(),
+  includeQueue: z.boolean().optional(),
+}).strict();
 export const addPresetPackSchema = z.object({ projectId: makeName(), packId: makeName(), sourceRevision: z.number().int().positive() }).strict();
 export const checkpointSchema = z.object({ label: z.string().trim().max(160).optional() }).strict();
 export const rollbackProjectSchema = z.object({ snapshotId: makeName(), presetKey: makeEmotionKey().optional(), restoreImageSelections: z.boolean().optional() }).strict();

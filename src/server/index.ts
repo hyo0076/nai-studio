@@ -416,18 +416,10 @@ export async function runAutomation(studio:Studio,tool:string,args:unknown,llmAg
       if(Buffer.byteLength(JSON.stringify(result),'utf8')>40_000)throw new StudioError(`목록이 응답 크기 제한을 넘습니다(대상 ${matching.length}명). 같은 folderId 필터를 유지하고 limit:10, offset:${offset}으로 다시 조회한 뒤 offset을 10씩 늘려 빈 배열까지 읽으세요.`,413);
       return result;
     }
-    case 'read_character':{
-      const p=studio.project(z.object({projectId:name}).strict().parse(args).projectId);
-      const s=studio.resolveProjectSettings(p);
-      const assetIdSet=studio.store.listAssetIds();
-      const unseenSet=studio.store.unseenAssetIdSet(assetIdSet);
-      const presetStatusSummary=studio.store.presetStatusSummary(p,assetIdSet,unseenSet);
-      const presets=p.presets.map(slot=>{
-        const completed=Boolean(slot.resultAssetId&&assetIdSet.has(slot.resultAssetId));
-        return {...slot,hasImage:completed,assetStatus:completed?('completed' as const):('uncreated' as const),hasAlert:Boolean(completed&&slot.resultAssetId&&unseenSet.has(slot.resultAssetId))};
-      });
-      return {...p,presets,presetStatusSummary,sourceRevision:p.revision,sourceFingerprint:designSourceFingerprint(p),targetModel:s.model,promptContextFingerprint:promptContextFingerprint(s)};
-    }
+    case 'inspect_studio':
+      return studio.inspectStudio(args, { maxResponseBytes: 38_000 });
+    case 'read_character':
+      return studio.readCharactersFiltered(args);
     case 'get_design_brief':{
       const proj=studio.project(z.object({projectId:name}).strict().parse(args).projectId);
       const st=studio.resolveProjectStyle(proj);
