@@ -23,6 +23,38 @@ export async function api<T = unknown>(path: string, method = 'GET', body?: unkn
   return data as T;
 }
 
+export async function uploadFormWithProgress<T = unknown>(
+  path: string,
+  formData: FormData,
+  onProgress?: (loaded: number, total: number) => void,
+): Promise<T> {
+  const token = await csrf();
+  return new Promise<T>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', path, true);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('x-studio-csrf', token);
+    if (onProgress) {
+      xhr.upload.onprogress = event => {
+        if (event.lengthComputable) onProgress(event.loaded, event.total);
+      };
+    }
+    xhr.onload = () => {
+      let data: { error?: string } | null = null;
+      try { data = JSON.parse(xhr.responseText); } catch { /* ignore */ }
+      if (xhr.status >= 200 && xhr.status < 300) resolve(data as T);
+      else reject(new Error(data?.error || `요청을 완료하지 못했어요. (${xhr.status})`));
+    };
+    xhr.onerror = () => reject(new Error('파일 전송 중 연결이 끊어졌어요. 다시 시도해 주세요.'));
+    xhr.onabort = () => reject(new Error('업로드가 취소되었어요.'));
+    xhr.send(formData);
+  });
+}
+
 export const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
-export const bytes = (size: number) => size < 1024 * 1024 ? `${(size / 1024).toFixed(0)} KB` : `${(size / (1024 * 1024)).toFixed(1)} MB`;
+export const bytes = (size: number) => size >= 1024 * 1024 * 1024
+  ? `${(size / (1024 * 1024 * 1024)).toFixed(2)} GB`
+  : size < 1024 * 1024
+    ? `${(size / 1024).toFixed(0)} KB`
+    : `${(size / (1024 * 1024)).toFixed(1)} MB`;
 export const dateTime = (date: string) => new Date(date).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });

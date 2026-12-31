@@ -1,13 +1,13 @@
 import { randomInt } from 'node:crypto';
 import { rmSync } from 'node:fs';
-import { readFile, writeFile, unlink } from 'node:fs/promises';
+import { readFile, stat, writeFile, unlink } from 'node:fs/promises';
 import path from 'node:path';
-import AdmZip from 'adm-zip';
+import { Writable } from 'node:stream';
 import sharp from 'sharp';
 import { Store, id, now } from './store.js';
-import { EMOTIONS, type CharacterPosition, type CharacterPromptEntry, type CompanionCharacter, type InpaintMask, type JobInpaintConfig, type PresetCharacterSlot, type PresetInpaintConfig, type Project, type ProjectFolder, type ProjectSnapshot, type SnapshotSource, type Preset, type Settings, type Asset, type Job, type Reference, type ExportOptions, type Account, type StylePreset, type GuideModule, type TrashedProject, type TrashedProjectSummary } from '../shared/types.js';
+import { EMOTIONS, type CharacterDesign, type CharacterPosition, type CharacterPromptEntry, type CompanionCharacter, type InpaintMask, type JobInpaintConfig, type PresetCharacterSlot, type PresetInpaintConfig, type Project, type ProjectFolder, type ProjectSnapshot, type SnapshotSource, type Preset, type Settings, type Asset, type Job, type Reference, type ExportOptions, type Account, type StylePreset, type GuideModule, type TrashedProject, type TrashedProjectSummary } from '../shared/types.js';
 import { BUILTIN_PRESET_CATALOG_MODULE_ID, getPresetPack } from './preset-catalog.js';
-import { addPresetPackSchema, batchInpaintSchema, maskSaveSchema, maskUpdateSchema } from './validation.js';
+import { addPresetPackSchema, batchInpaintSchema, companionCharacterSchema, maskSaveSchema, maskUpdateSchema, presetCharacterSlotSchema, referenceSchema } from './validation.js';
 import { settingsSchema, projectCreateSchema, projectPatchSchema, presetSchema, batchSchema, uiBatchSchema, addReferencesFromAssetsSchema, manageReferencesSchema, exportSchema, agentPlanSchema, patchPresetsSchema, clonePresetsSchema, renamePresetsSchema, setPresetSeedSchema, updateStylePromptsSchema, folderStyleSchema, readModuleSchema, checkpointSchema, rollbackProjectSchema, rollbackFolderSchema, validateAgentTags, folderSchema, folderIdSchema, moveProjectsSchema } from './validation.js';
 import { BUILTIN_DANBOORU_OFFLINE_MODULE_ID, BUILTIN_E621_FURRY_MODULE_ID, BUILTIN_WORKFLOW_MODULE_ID } from './design-workflow.js';
 import { alignToInpaintSize, applyInpaintOutputMask, fetchSubscription, generateImage, NovelAIError, isFreeEligible, modelSupportsReferenceWithInpaint, modelSupportsTransparentInpaint, snapMaskToGrid } from './novelai.js';
@@ -16,6 +16,7 @@ import { createExport } from './exports.js';
 import { compileCharacterTags, designSourceFingerprint, designStatus, IDENTITY_PARTS, normalizeCharacterDesignInput, promptContextFingerprint, sourceSheetHash } from './design.js';
 import { validatePromptPlan } from './prompt-policy.js';
 import { findSiblingPoseConflicts, resolveFolderPoseGuardMode } from './pose-policy.js';
+import { openZip64Reader, planZip64Store, streamZip64Store, type Zip64Entry, type Zip64Plan, type Zip64ReadEntry } from './zip64-stream.js';
 
 export class StudioError extends Error { constructor(message: string, readonly status = 400) { super(message); } }
 export const joinPrompt = (...parts: string[]) => parts.filter(p => p.length > 0).join(', ');
@@ -2173,6 +2174,156 @@ export class Studio {
     }
     return { ok: true as const, count: targets.length };
   }
+  private sanitizeBackupSegment(raw: string, fallback: string) {
+    return (raw || fallback).replace(/[<>:"/\\|?*\x00-\x1f]/gu, '_').replace(/[. ]+$/u, '').trim() || fallback;
+  }
+  private restoreBackupDesign(raw: unknown, sheet: string): CharacterDesign | undefined {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    const obj = raw as Record<string, unknown>;
+    if (!obj.identity || typeof obj.identity !== 'object' || Array.isArray(obj.identity)) return undefined;
+    try {
+      const normalized = normalizeCharacterDesignInput({
+        concept: typeof obj.concept === 'string' ? obj.concept : '',
+        ...(typeof obj.naturalLanguage === 'string' ? { naturalLanguage: obj.naturalLanguage } : {}),
+        sourceFacts: Array.isArray(obj.sourceFacts) ? obj.sourceFacts.filter((v): v is string => typeof v === 'string') : [],
+        inferences: Array.isArray(obj.inferences)
+          ? obj.inferences
+              .filter((v): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v))
+              .map(v => ({ decision: typeof v.decision === 'string' ? v.decision : '', reason: typeof v.reason === 'string' ? v.reason : '' }))
+          : [],
+        identity: obj.identity as Record<string, { description?: string; tags: string }>,
+        personality: obj.personality && typeof obj.personality === 'object' && !Array.isArray(obj.personality)
+          ? obj.personality as { disposition?: string; socialBehavior?: string; emotionalTension?: string; expressionHabits?: string[] }
+          : undefined,
+      });
+      return {
+        ...normalized,
+        version: 1,
+        sourceSheetHash: typeof obj.sourceSheetHash === 'string' && obj.sourceSheetHash ? obj.sourceSheetHash : sourceSheetHash(sheet),
+        createdAt: typeof obj.createdAt === 'string' && obj.createdAt ? obj.createdAt : now(),
+        ...(typeof obj.promptModel === 'string' && ['v4.5-full', 'v4.5-curated', 'v5-full', 'v5-curated'].includes(obj.promptModel)
+          ? { promptModel: obj.promptModel as CharacterDesign['promptModel'] }
+          : {}),
+        ...(obj.promptPolicyVersion === 1 ? { promptPolicyVersion: 1 as const } : {}),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+  private sanitizeBackupReferenceMeta(raw: unknown): Omit<Reference, 'assetId'> {
+    const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : null;
+    const mode = obj && typeof obj.mode === 'string' && ['character', 'style', 'character&style', 'outfit'].includes(obj.mode)
+      ? (obj.mode as Reference['mode'])
+      : 'character';
+    const strength = obj && typeof obj.strength === 'number' && Number.isFinite(obj.strength)
+      ? Math.min(5, Math.max(0, obj.strength))
+      : 0.6;
+    const fidelity = obj && typeof obj.fidelity === 'number' && Number.isFinite(obj.fidelity)
+      ? Math.min(1, Math.max(0, obj.fidelity))
+      : 0.6;
+    const enabled = obj && typeof obj.enabled === 'boolean' ? obj.enabled : false;
+    const preferSameOutfit = obj && typeof obj.preferSameOutfit === 'boolean' ? obj.preferSameOutfit : undefined;
+    return {
+      enabled,
+      strength,
+      fidelity,
+      mode,
+      ...(preferSameOutfit !== undefined ? { preferSameOutfit } : {}),
+    };
+  }
+  private sanitizeBackupStylePreset(raw: unknown, source: string): Omit<StylePreset, 'id'> | null {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const obj = raw as Record<string, unknown>;
+    if (typeof obj.name !== 'string' || !obj.name.trim() || typeof obj.stylePrompt !== 'string') return null;
+    const genSchema = settingsSchema.omit({ stylePrompt: true, qualityPrompt: true, suffixPrompt: true, negativePrompt: true }).partial();
+    const parsedGen = obj.generation && typeof obj.generation === 'object' && !Array.isArray(obj.generation)
+      ? genSchema.safeParse(obj.generation)
+      : null;
+    return {
+      name: obj.name.trim().slice(0, 160),
+      stylePrompt: obj.stylePrompt,
+      qualityPrompt: typeof obj.qualityPrompt === 'string' ? obj.qualityPrompt : '',
+      suffixPrompt: typeof obj.suffixPrompt === 'string' ? obj.suffixPrompt : '',
+      negativePrompt: typeof obj.negativePrompt === 'string' ? obj.negativePrompt : '',
+      ...(parsedGen?.success ? { generation: parsedGen.data } : {}),
+      source,
+    };
+  }
+  private sanitizeBackupPreset(
+    raw: Record<string, unknown>,
+    index: number,
+    usedKeys: Set<string>,
+    keyMap: Map<string, string>,
+    warnings: string[],
+    projectName: string,
+    companionIdMap: Map<string, string>,
+  ): { preset: Preset; pendingLinks: Array<{ slotId: string; oldLinkedProjectId: string }>; hadInpaint: boolean } {
+    const original = typeof raw.key === 'string' && raw.key.trim() ? raw.key.trim() : `scene_${String(index + 1).padStart(3, '0')}`;
+    let key = /^[a-z][a-z0-9_\-]{0,79}$/.test(original)
+      ? original
+      : EMOTIONS.find(([, label]) => label === original)?.[0] ?? `scene_${String(index + 1).padStart(3, '0')}`;
+    const baseKey = key;
+    let suffix = 2;
+    while (usedKeys.has(key)) key = `${baseKey.slice(0, 72)}_${suffix++}`;
+    usedKeys.add(key);
+    if (!keyMap.has(original)) keyMap.set(original, key);
+    if (key !== original) warnings.push(`${projectName}: 감정 키 “${original}”을 “${key}”로 가져왔습니다.`);
+    const label = (typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : key).slice(0, 160);
+    const dimOrNull = (v: unknown) => typeof v === 'number' && Number.isInteger(v) && v >= 64 && v <= 4096 && v % 64 === 0 ? v : null;
+    const seedOrNull = (v: unknown) => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 4294967295 ? v : null;
+    const posRaw = raw.characterPosition && typeof raw.characterPosition === 'object' && !Array.isArray(raw.characterPosition)
+      ? raw.characterPosition as Record<string, unknown>
+      : null;
+    const characterPosition = posRaw && typeof posRaw.x === 'number' && typeof posRaw.y === 'number'
+      && posRaw.x >= 0 && posRaw.x <= 1 && posRaw.y >= 0 && posRaw.y <= 1
+      ? { x: posRaw.x, y: posRaw.y }
+      : (raw.characterPosition === null ? null : undefined);
+
+    const pendingLinks: Array<{ slotId: string; oldLinkedProjectId: string }> = [];
+    let characters: PresetCharacterSlot[] | undefined;
+    if (Array.isArray(raw.characters) && raw.characters.length) {
+      characters = [];
+      for (const entry of raw.characters.slice(0, 10)) {
+        const parsed = presetCharacterSlotSchema.safeParse(entry);
+        if (!parsed.success) continue;
+        const slotId = id();
+        const mappedComp = parsed.data.companionId ? (companionIdMap.get(parsed.data.companionId) ?? null) : (parsed.data.companionId ?? undefined);
+        if (parsed.data.linkedProjectId) pendingLinks.push({ slotId, oldLinkedProjectId: parsed.data.linkedProjectId });
+        characters.push({
+          id: slotId,
+          ...(mappedComp !== undefined ? { companionId: mappedComp } : {}),
+          ...(parsed.data.linkedProjectId !== undefined ? { linkedProjectId: null } : {}),
+          ...(parsed.data.name !== undefined ? { name: parsed.data.name } : {}),
+          ...(parsed.data.enabled !== undefined ? { enabled: parsed.data.enabled } : {}),
+          prompt: parsed.data.prompt,
+          ...(parsed.data.naturalLanguage !== undefined ? { naturalLanguage: parsed.data.naturalLanguage } : {}),
+          ...(parsed.data.negativePrompt !== undefined ? { negativePrompt: parsed.data.negativePrompt } : {}),
+          ...(parsed.data.position !== undefined ? { position: parsed.data.position } : {}),
+        });
+      }
+    }
+    const hadInpaint = Boolean(raw.inpaint && typeof raw.inpaint === 'object' && (raw.inpaint as Record<string, unknown>).enabled);
+    const preset: Preset = {
+      ...makePreset(key, label, typeof raw.prompt === 'string' ? raw.prompt.slice(0, 20000) : ''),
+      negativePrompt: typeof raw.negativePrompt === 'string' ? raw.negativePrompt.slice(0, 20000) : '',
+      enabled: typeof raw.enabled === 'boolean' ? raw.enabled : true,
+      ...(typeof raw.framing === 'string' ? { framing: raw.framing.slice(0, 20000) } : {}),
+      ...(typeof raw.background === 'string' ? { background: raw.background.slice(0, 20000) } : {}),
+      ...(raw.width !== undefined ? { width: dimOrNull(raw.width) } : {}),
+      ...(raw.height !== undefined ? { height: dimOrNull(raw.height) } : {}),
+      ...(raw.seed !== undefined ? { seed: seedOrNull(raw.seed) } : {}),
+      ...(typeof raw.naturalLanguage === 'string' ? { naturalLanguage: raw.naturalLanguage.slice(0, 20000) } : {}),
+      ...(typeof raw.interpretation === 'string' ? { interpretation: raw.interpretation.slice(0, 20000) } : {}),
+      ...(typeof raw.designedByAi === 'boolean' ? { designedByAi: raw.designedByAi } : {}),
+      ...(typeof raw.detachCharacterDesign === 'boolean' ? { detachCharacterDesign: raw.detachCharacterDesign } : {}),
+      ...(characterPosition !== undefined ? { characterPosition } : {}),
+      ...(typeof raw.basePrompt === 'string' ? { basePrompt: raw.basePrompt.slice(0, 20000) } : {}),
+      ...(typeof raw.useCharacterCoords === 'boolean' ? { useCharacterCoords: raw.useCharacterCoords } : {}),
+      ...(characters?.length ? { characters } : {}),
+      inpaint: null,
+    };
+    return { preset, pendingLinks, hadInpaint };
+  }
   async importFile(filename:string,buffer:Buffer,folderId?:string|null) {
     const destination = folderIdSchema.parse(folderId ?? null);
     if(destination)this.folder(destination);
@@ -2180,17 +2331,53 @@ export class Studio {
     // SDStudio scene names are free text; our export keys are stable ASCII identifiers.
     // Validate the entire metadata payload before creating any project.
     const prepared=result.projects.map(spec=>{
-      const data=projectCreateSchema.parse({name:spec.name,exportName:spec.exportName||spec.name,folderId:destination,sheet:spec.sheet,characterTags:spec.characterTags??'',negativeTags:spec.negativeTags??''});
-      const keyMap=new Map<string,string>(),used=new Set<string>();
-      const presets=spec.presets?.map((item,index)=>{
-        const original=item.key;
-        let key=/^[a-z][a-z0-9_\-]{0,79}$/.test(original)?original:EMOTIONS.find(([,label])=>label===original)?.[0]??`scene_${String(index+1).padStart(3,'0')}`;
-        const base=key;let suffix=2;while(used.has(key))key=`${base.slice(0,72)}_${suffix++}`;
-        used.add(key);if(!keyMap.has(original))keyMap.set(original,key);
-        if(key!==original)result.warnings.push(`${spec.name}: 감정 키 “${original}”을 “${key}”로 가져왔습니다. 원본 이름과 파일은 보관됩니다.`);
-        return presetSchema.parse({...item,key});
+      const data=projectCreateSchema.parse({
+        name:spec.name,
+        exportName:spec.exportName||spec.name,
+        folderId:destination,
+        sheet:spec.sheet,
+        characterTags:spec.characterTags??'',
+        characterNaturalLanguage:spec.characterNaturalLanguage??'',
+        negativeTags:spec.negativeTags??'',
       });
-      return {spec,data,keyMap,presets};
+      const keyMap=new Map<string,string>(),used=new Set<string>(),companionIdMap=new Map<string,string>();
+      const pendingCompLinks: Array<{ companionId: string; oldLinkedProjectId: string }> = [];
+      let companions: CompanionCharacter[] | undefined;
+      if (spec.isNyoruBackup && Array.isArray(spec.companionCharacters) && spec.companionCharacters.length) {
+        companions = [];
+        for (const rawComp of spec.companionCharacters.slice(0, 5)) {
+          const parsed = companionCharacterSchema.safeParse(rawComp);
+          if (!parsed.success) continue;
+          const newId = id();
+          if (parsed.data.id) companionIdMap.set(parsed.data.id, newId);
+          if (parsed.data.linkedProjectId) pendingCompLinks.push({ companionId: newId, oldLinkedProjectId: parsed.data.linkedProjectId });
+          companions.push({
+            id: newId,
+            name: parsed.data.name,
+            ...(parsed.data.linkedProjectId !== undefined ? { linkedProjectId: null } : {}),
+            ...(parsed.data.characterTags !== undefined ? { characterTags: parsed.data.characterTags } : {}),
+            ...(parsed.data.characterNaturalLanguage !== undefined ? { characterNaturalLanguage: parsed.data.characterNaturalLanguage } : {}),
+            ...(parsed.data.negativeTags !== undefined ? { negativeTags: parsed.data.negativeTags } : {}),
+          });
+        }
+      }
+      const pendingSlotLinks: Array<{ presetId: string; slotId: string; oldLinkedProjectId: string }> = [];
+      const presets = spec.isNyoruBackup
+        ? (spec.presets ?? []).map((item, index) => {
+            const { preset, pendingLinks } = this.sanitizeBackupPreset(item as unknown as Record<string, unknown>, index, used, keyMap, result.warnings, spec.name, companionIdMap);
+            for (const link of pendingLinks) pendingSlotLinks.push({ presetId: preset.id, ...link });
+            return preset;
+          })
+        : spec.presets?.map((item,index)=>{
+            const original=item.key;
+            let key=/^[a-z][a-z0-9_\-]{0,79}$/.test(original)?original:EMOTIONS.find(([,label])=>label===original)?.[0]??`scene_${String(index+1).padStart(3,'0')}`;
+            const base=key;let suffix=2;while(used.has(key))key=`${base.slice(0,72)}_${suffix++}`;
+            used.add(key);if(!keyMap.has(original))keyMap.set(original,key);
+            if(key!==original)result.warnings.push(`${spec.name}: 감정 키 “${original}”을 “${key}”로 가져왔습니다. 원본 이름과 파일은 보관됩니다.`);
+            return presetSchema.parse({...item,key});
+          });
+      const design = spec.isNyoruBackup ? this.restoreBackupDesign(spec.design, spec.sheet) : undefined;
+      return {spec,data,keyMap,presets,companions,design,pendingCompLinks,pendingSlotLinks};
     });
     // Preserve the original import separately; imports never mutate the active style or execute jobs.
     if(destination)this.folder(destination);
@@ -2198,20 +2385,67 @@ export class Studio {
     await writeFile(importPath,buffer);
     // Recheck after IO, then create all metadata without yielding. Deleting the folder later
     // safely moves every imported character to unfiled; no stale local copy restores it.
-    let created: { p: Project; spec: (typeof prepared)[number]['spec']; keyMap: Map<string,string> }[];
+    let created: Array<{ p: Project; spec: (typeof prepared)[number]['spec']; keyMap: Map<string,string>; pendingCompLinks: Array<{ companionId: string; oldLinkedProjectId: string }>; pendingSlotLinks: Array<{ presetId: string; slotId: string; oldLinkedProjectId: string }> }>;
     try{created=this.store.transaction(()=>{
       if(destination)this.folder(destination);
       for(const s of result.styles)styles.push(this.store.put('styles',{...s,id:id()}));
-      return prepared.map(({spec,data,keyMap,presets})=>{
-        const p=this.createProject(data);
-        if(presets?.length)p.presets=presets.map(({characters:rawChars,...item})=>({...makePreset(item.key,item.label,item.prompt),...item,...(rawChars!==undefined?{characters:this.normalizePresetCharacters(rawChars)}:{})}));
+      const oldToNewId = new Map<string, string>();
+      const rows = prepared.map(({spec,data,keyMap,presets,companions,design,pendingCompLinks,pendingSlotLinks})=>{
+        const p=this.createProject({...data, ...(spec.isNyoruBackup ? { includeDefaultPresets: false } : {})});
+        if (spec.originalId) oldToNewId.set(spec.originalId, p.id);
+        if (spec.isNyoruBackup) {
+          p.presets = (presets as Preset[] | undefined) ?? [];
+          if (design) p.design = design;
+          if (companions?.length) p.companionCharacters = companions;
+        } else if(presets?.length) {
+          p.presets=(presets as ReturnType<typeof presetSchema.parse>[]).map(({characters:rawChars,...item})=>({...makePreset(item.key,item.label,item.prompt),...item,...(rawChars!==undefined?{characters:this.normalizePresetCharacters(rawChars)}:{})}));
+        }
         p.source=spec.source??filename;p.importWarnings=result.warnings;this.store.put('projects',p);
-        return {p,spec,keyMap};
+        return {p,spec,keyMap,pendingCompLinks,pendingSlotLinks};
       });
+      // Remap intra-backup linkedProjectId references once all projects in this import exist
+      for (const row of rows) {
+        if (!row.pendingCompLinks.length && !row.pendingSlotLinks.length) continue;
+        let dirty = false;
+        for (const link of row.pendingCompLinks) {
+          const mapped = oldToNewId.get(link.oldLinkedProjectId) ?? null;
+          const comp = row.p.companionCharacters?.find(c => c.id === link.companionId);
+          if (comp) { comp.linkedProjectId = mapped; dirty = true; }
+        }
+        for (const link of row.pendingSlotLinks) {
+          const mapped = oldToNewId.get(link.oldLinkedProjectId) ?? null;
+          const slot = row.p.presets.find(pr => pr.id === link.presetId)?.characters?.find(c => c.id === link.slotId);
+          if (slot) { slot.linkedProjectId = mapped; dirty = true; }
+        }
+        if (dirty) this.store.put('projects', row.p);
+      }
+      return rows;
     });}catch(error){await unlink(importPath).catch(()=>{});throw error;}
     for(const {p,spec,keyMap} of created){
       if(spec.raw!==undefined)await writeFile(path.join(this.store.importsDir,`${p.id}.json`),JSON.stringify(spec.raw,null,2));
-      for(const img of spec.images??[]){try{const preset=p.presets.find(x=>x.key===(keyMap.get(img.presetKey??'')??img.presetKey));await this.saveAsset(p.id,preset?.id??null,img.buffer,img.kind??'imported',img.filename,false);}catch(e){result.warnings.push(`${img.filename}: ${e instanceof Error?e.message:'이미지 저장 실패'}`);}}
+      const restoredRefs: Reference[] = [];
+      for(const img of spec.images??[]){
+        try{
+          if (spec.isNyoruBackup && img.kind === 'reference') {
+            const asset = await this.saveAsset(p.id, null, img.buffer, 'reference', img.filename, false);
+            if (restoredRefs.length < 16) {
+              const rawRef = img.referenceIndex !== undefined ? spec.references?.[img.referenceIndex] : undefined;
+              const meta = this.sanitizeBackupReferenceMeta(rawRef);
+              restoredRefs.push(referenceSchema.parse({ assetId: asset.id, ...meta }));
+            }
+            continue;
+          }
+          const preset=p.presets.find(x=>x.key===(keyMap.get(img.presetKey??'')??img.presetKey));
+          const shouldAttach = Boolean(spec.isNyoruBackup && img.attach && preset);
+          await this.saveAsset(p.id,preset?.id??null,img.buffer,img.kind??'imported',img.filename,shouldAttach);
+        }catch(e){result.warnings.push(`${img.filename}: ${e instanceof Error?e.message:'이미지 저장 실패'}`);}
+      }
+      if (restoredRefs.length) {
+        const latest = this.project(p.id);
+        latest.references = restoredRefs;
+        latest.updatedAt = now();
+        this.store.put('projects', latest);
+      }
       projects.push(this.project(p.id));
     }
     return {projects,styles:styles.map(({raw:_,...s})=>s),warnings:result.warnings};
@@ -2229,56 +2463,454 @@ export class Studio {
     if(!items.length)throw new StudioError('내보낼 현재 이미지가 없습니다.');
     return createExport(items,{quality:settings.exportQuality,maxSide:settings.exportMaxSide,...options},this.store.exportsDir);
   }
-  async exportFolderBundle(folderId: string | null) {
+  async prepareFolderBundle(folderId: string | null): Promise<{
+    filename: string;
+    folderName: string;
+    characterCount: number;
+    fileCount: number;
+    totalBytes: bigint;
+    useZip64: boolean;
+    plan: Zip64Plan;
+  }> {
     const folder = folderId ? this.folder(folderId) : null;
     const folderName = folder ? folder.name : '미분류';
     const projects = this.store.list<Project>('projects').filter(p => (p.folderId ?? null) === folderId);
     if (!projects.length) throw new StudioError('이 폴더에 내보낼 캐릭터가 없습니다.');
-    const sanitize = (raw: string, fallback: string) => (raw || fallback).replace(/[<>:"/\\|?*\x00-\x1f]/gu, '_').replace(/[. ]+$/u, '').trim() || fallback;
-    const zip = new AdmZip();
+
+    const entries: Zip64Entry[] = [];
+    const seenPaths = new Set<string>();
+    const reservePath = (candidate: string): string => {
+      const lower = candidate.toLocaleLowerCase('en-US');
+      if (!seenPaths.has(lower)) { seenPaths.add(lower); return candidate; }
+      const ext = path.extname(candidate);
+      const base = ext ? candidate.slice(0, -ext.length) : candidate;
+      let suffix = 2;
+      while (seenPaths.has(`${base}_${suffix}${ext}`.toLocaleLowerCase('en-US'))) suffix++;
+      const unique = `${base}_${suffix}${ext}`;
+      seenPaths.add(unique.toLocaleLowerCase('en-US'));
+      return unique;
+    };
+
     const appliedStyle = folder?.stylePresetId ? this.store.get<StylePreset>('styles', folder.stylePresetId) ?? null : null;
-    zip.addFile('folder.json', Buffer.from(JSON.stringify({
-      exportedAt: now(),
-      folder: folder ?? { id: null, name: folderName },
-      stylePreset: appliedStyle,
-      characterCount: projects.length,
-    }, null, 2), 'utf8'));
+    entries.push({
+      name: reservePath('folder.json'),
+      kind: 'buffer',
+      data: Buffer.from(JSON.stringify({
+        format: 'nyoru-studio-folder-backup',
+        version: 1,
+        exportedAt: now(),
+        folder: folder ?? { id: null, name: folderName },
+        stylePreset: appliedStyle,
+        characterCount: projects.length,
+      }, null, 2), 'utf8'),
+    });
+
     const usedDirNames = new Set<string>();
+    const fileCandidates: Array<{ entryName: string; filePath: string }> = [];
+
     for (const p of projects) {
-      let baseDir = sanitize(p.exportName || p.name, p.id);
+      const baseDir = this.sanitizeBackupSegment(p.exportName || p.name, p.id);
       let dir = baseDir;
       let suffix = 2;
       while (usedDirNames.has(dir.toLowerCase())) dir = `${baseDir}_${suffix++}`;
       usedDirNames.add(dir.toLowerCase());
-      zip.addFile(`${dir}/character.json`, Buffer.from(JSON.stringify(p, null, 2), 'utf8'));
+
+      entries.push({
+        name: reservePath(`${dir}/character.json`),
+        kind: 'buffer',
+        data: Buffer.from(JSON.stringify(p, null, 2), 'utf8'),
+      });
       if (p.sheet?.trim()) {
-        zip.addFile(`${dir}/sheet.txt`, Buffer.from(p.sheet, 'utf8'));
+        entries.push({
+          name: reservePath(`${dir}/sheet.txt`),
+          kind: 'buffer',
+          data: Buffer.from(p.sheet, 'utf8'),
+        });
       }
       for (const preset of p.presets) {
         if (!preset.resultAssetId) continue;
         const asset = this.store.get<Asset>('assets', preset.resultAssetId);
         if (!asset) continue;
-        try {
-          const buf = await readFile(this.assetPath(asset.id));
-          const ext = path.extname(asset.url) || '.png';
-          zip.addFile(`${dir}/images/${sanitize(preset.key, preset.id)}${ext}`, buf);
-        } catch { /* skip missing asset file */ }
+        const ext = path.extname(asset.url) || '.png';
+        const entryName = reservePath(`${dir}/images/${this.sanitizeBackupSegment(preset.key, preset.id)}${ext}`);
+        fileCandidates.push({ entryName, filePath: this.assetPath(asset.id) });
       }
       for (let i = 0; i < p.references.length; i++) {
         const ref = p.references[i]!;
         const asset = this.store.get<Asset>('assets', ref.assetId);
         if (!asset) continue;
-        try {
-          const buf = await readFile(this.assetPath(asset.id));
-          const ext = path.extname(asset.url) || '.png';
-          zip.addFile(`${dir}/references/ref_${i + 1}${ext}`, buf);
-        } catch { /* skip missing reference file */ }
+        const ext = path.extname(asset.url) || '.png';
+        const entryName = reservePath(`${dir}/references/ref_${i + 1}${ext}`);
+        fileCandidates.push({ entryName, filePath: this.assetPath(asset.id) });
       }
     }
+
+    // Stat files with bounded concurrency — never read image bytes into RAM during planning.
+    const statResults = new Array<{ size: number; mtime: Date } | null>(fileCandidates.length).fill(null);
+    const statConcurrency = Math.min(32, Math.max(1, fileCandidates.length));
+    let nextIdx = 0;
+    await Promise.all(Array.from({ length: statConcurrency }, async () => {
+      while (true) {
+        const idx = nextIdx++;
+        if (idx >= fileCandidates.length) return;
+        const item = fileCandidates[idx]!;
+        try {
+          const st = await stat(item.filePath);
+          if (st.isFile()) statResults[idx] = { size: st.size, mtime: st.mtime };
+        } catch { /* skip missing asset file */ }
+      }
+    }));
+
+    for (let i = 0; i < fileCandidates.length; i++) {
+      const info = statResults[i];
+      if (!info) continue;
+      entries.push({
+        name: fileCandidates[i]!.entryName,
+        kind: 'file',
+        filePath: fileCandidates[i]!.filePath,
+        size: info.size,
+        mtime: info.mtime,
+      });
+    }
+
+    const plan = planZip64Store(entries);
     return {
-      filename: `${sanitize(folderName, 'folder')}-full-backup.zip`,
-      buffer: zip.toBuffer(),
+      filename: `${this.sanitizeBackupSegment(folderName, 'folder')}-full-backup.zip`,
+      folderName,
+      characterCount: projects.length,
+      fileCount: entries.length,
+      totalBytes: plan.totalBytes,
+      useZip64: plan.useZip64,
+      plan,
     };
+  }
+  async exportFolderBundle(folderId: string | null) {
+    const bundle = await this.prepareFolderBundle(folderId);
+    if (bundle.totalBytes > BigInt(1024 * 1024 * 1024)) {
+      throw new StudioError('1 GB를 넘는 폴더 백업은 메모리 버퍼 대신 스트리밍 다운로드를 사용하세요.');
+    }
+    const chunks: Buffer[] = [];
+    const sink = new Writable({
+      write(chunk, _encoding, callback) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        callback();
+      },
+    });
+    await streamZip64Store(bundle.plan, sink, { endStream: true });
+    return {
+      filename: bundle.filename,
+      buffer: Buffer.concat(chunks),
+    };
+  }
+  async restoreFolderBundleFromFile(
+    zipPath: string,
+    options: { folderId?: string | null; createFolderFromBackup?: boolean; originalFilename?: string } = {},
+  ): Promise<{
+    folder: ProjectFolder | null;
+    folderId: string | null;
+    projects: Project[];
+    styles: Array<Omit<StylePreset, 'raw'>>;
+    restoredImages: number;
+    restoredReferences: number;
+    warnings: string[];
+  }> {
+    const warnings: string[] = [];
+    const reader = await openZip64Reader(zipPath);
+    try {
+      const charEntries = reader.entries
+        .filter(e => !e.directory && /(?:^|\/)character\.json$/iu.test(e.name))
+        .sort((a, b) => a.name.localeCompare(b.name, 'en-US'));
+      if (!charEntries.length) {
+        throw new StudioError('Nyoru Studio 폴더 백업(character.json)을 찾을 수 없는 ZIP 파일입니다.');
+      }
+      if (charEntries.length > 1000) {
+        throw new StudioError('한 번에 복원할 캐릭터는 최대 1,000명입니다.');
+      }
+
+      // Read optional folder.json
+      const folderJsonEntry = reader.entries.find(e => !e.directory && /(?:^|\/)folder\.json$/iu.test(e.name));
+      let backupFolderName = '';
+      let backupHadFolderStyle = false;
+      let backupStyleCandidate: Omit<StylePreset, 'id'> | null = null;
+      if (folderJsonEntry) {
+        try {
+          const parsed = JSON.parse((await reader.readEntry(folderJsonEntry, 16 * 1024 * 1024)).toString('utf8').replace(/^\uFEFF/u, '')) as Record<string, unknown>;
+          const fObj = parsed.folder && typeof parsed.folder === 'object' && !Array.isArray(parsed.folder)
+            ? parsed.folder as Record<string, unknown>
+            : null;
+          if (fObj && typeof fObj.name === 'string') backupFolderName = fObj.name.trim();
+          if (fObj && typeof fObj.stylePresetId === 'string' && fObj.stylePresetId.trim()) backupHadFolderStyle = true;
+          if (parsed.stylePreset) {
+            backupStyleCandidate = this.sanitizeBackupStylePreset(parsed.stylePreset, options.originalFilename || path.basename(zipPath));
+          }
+        } catch (err) {
+          warnings.push(`folder.json을 읽지 못해 기본 폴더 정보로 복원합니다: ${err instanceof Error ? err.message : '파싱 오류'}`);
+        }
+      }
+
+      // Validate explicit destination folder BEFORE reading character payloads
+      const createNewFolder = options.createFolderFromBackup === true;
+      const explicitDestination = createNewFolder ? null : folderIdSchema.parse(options.folderId ?? null);
+      if (explicitDestination) this.folder(explicitDestination);
+
+      const imageExtRe = /\.(png|jpe?g|webp|gif|avif)$/iu;
+      const parsedChars: Array<{
+        prefix: string;
+        originalId?: string;
+        data: ReturnType<typeof projectCreateSchema.parse>;
+        presets: Preset[];
+        stemToPresetId: Map<string, string>;
+        companions?: CompanionCharacter[];
+        design?: CharacterDesign;
+        rawReferences: unknown[];
+        pendingCompLinks: Array<{ companionId: string; oldLinkedProjectId: string }>;
+        pendingSlotLinks: Array<{ presetId: string; slotId: string; oldLinkedProjectId: string }>;
+        imageEntries: Zip64ReadEntry[];
+        refEntries: Array<{ index: number; entry: Zip64ReadEntry }>;
+      }> = [];
+
+      for (const charEntry of charEntries) {
+        const prefix = charEntry.name.includes('/') ? charEntry.name.slice(0, charEntry.name.lastIndexOf('/') + 1) : '';
+        let rawObj: Record<string, unknown>;
+        try {
+          const buf = await reader.readEntry(charEntry, 16 * 1024 * 1024);
+          const jsonVal = JSON.parse(buf.toString('utf8').replace(/^\uFEFF/u, ''));
+          if (!jsonVal || typeof jsonVal !== 'object' || Array.isArray(jsonVal)) {
+            warnings.push(`${charEntry.name}: 올바른 캐릭터 JSON 객체가 아니어서 건너뛰었습니다.`);
+            continue;
+          }
+          rawObj = jsonVal as Record<string, unknown>;
+        } catch (err) {
+          warnings.push(`${charEntry.name}: 읽지 못해 건너뛰었습니다 (${err instanceof Error ? err.message : '파싱 오류'}).`);
+          continue;
+        }
+
+        const dirStem = prefix.replace(/\/+$/u, '').split('/').pop() || '복원 캐릭터';
+        const charName = (typeof rawObj.name === 'string' && rawObj.name.trim() ? rawObj.name.trim() : dirStem).slice(0, 160);
+        const exportName = (typeof rawObj.exportName === 'string' && rawObj.exportName.trim() ? rawObj.exportName.trim() : charName).slice(0, 160);
+        let sheet = typeof rawObj.sheet === 'string' ? rawObj.sheet : '';
+        if (!sheet.trim()) {
+          const sheetEntry = reader.byName.get(`${prefix}sheet.txt`);
+          if (sheetEntry) {
+            try { sheet = (await reader.readEntry(sheetEntry, 4 * 1024 * 1024)).toString('utf8').replace(/^\uFEFF/u, ''); }
+            catch { /* ignore sheet.txt fallback error */ }
+          }
+        }
+        const data = projectCreateSchema.parse({
+          name: charName,
+          exportName,
+          folderId: explicitDestination,
+          sheet: sheet.slice(0, 1_000_000),
+          characterTags: typeof rawObj.characterTags === 'string' ? rawObj.characterTags.slice(0, 20000) : '',
+          characterNaturalLanguage: typeof rawObj.characterNaturalLanguage === 'string' ? rawObj.characterNaturalLanguage.slice(0, 20000) : '',
+          negativeTags: typeof rawObj.negativeTags === 'string' ? rawObj.negativeTags.slice(0, 20000) : '',
+          includeDefaultPresets: false,
+        });
+
+        const companionIdMap = new Map<string, string>();
+        const pendingCompLinks: Array<{ companionId: string; oldLinkedProjectId: string }> = [];
+        let companions: CompanionCharacter[] | undefined;
+        if (Array.isArray(rawObj.companionCharacters) && rawObj.companionCharacters.length) {
+          companions = [];
+          for (const rawComp of rawObj.companionCharacters.slice(0, 5)) {
+            const parsed = companionCharacterSchema.safeParse(rawComp);
+            if (!parsed.success) continue;
+            const newId = id();
+            if (parsed.data.id) companionIdMap.set(parsed.data.id, newId);
+            if (parsed.data.linkedProjectId) pendingCompLinks.push({ companionId: newId, oldLinkedProjectId: parsed.data.linkedProjectId });
+            companions.push({
+              id: newId,
+              name: parsed.data.name,
+              ...(parsed.data.linkedProjectId !== undefined ? { linkedProjectId: null } : {}),
+              ...(parsed.data.characterTags !== undefined ? { characterTags: parsed.data.characterTags } : {}),
+              ...(parsed.data.characterNaturalLanguage !== undefined ? { characterNaturalLanguage: parsed.data.characterNaturalLanguage } : {}),
+              ...(parsed.data.negativeTags !== undefined ? { negativeTags: parsed.data.negativeTags } : {}),
+            });
+          }
+        }
+
+        const usedKeys = new Set<string>();
+        const keyMap = new Map<string, string>();
+        const stemToPresetId = new Map<string, string>();
+        const presets: Preset[] = [];
+        const pendingSlotLinks: Array<{ presetId: string; slotId: string; oldLinkedProjectId: string }> = [];
+        let hadAnyInpaint = false;
+        const rawPresets = Array.isArray(rawObj.presets) ? rawObj.presets : [];
+        for (let i = 0; i < rawPresets.length; i++) {
+          const item = rawPresets[i];
+          if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+          const rawP = item as Record<string, unknown>;
+          const { preset, pendingLinks, hadInpaint } = this.sanitizeBackupPreset(rawP, i, usedKeys, keyMap, warnings, charName, companionIdMap);
+          if (hadInpaint) hadAnyInpaint = true;
+          for (const link of pendingLinks) pendingSlotLinks.push({ presetId: preset.id, ...link });
+          presets.push(preset);
+          const origKey = typeof rawP.key === 'string' && rawP.key.trim() ? rawP.key.trim() : preset.key;
+          const origId = typeof rawP.id === 'string' && rawP.id.trim() ? rawP.id.trim() : origKey;
+          stemToPresetId.set(this.sanitizeBackupSegment(origKey, origId).toLocaleLowerCase('en-US'), preset.id);
+          stemToPresetId.set(origKey.toLocaleLowerCase('en-US'), preset.id);
+          stemToPresetId.set(preset.key.toLocaleLowerCase('en-US'), preset.id);
+        }
+        if (hadAnyInpaint) {
+          warnings.push(`${charName}: 다른 DB에 저장된 인페인트 마스크 연결은 안전을 위해 해제했습니다.`);
+        }
+
+        const imgPrefix = `${prefix}images/`;
+        const refPrefix = `${prefix}references/`;
+        const imageEntries: Zip64ReadEntry[] = [];
+        const refEntries: Array<{ index: number; entry: Zip64ReadEntry }> = [];
+        for (const entry of reader.entries) {
+          if (entry.directory || !imageExtRe.test(entry.name)) continue;
+          if (entry.name.startsWith(imgPrefix)) {
+            const rel = entry.name.slice(imgPrefix.length);
+            if (rel && !rel.includes('/')) imageEntries.push(entry);
+          } else if (entry.name.startsWith(refPrefix)) {
+            const rel = entry.name.slice(refPrefix.length);
+            if (rel && !rel.includes('/')) {
+              const m = /^ref_(\d+)\.[^.]+$/iu.exec(rel);
+              refEntries.push({ index: m ? Number(m[1]) - 1 : refEntries.length, entry });
+            }
+          }
+        }
+        refEntries.sort((a, b) => a.index - b.index);
+
+        parsedChars.push({
+          prefix,
+          originalId: typeof rawObj.id === 'string' && rawObj.id.trim() ? rawObj.id.trim() : undefined,
+          data,
+          presets,
+          stemToPresetId,
+          companions,
+          design: this.restoreBackupDesign(rawObj.design, sheet),
+          rawReferences: Array.isArray(rawObj.references) ? rawObj.references : [],
+          pendingCompLinks,
+          pendingSlotLinks,
+          imageEntries,
+          refEntries,
+        });
+      }
+
+      if (!parsedChars.length) {
+        throw new StudioError('백업 파일에서 복원할 수 있는 캐릭터를 찾지 못했습니다.');
+      }
+
+      // Create folder (if requested), candidate style, and all project shells atomically
+      let restoredFolder: ProjectFolder | null = null;
+      let targetFolderId: string | null = explicitDestination;
+      const savedStyles: StylePreset[] = [];
+      const createdRows = this.store.transaction(() => {
+        if (createNewFolder) {
+          const fallbackBase = (options.originalFilename || path.basename(zipPath))
+            .replace(/\.zip$/iu, '')
+            .replace(/-full-backup$/iu, '')
+            .trim();
+          const rawBase = (backupFolderName && backupFolderName !== '미분류' ? backupFolderName : fallbackBase || '복원된 폴더').slice(0, 140);
+          const existingNames = new Set(this.store.list<ProjectFolder>('folders').map(f => f.name.normalize('NFC').toLocaleLowerCase('en-US')));
+          let candidate = rawBase;
+          let suffix = 1;
+          while (existingNames.has(candidate.normalize('NFC').toLocaleLowerCase('en-US'))) {
+            candidate = suffix === 1 ? `${rawBase} (복원)` : `${rawBase} (복원 ${suffix})`;
+            suffix++;
+          }
+          restoredFolder = this.createFolder({ name: candidate });
+          targetFolderId = restoredFolder.id;
+        } else if (targetFolderId) {
+          this.folder(targetFolderId);
+        }
+
+        let restoredStyleId: string | null = null;
+        if (backupStyleCandidate) {
+          const saved = this.store.put<StylePreset>('styles', { ...backupStyleCandidate, id: id() });
+          savedStyles.push(saved);
+          restoredStyleId = saved.id;
+          if (restoredFolder && backupHadFolderStyle) {
+            restoredFolder = this.store.put<ProjectFolder>('folders', { ...restoredFolder, stylePresetId: saved.id, updatedAt: now() });
+          } else {
+            warnings.push(`백업에 포함된 화풍 프리셋 “${saved.name}”을 후보 보관함에 저장했습니다. 전역 활성 화풍은 변경하지 않았습니다.`);
+          }
+        }
+
+        const oldToNewId = new Map<string, string>();
+        const rows = parsedChars.map(item => {
+          const p = this.createProject({ ...item.data, folderId: targetFolderId, includeDefaultPresets: false });
+          if (item.originalId) oldToNewId.set(item.originalId, p.id);
+          p.presets = item.presets;
+          if (item.design) p.design = item.design;
+          if (item.companions?.length) p.companionCharacters = item.companions;
+          if (restoredFolder && restoredStyleId && backupHadFolderStyle) p.stylePresetId = restoredStyleId;
+          p.source = options.originalFilename || path.basename(zipPath);
+          this.store.put('projects', p);
+          return { p, item };
+        });
+
+        for (const { p, item } of rows) {
+          if (!item.pendingCompLinks.length && !item.pendingSlotLinks.length) continue;
+          let dirty = false;
+          for (const link of item.pendingCompLinks) {
+            const mapped = oldToNewId.get(link.oldLinkedProjectId) ?? null;
+            const comp = p.companionCharacters?.find(c => c.id === link.companionId);
+            if (comp) { comp.linkedProjectId = mapped; dirty = true; }
+          }
+          for (const link of item.pendingSlotLinks) {
+            const mapped = oldToNewId.get(link.oldLinkedProjectId) ?? null;
+            const slot = p.presets.find(pr => pr.id === link.presetId)?.characters?.find(c => c.id === link.slotId);
+            if (slot) { slot.linkedProjectId = mapped; dirty = true; }
+          }
+          if (dirty) this.store.put('projects', p);
+        }
+        return rows;
+      });
+
+      // Stream images and references one entry at a time from disk (O(1) RAM even for 2GB-10GB+ backups!)
+      let restoredImages = 0;
+      let restoredReferences = 0;
+      for (const { p, item } of createdRows) {
+        for (const entry of item.imageEntries) {
+          try {
+            const buf = await reader.readEntry(entry, 64 * 1024 * 1024);
+            const base = entry.name.split('/').pop() || 'image.png';
+            const stem = base.replace(/\.[^.]+$/u, '').toLocaleLowerCase('en-US');
+            const presetId = item.stemToPresetId.get(stem) ?? null;
+            await this.saveAsset(p.id, presetId, buf, 'imported', base, Boolean(presetId));
+            restoredImages++;
+          } catch (err) {
+            warnings.push(`${entry.name}: ${err instanceof Error ? err.message : '이미지 복원 실패'}`);
+          }
+        }
+        const restoredRefs: Reference[] = [];
+        for (const refItem of item.refEntries) {
+          if (restoredRefs.length >= 16) break;
+          try {
+            const buf = await reader.readEntry(refItem.entry, 64 * 1024 * 1024);
+            const base = refItem.entry.name.split('/').pop() || `ref_${refItem.index + 1}.png`;
+            const asset = await this.saveAsset(p.id, null, buf, 'reference', base, false);
+            const meta = this.sanitizeBackupReferenceMeta(item.rawReferences[refItem.index]);
+            restoredRefs.push(referenceSchema.parse({ assetId: asset.id, ...meta }));
+            restoredReferences++;
+          } catch (err) {
+            warnings.push(`${refItem.entry.name}: ${err instanceof Error ? err.message : '참고 이미지 복원 실패'}`);
+          }
+        }
+        if (restoredRefs.length) {
+          const latest = this.project(p.id);
+          latest.references = restoredRefs;
+          latest.updatedAt = now();
+          this.store.put('projects', latest);
+        }
+      }
+
+      const finalProjects = createdRows.map(({ p }) => this.project(p.id));
+      return {
+        folder: restoredFolder,
+        folderId: targetFolderId,
+        projects: finalProjects,
+        styles: savedStyles.map(({ raw: _, ...s }) => s),
+        restoredImages,
+        restoredReferences,
+        warnings,
+      };
+    } finally {
+      await reader.close();
+    }
   }
   async close() { this.closed=true;if(this.timer)clearInterval(this.timer);this.abort?.abort();while(this.busy)await new Promise(r=>setTimeout(r,25)); }
 }
