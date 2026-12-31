@@ -451,8 +451,11 @@ export async function runAutomation(studio:Studio,tool:string,args:unknown,llmAg
     }
     case 'clone_presets_from_character':{
       const res=studio.clonePresetsFromCharacter(args);
+      if('batch' in res){
+        return { ok:true, mode:res.mode, targetCount:res.targetCount, results:res.results };
+      }
       return {
-        ok:true,projectId:res.project.id,mode:res.mode,matched:res.matched,updated:res.updated,added:res.added,skipped:res.skipped,totalPresets:res.totalPresets,
+        ok:true,projectId:res.project.id,mode:res.mode,matched:res.matched,updated:res.updated,added:res.added,skipped:res.skipped,pruned:res.pruned,totalPresets:res.totalPresets,
         revision:res.project.revision,sourceRevision:res.project.revision,
         sourceFingerprint:designSourceFingerprint(res.project),
         ...('poseGuardNote' in res && res.poseGuardNote ? { poseGuardNote: res.poseGuardNote } : {}),
@@ -464,7 +467,7 @@ export async function runAutomation(studio:Studio,tool:string,args:unknown,llmAg
       return {ok:true,projectId:res.project.id,renamed:res.renamed,sourceRevision:res.project.revision,sourceFingerprint:designSourceFingerprint(res.project)};
     }
     case 'manage_references':return studio.manageReferences(manageReferencesSchema.extend({folderId:mcpFolderId.optional()}).parse(args));
-    case 'delete_presets':{const spec=z.object({projectId:name,all:z.boolean().optional(),presetIds:z.array(name).min(1).max(1000).optional()}).strict().parse(args);const res=studio.deletePresets(spec.projectId,{all:spec.all,presetIds:spec.presetIds});const latest=studio.project(spec.projectId);return {...res,sourceRevision:latest.revision,sourceFingerprint:designSourceFingerprint(latest)};}
+    case 'delete_presets':return studio.deletePresetsBatch(args);
     case 'set_preset_seed':{const spec=z.object({projectId:name,presetKey:z.string().min(1),seed:z.number().nullable().optional()}).strict().parse(args);const preset=studio.setPresetSeed(args);const latest=studio.project(spec.projectId);return {preset,sourceRevision:latest.revision,sourceFingerprint:designSourceFingerprint(latest)};}
     case 'update_style_prompts':return studio.updateStylePromptsByAgent(args);
     case 'list_modules':z.object({}).strict().parse(args);return {modules:studio.listEnabledModules(),note:'현재 ON(활성) 상태인 모듈 목록입니다. 필요한 모듈의 본문은 read_module(moduleId)로 읽어 참고하세요. OFF 모듈은 숨겨져 있으며 읽을 수 없습니다.'};

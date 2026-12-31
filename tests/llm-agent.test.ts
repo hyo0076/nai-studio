@@ -861,9 +861,9 @@ test('Vertex AI supports both API-key (Express) and Service Account JSON (RS256 
           assert.equal(toolsJson.includes(bad), false, `Vertex tools must not contain ${bad}`);
         }
         const decls = payload.tools?.[0]?.functionDeclarations ?? [];
-        const listFoldersDecl = decls.find(d => d.name === 'list_folders');
-        assert.ok(listFoldersDecl);
-        assert.equal('parameters' in listFoldersDecl, false, 'Zero-arg Vertex tool must omit parameters');
+        const inspectDecl = decls.find(d => d.name === 'inspect_studio');
+        assert.ok(inspectDecl);
+        assert.equal(decls.some(d => d.name === 'list_folders'), false, 'Built-in agent merges list_folders into inspect_studio');
 
         expressTurn++;
         if (expressTurn === 1) {

@@ -7,6 +7,7 @@ import sharp from 'sharp';
 import { Store } from '../src/server/store.js';
 import { Studio } from '../src/server/studio.js';
 import { runAutomation } from '../src/server/index.js';
+import { lookupPromptTags } from '../src/server/tag-lookup.js';
 import {
   buildAgentTools,
   buildDynamicChatContextNote,
@@ -163,7 +164,121 @@ test('buildDynamicChatContextNote injects compact folder and open-folder charact
   const staticAfter = buildStaticChatSystemPrompt(studio);
   assert.equal(staticBefore, staticAfter, 'Static chat system prompt must remain byte-identical for prefix cache stability');
 
-  // Verify inspect_studio is exposed in both chat tools and readOnly sub-agent tools
-  assert.ok(buildAgentTools(studio, false, 'chat').some(t => t.name === 'inspect_studio'));
-  assert.ok(buildAgentTools(studio, false, 'chat', { readOnly: true }).some(t => t.name === 'inspect_studio'));
+  // Verify merged built-in agent tool diet (inspect_studio + manage_queue replace 8 redundant schemas)
+  const chatTools = buildAgentTools(studio, true, 'chat');
+  const readOnlySubTools = buildAgentTools(studio, false, 'chat', { readOnly: true });
+  assert.ok(chatTools.some(t => t.name === 'inspect_studio'));
+  assert.ok(chatTools.some(t => t.name === 'manage_queue'));
+  for (const retired of ['list_folders', 'list_characters', 'list_modules', 'get_design_brief', 'get_generation_settings', 'get_queue_status', 'queue_generation', 'pause_generation', 'resume_generation']) {
+    assert.equal(chatTools.some(t => t.name === retired), false, `Built-in chat tools should not expose redundant ${retired}`);
+  }
+  assert.ok(readOnlySubTools.some(t => t.name === 'inspect_studio'));
+  assert.equal(readOnlySubTools.some(t => t.name === 'manage_queue'), false);
 });
+
+test('batch delete_presets (projectIds/folderId + presetKeys/keepKeys), manage_references pairs[], and clone_presets_from_character batch/pruneMissing/500-cap', async t => {
+  const { store, studio } = await fixture(t);
+  const folder = studio.createFolder({ name: '무무' });
+  const sfwA = studio.createProject({ name: '무무 (바니걸)', folderId: folder.id, characterTags: 'pink hair, bunny ears', includeDefaultPresets: true });
+  const sfwB = studio.createProject({ name: '무무 (메이드)', folderId: folder.id, characterTags: 'pink hair, maid headdress', includeDefaultPresets: true });
+  const nsfwSrc = studio.createProject({ name: '무무 nsfw', folderId: folder.id, characterTags: 'pink hair, nude', includeDefaultPresets: false });
+  const nsfwA = studio.createProject({ name: '무무 (바니걸 nsfw)', folderId: folder.id, characterTags: 'pink hair, bunny ears', includeDefaultPresets: false });
+  const nsfwB = studio.createProject({ name: '무무 (메이드 nsfw)', folderId: folder.id, characterTags: 'pink hair, maid headdress', includeDefaultPresets: false });
+
+  // Populate nsfwSrc with 4 presets (including custom sizes) and nsfwA/B with an extra obsolete key 'dv_remove_me'
+  studio.addPreset(nsfwSrc.id, { key: 'keep_a', label: 'A', prompt: 'smile, nude', width: 1216, height: 832 });
+  studio.addPreset(nsfwSrc.id, { key: 'keep_b', label: 'B', prompt: 'blush, nude', width: 832, height: 1216 });
+  studio.addPreset(nsfwSrc.id, { key: 'exclude_food', label: 'Food', prompt: 'cake, nude', width: 832, height: 1216 });
+  studio.addPreset(nsfwA.id, { key: 'dv_remove_me', label: 'DV', prompt: 'old', width: 832, height: 1216 });
+  studio.addPreset(nsfwB.id, { key: 'dv_remove_me', label: 'DV', prompt: 'old', width: 832, height: 1216 });
+  studio.addPreset(nsfwB.id, { key: 'extra_only_b', label: 'ExtraB', prompt: 'old', width: 832, height: 1216 });
+
+  const turnCtx = createAgentTurnContext(studio);
+
+  // 1. Batch clone_presets_from_character across targetProjectIds[] with excludeKeys + pruneMissing + 80 replaceTags (>64 old limit!)
+  const manyReplaces = Array.from({ length: 80 }, (_, i) => ({ from: `dummy_tag_${i}`, to: `new_tag_${i}` }));
+  manyReplaces.push({ from: 'nude', to: 'outfit_tag' });
+  const cloneRes = await executeAgentTool(studio, 'clone_presets_from_character', {
+    sourceProjectId: nsfwSrc.id,
+    targetProjectIds: [nsfwA.id, nsfwB.id],
+    mode: 'full',
+    excludeKeys: ['exclude_food'],
+    pruneMissing: true,
+    replaceTags: manyReplaces,
+  }, false, turnCtx);
+  assert.equal(cloneRes.ok, true, JSON.stringify(cloneRes.body));
+  const cloneBody = cloneRes.body as { targetCount: number; results: Array<{ projectId: string; added: number; pruned: number; totalPresets: number }> };
+  assert.equal(cloneBody.targetCount, 2);
+  assert.equal(cloneBody.results[0]!.added, 2);
+  assert.equal(cloneBody.results[0]!.pruned, 1);
+  assert.equal(cloneBody.results[1]!.pruned, 2);
+  assert.deepEqual(studio.project(nsfwA.id).presets.map(p => p.key), ['keep_a', 'keep_b']);
+  assert.equal(studio.project(nsfwA.id).presets[0]!.width, 1216);
+  assert.match(studio.project(nsfwA.id).presets[0]!.prompt, /outfit_tag/);
+  assert.ok(turnCtx.agentMutatedFingerprints.has(nsfwA.id));
+  assert.ok(turnCtx.agentMutatedFingerprints.has(nsfwB.id));
+
+  // 2. Batch delete_presets across multiple characters by presetKeys[] (gracefully skipping keys missing on one character)
+  const delRes = await executeAgentTool(studio, 'delete_presets', {
+    projectIds: [nsfwA.id, nsfwB.id],
+    presetKeys: ['keep_b', 'nonexistent_key_on_both'],
+  }, false, turnCtx);
+  assert.equal(delRes.ok, true, JSON.stringify(delRes.body));
+  const delBody = delRes.body as { targetCount: number; deleted: number; results: Array<{ projectId: string; deleted: number; skippedMissingKeys?: string[] }> };
+  assert.equal(delBody.targetCount, 2);
+  assert.equal(delBody.deleted, 2);
+  assert.deepEqual(delBody.results[0]!.skippedMissingKeys, ['nonexistent_key_on_both']);
+  assert.deepEqual(studio.project(nsfwA.id).presets.map(p => p.key), ['keep_a']);
+  assert.deepEqual(studio.project(nsfwB.id).presets.map(p => p.key), ['keep_a']);
+
+  // 3. manage_references 1:1 pairs[] (SFW neutral -> matching NSFW outfit reference in 1 call!)
+  const neutralA = sfwA.presets.find(p => p.key === 'neutral')!;
+  const neutralB = sfwB.presets.find(p => p.key === 'neutral')!;
+  await studio.saveAsset(sfwA.id, neutralA.id, samplePng, 'generated', 'bunny_neutral.png', true);
+  await studio.saveAsset(sfwB.id, neutralB.id, samplePng, 'generated', 'maid_neutral.png', true);
+
+  const pairRes = await executeAgentTool(studio, 'manage_references', {
+    action: 'add_from_preset',
+    pairs: [
+      { sourceProjectId: sfwA.id, targetProjectId: nsfwA.id, sourcePresetKey: 'neutral' },
+      { sourceProjectId: sfwB.id, targetProjectId: nsfwB.id, sourcePresetKey: 'neutral' },
+    ],
+    mode: 'character&style',
+    strength: 0.8,
+    preferSameOutfit: true,
+    replace: true,
+  }, false, turnCtx);
+  assert.equal(pairRes.ok, true, JSON.stringify(pairRes.body));
+  assert.equal((pairRes.body as any).updated, 2);
+  assert.equal(studio.project(nsfwA.id).references.length, 1);
+  assert.equal(studio.project(nsfwA.id).references[0]!.mode, 'character&style');
+  assert.equal(studio.project(nsfwA.id).references[0]!.strength, 0.8);
+  assert.equal(studio.project(nsfwA.id).references[0]!.preferSameOutfit, true);
+  assert.equal(studio.project(nsfwB.id).references.length, 1);
+
+  // 4. manage_queue unified tool enforces allowQueueGeneration and supports pause/resume
+  const deniedQueue = await executeAgentTool(studio, 'manage_queue', { action: 'pause' }, false);
+  assert.equal(deniedQueue.ok, false);
+  const paused = await executeAgentTool(studio, 'manage_queue', { action: 'pause' }, true);
+  assert.equal(paused.ok, true);
+  assert.equal(store.paused, true);
+  const resumed = await executeAgentTool(studio, 'manage_queue', { action: 'resume' }, true);
+  assert.equal(resumed.ok, true);
+  assert.equal(store.paused, false);
+});
+
+test('lookupPromptTags allows up to 300 tags in local offline dictionary mode with compact output while capping remote mode at 30', async () => {
+  const noNetwork = (async () => { throw new Error('Offline mode must not call remote fetch'); }) as typeof fetch;
+  const tags300 = Array.from({ length: 300 }, (_, i) => i % 2 === 0 ? 'long hair' : `custom_unverified_${i}`);
+  const offlineRes = await lookupPromptTags({ tags: tags300 }, noNetwork, { useLocalDanbooru: true, useLocalE621: false });
+  assert.equal(offlineRes.results.length, 300);
+  assert.equal(offlineRes.results[0]!.status, 'danbooru');
+  // Compact auto-mode for >30 offline tags omits bulky wikiURL / sourceURL
+  assert.equal(offlineRes.results[0]!.wikiURL, undefined);
+  assert.equal(offlineRes.results[0]!.sourceURL, undefined);
+  assert.ok(Buffer.byteLength(JSON.stringify(offlineRes), 'utf8') < 120_000);
+
+  // Remote fallback (useLocalDanbooru: false) still rejects >30 tags before any network call
+  await assert.rejects(() => lookupPromptTags({ tags: Array(31).fill('tareme') }, noNetwork, { useLocalDanbooru: false }), /최대 30개/u);
+});
+

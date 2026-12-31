@@ -15,7 +15,12 @@ const CACHE_LIMIT = 2048;
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const LINE_RE = /^(.+?) \[(general|artist|copyright|character|species|lore) \| (\d+)\](?:: (.*))?$/;
 const WORD_RE = /[\s_\-()/:]+/;
-export const tagLookupSchema = z.object({ tags: z.array(z.string().trim().min(1).max(160)).min(1).max(30) }).strict();
+export const OFFLINE_TAG_LOOKUP_LIMIT = 300;
+export const REMOTE_TAG_LOOKUP_LIMIT = 30;
+export const tagLookupSchema = z.object({
+  tags: z.array(z.string().trim().min(1).max(160)).min(1).max(OFFLINE_TAG_LOOKUP_LIMIT),
+  compact: z.boolean().optional(),
+}).strict();
 
 export type PromptTagStatus = 'novelai-documented' | 'danbooru' | 'e621' | 'danbooru+e621' | 'alias' | 'unverified' | 'unavailable';
 export interface PromptTagEvidence {
@@ -239,25 +244,31 @@ function findLocalRelated(dict: LocalDict | null, query: string, limit = 5): str
   return out.length ? out : undefined;
 }
 
-/** At most three fixed-host GETs per batch, one-hop alias resolution and an eight-second request budget. Supports optional local Danbooru & E621 offline dictionaries. */
-export async function lookupPromptTags(input: { tags: string[] }, fetcher: typeof fetch = fetch, options: TagLookupOptions = {}) {
+/** At most three fixed-host GETs per batch, one-hop alias resolution and an eight-second request budget. Supports optional local Danbooru & E621 offline dictionaries (up to 300 tags in one call). */
+export async function lookupPromptTags(input: { tags: string[]; compact?: boolean }, fetcher: typeof fetch = fetch, options: TagLookupOptions = {}) {
   input = tagLookupSchema.parse(input);
   const checkedAt = new Date().toISOString(); const normalized = input.tags.map(naiSpelling);
   const localDb = options.useLocalDanbooru ? loadLocalDict('danbooru_nai_v5_tags.txt', 'Danbooru', options.dataDir) : null;
   const localE6 = options.useLocalE621 ? loadLocalDict('e621_nai_v5_tags.txt', 'E621', options.dataDir) : null;
   const hasLocalDb = Boolean(localDb && localDb.entries.length > 0);
   const hasLocalE6 = Boolean(localE6 && localE6.entries.length > 0);
+  if (!hasLocalDb && input.tags.length > REMOTE_TAG_LOOKUP_LIMIT) {
+    throw new Error(`원격 태그 조회는 한 번에 최대 ${REMOTE_TAG_LOOKUP_LIMIT}개까지 가능합니다. 로컬 Danbooru 오프라인 사전을 켜면 최대 ${OFFLINE_TAG_LOOKUP_LIMIT}개까지 한 번에 조회할 수 있습니다.`);
+  }
+  const compactMode = Boolean(input.compact || (hasLocalDb && input.tags.length > REMOTE_TAG_LOOKUP_LIMIT));
   const result = new Map<string, CachedEvidence>();
   const cache = caches.get(fetcher) ?? new Map<string, { expires: number; value: CachedEvidence }>(); caches.set(fetcher, cache);
   const pending = new Set<string>();
   for (let i = 0; i < normalized.length; i++) {
     const name = normalized[i]!, renamed = ownValue(NOVELAI_RENAMED_TAGS, name), canonical = renamed ?? name;
+    if (result.has(name)) continue;
     const official = ownValue(NOVELAI_DOCUMENTED_TAGS, canonical);
     const dbHit = findLocalExact(localDb, canonical);
     const e6Hit = findLocalExact(localE6, canonical);
     if (official) {
       result.set(name, {
-        canonicalNAI: canonical, status: 'novelai-documented', ...official,
+        canonicalNAI: canonical, status: 'novelai-documented',
+        ...(compactMode ? { meaningHint: official.meaningHint } : official),
         ...(dbHit ? { danbooruPostCount: dbHit.postCount, danbooruCategory: dbHit.category } : {}),
         ...(e6Hit ? { e621PostCount: e6Hit.postCount, e621Category: e6Hit.category } : {}),
         warning: renamed ? `NovelAI 공식 표기로 ${canonical}를 사용한다.` : undefined,
@@ -270,25 +281,35 @@ export async function lookupPromptTags(input: { tags: string[] }, fetcher: typeo
       const base = hint(canonical);
       const status: PromptTagStatus = dbHit && e6Hit ? 'danbooru+e621' : dbHit ? 'danbooru' : e6Hit ? 'e621' : 'unverified';
       const hints = [base.meaningHint];
-      if (dbHit) hints.push(dbHit.summary ? `[Danbooru ${dbHit.category} | ${dbHit.postCount}건] ${dbHit.summary}` : `[Danbooru ${dbHit.category} | ${dbHit.postCount}건 등재]`);
-      if (e6Hit) hints.push(e6Hit.summary ? `[E621 ${e6Hit.category} | ${e6Hit.postCount}건] ${e6Hit.summary}` : `[E621 ${e6Hit.category} | ${e6Hit.postCount}건 등재]`);
+      const clipSummary = (text: string) => compactMode && text.length > 90 ? `${text.slice(0, 87)}…` : text;
+      if (dbHit) {
+        if (dbHit.summary) hints.push(compactMode ? clipSummary(dbHit.summary) : `[Danbooru ${dbHit.category} | ${dbHit.postCount}건] ${dbHit.summary}`);
+        else if (!compactMode) hints.push(`[Danbooru ${dbHit.category} | ${dbHit.postCount}건 등재]`);
+      }
+      if (e6Hit) {
+        if (e6Hit.summary) hints.push(compactMode ? clipSummary(e6Hit.summary) : `[E621 ${e6Hit.category} | ${e6Hit.postCount}건] ${e6Hit.summary}`);
+        else if (!compactMode) hints.push(`[E621 ${e6Hit.category} | ${e6Hit.postCount}건 등재]`);
+      }
       const combinedHint = hints.filter(Boolean).join(' / ') || undefined;
       const maxCount = Math.max(dbHit?.postCount ?? 0, e6Hit?.postCount ?? 0);
-      const relatedDanbooruTags = hasLocalDb && (!dbHit || maxCount < 30) ? findLocalRelated(localDb, canonical, 5) : undefined;
-      const relatedE621Tags = hasLocalE6 && (!e6Hit || maxCount < 30) ? findLocalRelated(localE6, canonical, 5) : undefined;
+      const relatedLimit = compactMode ? 3 : 5;
+      const relatedDanbooruTags = hasLocalDb && (!dbHit || maxCount < 30) ? findLocalRelated(localDb, canonical, relatedLimit) : undefined;
+      const relatedE621Tags = hasLocalE6 && (!e6Hit || maxCount < 30) ? findLocalRelated(localE6, canonical, relatedLimit) : undefined;
       const useE621Url = !dbHit && !!e6Hit;
       result.set(name, {
         canonicalNAI: canonical, status,
         ...(combinedHint ? { meaningHint: combinedHint } : {}),
-        wikiURL: useE621Url ? `${E621}/wiki_pages/${encodeURIComponent(remoteName(canonical))}` : wikiURL(canonical),
-        sourceURL: useE621Url ? `${E621}/tags?search[name_matches]=${encodeURIComponent(remoteName(canonical))}` : tagURL(canonical),
+        ...(!compactMode ? {
+          wikiURL: useE621Url ? `${E621}/wiki_pages/${encodeURIComponent(remoteName(canonical))}` : wikiURL(canonical),
+          sourceURL: useE621Url ? `${E621}/tags?search[name_matches]=${encodeURIComponent(remoteName(canonical))}` : tagURL(canonical),
+        } : {}),
         ...(maxCount > 0 ? { postCount: maxCount } : {}),
-        ...(dbHit ? { danbooruPostCount: dbHit.postCount, danbooruCategory: dbHit.category } : {}),
-        ...(e6Hit ? { e621PostCount: e6Hit.postCount, e621Category: e6Hit.category } : {}),
+        ...(dbHit && (!compactMode || status === 'danbooru+e621') ? { danbooruPostCount: dbHit.postCount, danbooruCategory: dbHit.category } : {}),
+        ...(e6Hit && (!compactMode || status === 'danbooru+e621') ? { e621PostCount: e6Hit.postCount, e621Category: e6Hit.category } : {}),
         ...(relatedDanbooruTags ? { relatedDanbooruTags } : {}),
         ...(relatedE621Tags ? { relatedE621Tags } : {}),
         warning: combineWarnings(base.warning,
-          status === 'unverified' ? '로컬 오프라인 사전에서 정확 일치 태그를 찾지 못했다. 추천 태그(relatedDanbooruTags / relatedE621Tags)를 참고하거나 표기를 확인하라.' : undefined),
+          !compactMode && status === 'unverified' ? '로컬 오프라인 사전에서 정확 일치 태그를 찾지 못했다. 추천 태그(relatedDanbooruTags / relatedE621Tags)를 참고하거나 표기를 확인하라.' : undefined),
       });
       continue;
     }

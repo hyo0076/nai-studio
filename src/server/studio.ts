@@ -8,7 +8,7 @@ import { Store, id, now } from './store.js';
 import { EMOTIONS, type CharacterDesign, type CharacterPosition, type CharacterPromptEntry, type CompanionCharacter, type InpaintMask, type JobInpaintConfig, type PresetCharacterSlot, type PresetInpaintConfig, type Project, type ProjectFolder, type ProjectSnapshot, type SnapshotSource, type Preset, type Settings, type Asset, type Job, type Reference, type ExportOptions, type Account, type StylePreset, type GuideModule, type TrashedProject, type TrashedProjectSummary } from '../shared/types.js';
 import { BUILTIN_PRESET_CATALOG_MODULE_ID, getPresetPack } from './preset-catalog.js';
 import { addPresetPackSchema, batchInpaintSchema, companionCharacterSchema, maskSaveSchema, maskUpdateSchema, presetCharacterSlotSchema, referenceSchema } from './validation.js';
-import { settingsSchema, projectCreateSchema, projectPatchSchema, presetSchema, batchSchema, uiBatchSchema, addReferencesFromAssetsSchema, manageReferencesSchema, exportSchema, agentPlanSchema, patchPresetsSchema, clonePresetsSchema, renamePresetsSchema, setPresetSeedSchema, updateStylePromptsSchema, folderStyleSchema, readModuleSchema, readCharacterSchema, inspectStudioSchema, checkpointSchema, rollbackProjectSchema, rollbackFolderSchema, validateAgentTags, folderSchema, folderIdSchema, moveProjectsSchema } from './validation.js';
+import { settingsSchema, projectCreateSchema, projectPatchSchema, presetSchema, batchSchema, uiBatchSchema, addReferencesFromAssetsSchema, manageReferencesSchema, exportSchema, agentPlanSchema, patchPresetsSchema, clonePresetsSchema, deletePresetsSchema, renamePresetsSchema, setPresetSeedSchema, updateStylePromptsSchema, folderStyleSchema, readModuleSchema, readCharacterSchema, inspectStudioSchema, checkpointSchema, rollbackProjectSchema, rollbackFolderSchema, validateAgentTags, folderSchema, folderIdSchema, moveProjectsSchema } from './validation.js';
 import { BUILTIN_DANBOORU_OFFLINE_MODULE_ID, BUILTIN_E621_FURRY_MODULE_ID, BUILTIN_WORKFLOW_MODULE_ID, buildDesignBrief } from './design-workflow.js';
 import { mcpFolderId } from './mcp-schema.js';
 import { alignToInpaintSize, applyInpaintOutputMask, fetchSubscription, generateImage, NovelAIError, isFreeEligible, modelSupportsReferenceWithInpaint, modelSupportsTransparentInpaint, snapMaskToGrid } from './novelai.js';
@@ -980,18 +980,21 @@ export class Studio {
   }
   async manageReferences(input: unknown) {
     const data = manageReferencesSchema.parse(input);
-    let targets: Project[];
-    if (data.projectIds?.length) {
-      targets = [...new Set(data.projectIds)].map(pid => this.project(pid));
-    } else if (data.folderId !== undefined) {
-      if (data.folderId !== null) this.folder(data.folderId);
-      targets = this.store.list<Project>('projects').filter(p => (p.folderId ?? null) === data.folderId);
-    } else {
-      throw new StudioError('대상 캐릭터(projectIds) 또는 폴더(folderId)를 지정하세요.');
+    const hasPairs = Boolean(data.pairs?.length);
+    let targets: Project[] = [];
+    if (!hasPairs) {
+      if (data.projectIds?.length) {
+        targets = [...new Set(data.projectIds)].map(pid => this.project(pid));
+      } else if (data.folderId !== undefined) {
+        if (data.folderId !== null) this.folder(data.folderId);
+        targets = this.store.list<Project>('projects').filter(p => (p.folderId ?? null) === data.folderId);
+      } else {
+        throw new StudioError('대상 캐릭터(projectIds), 폴더(folderId), 또는 1:1 매핑(pairs)을 지정하세요.');
+      }
+      if (!targets.length) throw new StudioError('대상 폴더에 캐릭터가 없습니다.');
     }
-    if (!targets.length) throw new StudioError('대상 폴더에 캐릭터가 없습니다.');
 
-    const batchId = targets.length > 1 ? id() : null;
+    const batchId = (hasPairs ? data.pairs!.length : targets.length) > 1 ? id() : null;
     const summary: Array<{ projectId: string; projectName: string; referenceCount: number; activeCount: number; skipped?: string }> = [];
 
     const readValidatedLocalImage = async (filename: string) => {
@@ -1038,6 +1041,63 @@ export class Studio {
       });
       summary.push({ projectId: updated.id, projectName: updated.name, referenceCount: updated.references.length, activeCount: updated.references.filter(r => r.enabled).length });
     };
+
+    if (hasPairs) {
+      if (!['add_from_preset', 'copy_from_character'].includes(data.action)) {
+        throw new StudioError('1:1 매핑(pairs)은 add_from_preset 또는 copy_from_character 액션에서만 사용할 수 있습니다.');
+      }
+      const resolvedPairs = data.pairs!.map(pair => ({
+        source: this.project(pair.sourceProjectId),
+        target: this.project(pair.targetProjectId),
+        presetKey: pair.sourcePresetKey ?? data.sourcePresetKey ?? 'neutral',
+      }));
+      for (const { source, target, presetKey } of resolvedPairs) {
+        const freshTarget = this.project(target.id);
+        if (data.action === 'add_from_preset') {
+          const preset = source.presets.find(p => p.key === presetKey);
+          const asset = preset?.resultAssetId ? this.store.get<Asset>('assets', preset.resultAssetId) : undefined;
+          if (!asset) {
+            summary.push({ projectId: freshTarget.id, projectName: freshTarget.name, referenceCount: freshTarget.references.length, activeCount: freshTarget.references.filter(r => r.enabled).length, skipped: `‘${source.name}/${presetKey}’ 이미지 없음` });
+            continue;
+          }
+          const bytes = await readFile(this.assetPath(asset.id));
+          await applyNewRefs(freshTarget, [{
+            bytes,
+            filename: asset.filename || `${presetKey}.png`,
+            mode: data.mode ?? ('character' as const),
+            strength: data.strength ?? 1,
+            fidelity: data.fidelity ?? 1,
+            enabled: data.enabled ?? true,
+            ...(data.preferSameOutfit !== undefined ? { preferSameOutfit: data.preferSameOutfit } : {}),
+          }], data.replace === true, `‘${source.name}/${presetKey}’ 1:1 레퍼런스 등록 전`);
+        } else {
+          if (source.id === freshTarget.id) {
+            summary.push({ projectId: freshTarget.id, projectName: freshTarget.name, referenceCount: freshTarget.references.length, activeCount: freshTarget.references.filter(r => r.enabled).length, skipped: '원본 캐릭터 본인 제외' });
+            continue;
+          }
+          const sourceRefs = data.onlyEnabledSource ? source.references.filter(r => r.enabled) : source.references;
+          if (!sourceRefs.length) {
+            summary.push({ projectId: freshTarget.id, projectName: freshTarget.name, referenceCount: freshTarget.references.length, activeCount: freshTarget.references.filter(r => r.enabled).length, skipped: `‘${source.name}’ 레퍼런스 없음` });
+            continue;
+          }
+          const loadedSources = await Promise.all(sourceRefs.map(async ref => {
+            const asset = this.store.get<Asset>('assets', ref.assetId);
+            if (!asset) throw new StudioError('원본 레퍼런스 이미지 파일을 찾을 수 없습니다.', 404);
+            return {
+              bytes: await readFile(this.assetPath(asset.id)),
+              filename: asset.filename || 'reference.png',
+              mode: data.mode ?? ref.mode,
+              strength: data.strength ?? ref.strength,
+              fidelity: data.fidelity ?? ref.fidelity,
+              enabled: data.enabled ?? ref.enabled,
+              preferSameOutfit: data.preferSameOutfit ?? ref.preferSameOutfit,
+            };
+          }));
+          await applyNewRefs(freshTarget, loadedSources, data.replace === true, `‘${source.name}’ 1:1 레퍼런스 복사 전`);
+        }
+      }
+      return { ok: true as const, action: data.action, updated: summary.filter(s => !s.skipped).length, targets: summary };
+    }
 
     if (data.action === 'copy_from_character') {
       if (!data.sourceProjectId) throw new StudioError('복사할 원본 캐릭터(sourceProjectId)를 지정하세요.');
@@ -1328,15 +1388,50 @@ export class Studio {
     for (const j of this.store.list<Job>('jobs')) if (j.presetId === presetId && ['queued','waiting','running'].includes(j.status)) this.cancelJob(j.id);
     p.presets = p.presets.filter(x => x.id !== presetId); p.revision++; p.updatedAt = now(); this.store.put('projects', p);
   }
-  deletePresets(projectId: string, options: { all?: boolean; presetIds?: string[] }) {
+  deletePresets(projectId: string, options: { all?: boolean; presetIds?: string[]; presetKeys?: string[]; keepKeys?: string[]; batchId?: string | null }) {
     return this.store.transaction(() => {
       const p = this.project(projectId);
-      const targets = options.all
-        ? [...p.presets]
-        : [...new Set(options.presetIds ?? [])].map(presetId => this.preset(p, presetId));
-      if (!targets.length) return { ok: true as const, deleted: 0 };
+      let targets: Preset[] = [];
+      const skippedMissingKeys: string[] = [];
+      if (options.all) {
+        targets = [...p.presets];
+      } else if (options.keepKeys?.length) {
+        const keepSet = new Set(options.keepKeys.map(k => k.trim().toLocaleLowerCase('en-US')));
+        targets = p.presets.filter(x => !keepSet.has(x.key.toLocaleLowerCase('en-US')));
+      } else if (options.presetKeys?.length) {
+        const byLowerKey = new Map(p.presets.map(x => [x.key.toLocaleLowerCase('en-US'), x]));
+        const chosen = new Map<string, Preset>();
+        for (const rawKey of options.presetKeys) {
+          const lower = rawKey.trim().toLocaleLowerCase('en-US');
+          const found = byLowerKey.get(lower);
+          if (found) chosen.set(found.id, found);
+          else if (!skippedMissingKeys.includes(rawKey)) skippedMissingKeys.push(rawKey);
+        }
+        if (options.presetIds?.length) {
+          for (const pid of [...new Set(options.presetIds)]) {
+            const found = this.preset(p, pid);
+            chosen.set(found.id, found);
+          }
+        }
+        targets = [...chosen.values()];
+      } else {
+        targets = [...new Set(options.presetIds ?? [])].map(presetId => this.preset(p, presetId));
+      }
+      if (!targets.length) {
+        return {
+          ok: true as const,
+          deleted: 0,
+          remainingCount: p.presets.length,
+          ...(skippedMissingKeys.length ? { skippedMissingKeys } : {}),
+        };
+      }
       const targetIds = new Set(targets.map(t => t.id));
-      this.recordSnapshot(p, 'manual', options.all ? `프리셋 전체(${targets.length}개) 삭제 전` : `선택 프리셋 ${targets.length}개 삭제 전`);
+      this.recordSnapshot(
+        p,
+        'manual',
+        options.all ? `프리셋 전체(${targets.length}개) 삭제 전` : `선택 프리셋 ${targets.length}개 삭제 전`,
+        options.batchId ?? null,
+      );
       for (const j of this.store.list<Job>('jobs')) {
         if (j.projectId === projectId && targetIds.has(j.presetId) && ['queued', 'waiting', 'running'].includes(j.status)) this.cancelJob(j.id);
       }
@@ -1344,7 +1439,79 @@ export class Studio {
       p.revision++;
       p.updatedAt = now();
       this.store.put('projects', p);
-      return { ok: true as const, deleted: targets.length };
+      return {
+        ok: true as const,
+        deleted: targets.length,
+        remainingCount: p.presets.length,
+        ...(skippedMissingKeys.length ? { skippedMissingKeys } : {}),
+      };
+    });
+  }
+  deletePresetsBatch(input: unknown) {
+    const spec = deletePresetsSchema.extend({ folderId: mcpFolderId.optional() }).parse(input);
+    if (!spec.projectId && !spec.projectIds?.length && spec.folderId === undefined) {
+      throw new StudioError('대상 캐릭터(projectId/projectIds) 또는 폴더(folderId)를 지정하세요.');
+    }
+    if (spec.all !== true && !spec.presetIds?.length && !spec.presetKeys?.length && !spec.keepKeys?.length) {
+      throw new StudioError('삭제할 범위(all, presetIds, presetKeys, keepKeys 중 하나)를 지정하세요.');
+    }
+    const isSingle = Boolean(spec.projectId && !spec.projectIds?.length && spec.folderId === undefined);
+    let targetProjects: Project[];
+    if (isSingle) {
+      targetProjects = [this.project(spec.projectId!)];
+    } else if (spec.projectIds?.length) {
+      targetProjects = [...new Set(spec.projectIds)].map(pid => this.project(pid));
+    } else {
+      if (spec.folderId !== null && spec.folderId !== undefined) this.folder(spec.folderId);
+      targetProjects = this.store.list<Project>('projects').filter(p => (p.folderId ?? null) === (spec.folderId ?? null));
+    }
+    if (!targetProjects.length) throw new StudioError('대상 폴더에 캐릭터가 없습니다.');
+
+    if (isSingle) {
+      const res = this.deletePresets(targetProjects[0]!.id, {
+        all: spec.all,
+        presetIds: spec.presetIds,
+        presetKeys: spec.presetKeys,
+        keepKeys: spec.keepKeys,
+      });
+      const latest = this.project(targetProjects[0]!.id);
+      return {
+        ...res,
+        projectId: latest.id,
+        sourceRevision: latest.revision,
+        sourceFingerprint: designSourceFingerprint(latest),
+      };
+    }
+
+    const batchId = id();
+    return this.store.transaction(() => {
+      let totalDeleted = 0;
+      const results = targetProjects.map(proj => {
+        const res = this.deletePresets(proj.id, {
+          all: spec.all,
+          presetIds: spec.presetIds,
+          presetKeys: spec.presetKeys,
+          keepKeys: spec.keepKeys,
+          batchId,
+        });
+        totalDeleted += res.deleted;
+        const latest = this.project(proj.id);
+        return {
+          projectId: latest.id,
+          projectName: latest.name,
+          deleted: res.deleted,
+          remainingCount: res.remainingCount,
+          sourceRevision: latest.revision,
+          sourceFingerprint: designSourceFingerprint(latest),
+          ...(res.skippedMissingKeys?.length ? { skippedMissingKeys: res.skippedMissingKeys } : {}),
+        };
+      });
+      return {
+        ok: true as const,
+        targetCount: results.length,
+        deleted: totalDeleted,
+        results,
+      };
     });
   }
   saveSettings(input: unknown) {
@@ -1803,44 +1970,39 @@ export class Studio {
     });
   }
   clonePresetsFromCharacter(input: unknown) {
-    const data = clonePresetsSchema.parse(input);
-    if (data.sourceProjectId === data.targetProjectId) {
-      throw new StudioError('원본 캐릭터와 대상 캐릭터가 같습니다. 서로 다른 캐릭터를 지정하세요.');
+    const data = clonePresetsSchema.extend({ folderId: mcpFolderId.optional() }).parse(input);
+    if (!data.targetProjectId && !data.targetProjectIds?.length && data.folderId === undefined) {
+      throw new StudioError('대상 캐릭터(targetProjectId/targetProjectIds) 또는 폴더(folderId)를 지정하세요.');
     }
+    const isSingle = Boolean(data.targetProjectId && !data.targetProjectIds?.length && data.folderId === undefined);
+    let targetIds: string[];
+    if (isSingle) {
+      if (data.sourceProjectId === data.targetProjectId) {
+        throw new StudioError('원본 캐릭터와 대상 캐릭터가 같습니다. 서로 다른 캐릭터를 지정하세요.');
+      }
+      targetIds = [data.targetProjectId!];
+    } else if (data.targetProjectIds?.length) {
+      targetIds = [...new Set(data.targetProjectIds)].filter(pid => pid !== data.sourceProjectId);
+      if (!targetIds.length) throw new StudioError('원본 캐릭터와 다른 대상 캐릭터를 1명 이상 지정하세요.');
+    } else {
+      if (data.folderId !== null && data.folderId !== undefined) this.folder(data.folderId);
+      targetIds = this.store.list<Project>('projects')
+        .filter(p => (p.folderId ?? null) === (data.folderId ?? null) && p.id !== data.sourceProjectId)
+        .map(p => p.id);
+      if (!targetIds.length) throw new StudioError('대상 폴더에 원본 외 동기화할 캐릭터가 없습니다.');
+    }
+
+    const batchId = targetIds.length > 1 ? id() : null;
+
     return this.store.transaction(() => {
       const source = this.project(data.sourceProjectId);
-      const target = this.project(data.targetProjectId);
-      const targetSettings = this.resolveProjectSettings(target);
-      const isV5 = targetSettings.model.startsWith('v5');
-      const allowBackground = targetSettings.background === 'ai';
-      const allowPosition = Boolean(targetSettings.allowAiCharacterPosition);
-
-      // Strict style/background guard on all AI-supplied mutation inputs
-      validateAgentTags(data.addTags ?? '', { allowBackground });
-      for (const r of data.replaceTags ?? []) validateAgentTags(r.to, { allowBackground });
-      for (const r of data.replaceNaturalLanguage ?? []) validateAgentTags(r.to, { allowBackground });
-      validateAgentTags(data.overrideCharacterTags ?? '', { allowBackground });
-      validateAgentTags(data.overrideCharacterNaturalLanguage ?? '', { allowBackground });
-      validateAgentTags(data.overrideNegativeTags ?? '', { allowBackground });
-
-      const keyFilter = data.presetKeys?.length ? new Set(data.presetKeys) : null;
-      const sourcePresets = keyFilter
-        ? source.presets.filter(p => keyFilter.has(p.key))
-        : source.presets;
+      const includeSet = data.presetKeys?.length ? new Set(data.presetKeys) : null;
+      const excludeSet = data.excludeKeys?.length ? new Set(data.excludeKeys) : null;
+      const sourcePresets = source.presets.filter(p => (!includeSet || includeSet.has(p.key)) && (!excludeSet || !excludeSet.has(p.key)));
       if (!sourcePresets.length) {
         throw new StudioError('복사할 원본 프리셋이 없습니다.', 404);
       }
-
-      const checkDimensions = (key: string, width?: number | null, height?: number | null) => {
-        if ((width !== undefined && width !== null) || (height !== undefined && height !== null)) {
-          const w = width ?? targetSettings.width;
-          const h = height ?? targetSettings.height;
-          if (w * h > 4194304) throw new StudioError(`${key}: 이미지 크기는 최대 4 메가픽셀입니다.`);
-          if (!targetSettings.allowAnlas && w * h > 1024 * 1024) {
-            throw new StudioError(`${key}: 무료 할당량 범위(최대 1,048,576 픽셀)를 초과했습니다.`);
-          }
-        }
-      };
+      const sourceKeySet = new Set(sourcePresets.map(p => p.key));
 
       const applyTextReplacements = (text: string, replacements?: Array<{ from: string; to: string }>): string => {
         if (!text || !replacements?.length) return text;
@@ -1854,199 +2016,281 @@ export class Studio {
         return out.replace(/\s{2,}/g, ' ').trim();
       };
 
-      const timestamp = now();
+      const cloneIntoOne = (targetId: string) => {
+        const target = this.project(targetId);
+        const targetSettings = this.resolveProjectSettings(target);
+        const isV5 = targetSettings.model.startsWith('v5');
+        const allowBackground = targetSettings.background === 'ai';
+        const allowPosition = Boolean(targetSettings.allowAiCharacterPosition);
 
-      if (data.mode === 'layout_only') {
-        const srcByKey = new Map(sourcePresets.map(p => [p.key, p]));
-        let matched = 0;
-        let updated = 0;
-        let skipped = 0;
-        const changes: Array<{ idx: number; next: Preset }> = [];
-        for (let i = 0; i < target.presets.length; i++) {
-          const cur = target.presets[i]!;
-          const src = srcByKey.get(cur.key);
-          if (!src) {
-            skipped++;
-            continue;
+        // Strict style/background guard on all AI-supplied mutation inputs
+        validateAgentTags(data.addTags ?? '', { allowBackground });
+        for (const r of data.replaceTags ?? []) validateAgentTags(r.to, { allowBackground });
+        for (const r of data.replaceNaturalLanguage ?? []) validateAgentTags(r.to, { allowBackground });
+        validateAgentTags(data.overrideCharacterTags ?? '', { allowBackground });
+        validateAgentTags(data.overrideCharacterNaturalLanguage ?? '', { allowBackground });
+        validateAgentTags(data.overrideNegativeTags ?? '', { allowBackground });
+
+        const checkDimensions = (key: string, width?: number | null, height?: number | null) => {
+          if ((width !== undefined && width !== null) || (height !== undefined && height !== null)) {
+            const w = width ?? targetSettings.width;
+            const h = height ?? targetSettings.height;
+            if (w * h > 4194304) throw new StudioError(`${key}: 이미지 크기는 최대 4 메가픽셀입니다.`);
+            if (!targetSettings.allowAnlas && w * h > 1024 * 1024) {
+              throw new StudioError(`${key}: 무료 할당량 범위(최대 1,048,576 픽셀)를 초과했습니다.`);
+            }
           }
-          matched++;
-          const nextW = src.width ?? null;
-          const nextH = src.height ?? null;
-          const nextFraming = data.includeFraming ? (src.framing ?? '') : cur.framing;
-          checkDimensions(cur.key, nextW, nextH);
-          const changed = (cur.width ?? null) !== nextW
-            || (cur.height ?? null) !== nextH
-            || (data.includeFraming && (cur.framing ?? '') !== (nextFraming ?? ''));
-          if (changed) {
-            updated++;
-            changes.push({
-              idx: i,
-              next: {
+        };
+
+        const cancelJobsForPruned = (prunedIds: Set<string>) => {
+          if (!prunedIds.size) return;
+          for (const j of this.store.list<Job>('jobs')) {
+            if (j.projectId === target.id && prunedIds.has(j.presetId) && ['queued', 'waiting', 'running'].includes(j.status)) {
+              this.cancelJob(j.id);
+            }
+          }
+        };
+
+        const timestamp = now();
+
+        if (data.mode === 'layout_only') {
+          const srcByKey = new Map(sourcePresets.map(p => [p.key, p]));
+          let matched = 0;
+          let updated = 0;
+          let skipped = 0;
+          const prunedIds = new Set<string>();
+          const nextPresets: Preset[] = [];
+          for (const cur of target.presets) {
+            const src = srcByKey.get(cur.key);
+            if (!src) {
+              if (data.pruneMissing) {
+                prunedIds.add(cur.id);
+              } else {
+                skipped++;
+                nextPresets.push(cur);
+              }
+              continue;
+            }
+            matched++;
+            const nextW = src.width ?? null;
+            const nextH = src.height ?? null;
+            const nextFraming = data.includeFraming ? (src.framing ?? '') : cur.framing;
+            checkDimensions(cur.key, nextW, nextH);
+            const changed = (cur.width ?? null) !== nextW
+              || (cur.height ?? null) !== nextH
+              || (data.includeFraming && (cur.framing ?? '') !== (nextFraming ?? ''));
+            if (changed) {
+              updated++;
+              nextPresets.push({
                 ...cur,
                 width: nextW,
                 height: nextH,
                 ...(data.includeFraming ? { framing: nextFraming } : {}),
                 revision: cur.revision + 1,
-              },
-            });
+              });
+            } else {
+              nextPresets.push(cur);
+            }
           }
-        }
-        if (changes.length) {
-          this.recordSnapshot(target, 'ai-plan', `‘${source.name}’ 크기·구도 동기화 전 (${changes.length}개 · rev ${target.revision})`);
-          for (const c of changes) target.presets[c.idx] = c.next;
-          target.revision++;
-          target.updatedAt = timestamp;
-          const saved = this.store.put('projects', target);
+          if (updated > 0 || prunedIds.size > 0) {
+            this.recordSnapshot(target, 'ai-plan', `‘${source.name}’ 크기·구도 동기화 전 (수정 ${updated} / 정리 ${prunedIds.size} · rev ${target.revision})`, batchId);
+            cancelJobsForPruned(prunedIds);
+            target.presets = nextPresets;
+            target.revision++;
+            target.updatedAt = timestamp;
+            const saved = this.store.put('projects', target);
+            return {
+              project: saved,
+              mode: 'layout_only' as const,
+              matched,
+              updated,
+              added: 0,
+              skipped,
+              pruned: prunedIds.size,
+              totalPresets: saved.presets.length,
+            };
+          }
           return {
-            project: saved,
+            project: target,
             mode: 'layout_only' as const,
             matched,
-            updated,
+            updated: 0,
             added: 0,
             skipped,
-            totalPresets: saved.presets.length,
+            pruned: 0,
+            totalPresets: target.presets.length,
           };
         }
-        return {
-          project: target,
-          mode: 'layout_only' as const,
-          matched,
-          updated: 0,
-          added: 0,
-          skipped,
-          totalPresets: target.presets.length,
-        };
-      }
 
-      // mode === 'full'
-      this.recordSnapshot(target, 'ai-plan', `‘${source.name}’ 프리셋 복제 전 (${sourcePresets.length}개 · rev ${target.revision})`);
+        // mode === 'full'
+        this.recordSnapshot(target, 'ai-plan', `‘${source.name}’ 프리셋 복제 전 (${sourcePresets.length}개 · rev ${target.revision})`, batchId);
 
-      if (data.copyCharacterIdentity) {
-        target.characterTags = this.applyTagMutations(source.characterTags, {
-          addTags: data.addTags,
-          removeTags: data.removeTags,
-          replaceTags: data.replaceTags,
-        });
-        target.characterNaturalLanguage = isV5
-          ? applyTextReplacements(source.characterNaturalLanguage ?? '', data.replaceNaturalLanguage)
-          : '';
-        target.negativeTags = source.negativeTags;
-        if (source.companionCharacters?.length) {
-          target.companionCharacters = structuredClone(source.companionCharacters);
-        }
-        if (source.design) {
-          const clonedDesign = structuredClone(source.design);
-          if (clonedDesign.identity?.outfit?.tags) {
-            clonedDesign.identity.outfit.tags = this.applyTagMutations(clonedDesign.identity.outfit.tags, {
-              addTags: data.addTags,
-              removeTags: data.removeTags,
-              replaceTags: data.replaceTags,
-            });
+        if (data.copyCharacterIdentity) {
+          target.characterTags = this.applyTagMutations(source.characterTags, {
+            addTags: data.addTags,
+            removeTags: data.removeTags,
+            replaceTags: data.replaceTags,
+          });
+          target.characterNaturalLanguage = isV5
+            ? applyTextReplacements(source.characterNaturalLanguage ?? '', data.replaceNaturalLanguage)
+            : '';
+          target.negativeTags = source.negativeTags;
+          if (source.companionCharacters?.length) {
+            target.companionCharacters = structuredClone(source.companionCharacters);
           }
-          clonedDesign.sourceSheetHash = sourceSheetHash(target.sheet);
-          clonedDesign.promptModel = targetSettings.model;
-          clonedDesign.promptPolicyVersion = 1;
-          target.design = clonedDesign;
+          if (source.design) {
+            const clonedDesign = structuredClone(source.design);
+            if (clonedDesign.identity?.outfit?.tags) {
+              clonedDesign.identity.outfit.tags = this.applyTagMutations(clonedDesign.identity.outfit.tags, {
+                addTags: data.addTags,
+                removeTags: data.removeTags,
+                replaceTags: data.replaceTags,
+              });
+            }
+            clonedDesign.sourceSheetHash = sourceSheetHash(target.sheet);
+            clonedDesign.promptModel = targetSettings.model;
+            clonedDesign.promptPolicyVersion = 1;
+            target.design = clonedDesign;
+          }
         }
-      }
-      if (data.overrideCharacterTags !== undefined) target.characterTags = data.overrideCharacterTags;
-      if (data.overrideCharacterNaturalLanguage !== undefined) target.characterNaturalLanguage = isV5 ? data.overrideCharacterNaturalLanguage : '';
-      if (data.overrideNegativeTags !== undefined) target.negativeTags = data.overrideNegativeTags;
+        if (data.overrideCharacterTags !== undefined) target.characterTags = data.overrideCharacterTags;
+        if (data.overrideCharacterNaturalLanguage !== undefined) target.characterNaturalLanguage = isV5 ? data.overrideCharacterNaturalLanguage : '';
+        if (data.overrideNegativeTags !== undefined) target.negativeTags = data.overrideNegativeTags;
 
-      const existingIdxByKey = new Map(target.presets.map((p, i) => [p.key, i]));
-      let added = 0;
-      let updated = 0;
-      let skipped = 0;
-      for (const src of sourcePresets) {
-        const existingIdx = existingIdxByKey.get(src.key);
-        if (existingIdx !== undefined && data.onlyMissing) {
-          skipped++;
-          continue;
+        let pruned = 0;
+        if (data.pruneMissing) {
+          const prunedIds = new Set<string>();
+          target.presets = target.presets.filter(cur => {
+            if (sourceKeySet.has(cur.key)) return true;
+            prunedIds.add(cur.id);
+            return false;
+          });
+          pruned = prunedIds.size;
+          cancelJobsForPruned(prunedIds);
         }
-        checkDimensions(src.key, src.width, src.height);
-        const nextPrompt = this.applyTagMutations(src.prompt, {
-          addTags: data.addTags,
-          removeTags: data.removeTags,
-          replaceTags: data.replaceTags,
-        });
-        const nextNl = isV5
-          ? applyTextReplacements(src.naturalLanguage ?? '', data.replaceNaturalLanguage)
-          : '';
-        const nextChars = src.characters?.length
-          ? src.characters.map(c => ({
-              ...structuredClone(c),
-              position: allowPosition ? (c.position ?? null) : null,
-            }))
-          : undefined;
-        const baseFields: Omit<Preset, 'id' | 'resultAssetId' | 'seed' | 'suppressed' | 'inpaint' | 'revision'> = {
-          key: src.key,
-          label: src.label,
-          prompt: nextPrompt,
-          negativePrompt: src.negativePrompt ?? '',
-          enabled: src.enabled,
-          naturalLanguage: nextNl,
-          interpretation: src.interpretation ?? '',
-          designedByAi: Boolean(src.designedByAi || nextPrompt.trim()),
-          framing: src.framing ?? '',
-          background: allowBackground ? (src.background ?? '') : '',
-          width: src.width ?? null,
-          height: src.height ?? null,
-          detachCharacterDesign: Boolean(src.detachCharacterDesign),
-          characterPosition: allowPosition ? (src.characterPosition ?? null) : null,
-          basePrompt: src.basePrompt ?? '',
-          useCharacterCoords: allowPosition ? src.useCharacterCoords : undefined,
-          ...(nextChars ? { characters: nextChars } : {}),
-        };
-        if (existingIdx !== undefined) {
-          const cur = target.presets[existingIdx]!;
-          target.presets[existingIdx] = {
-            ...baseFields,
-            id: cur.id,
-            resultAssetId: cur.resultAssetId,
-            seed: cur.seed ?? null,
-            suppressed: cur.suppressed,
-            inpaint: cur.inpaint ?? null,
-            revision: cur.revision + 1,
-          };
-          updated++;
-        } else {
-          const createdPreset: Preset = {
-            ...baseFields,
-            id: id(),
-            resultAssetId: null,
-            seed: null,
-            suppressed: false,
-            inpaint: null,
-            revision: 1,
-          };
-          existingIdxByKey.set(createdPreset.key, target.presets.length);
-          target.presets.push(createdPreset);
-          added++;
-        }
-      }
 
-      if (target.design) {
-        target.design = {
-          ...target.design,
-          sourceSheetHash: sourceSheetHash(target.sheet),
-          promptModel: targetSettings.model,
-          promptPolicyVersion: 1,
+        const existingIdxByKey = new Map(target.presets.map((p, i) => [p.key, i]));
+        let added = 0;
+        let updated = 0;
+        let skipped = 0;
+        for (const src of sourcePresets) {
+          const existingIdx = existingIdxByKey.get(src.key);
+          if (existingIdx !== undefined && data.onlyMissing) {
+            skipped++;
+            continue;
+          }
+          checkDimensions(src.key, src.width, src.height);
+          const nextPrompt = this.applyTagMutations(src.prompt, {
+            addTags: data.addTags,
+            removeTags: data.removeTags,
+            replaceTags: data.replaceTags,
+          });
+          const nextNl = isV5
+            ? applyTextReplacements(src.naturalLanguage ?? '', data.replaceNaturalLanguage)
+            : '';
+          const nextChars = src.characters?.length
+            ? src.characters.map(c => ({
+                ...structuredClone(c),
+                position: allowPosition ? (c.position ?? null) : null,
+              }))
+            : undefined;
+          const baseFields: Omit<Preset, 'id' | 'resultAssetId' | 'seed' | 'suppressed' | 'inpaint' | 'revision'> = {
+            key: src.key,
+            label: src.label,
+            prompt: nextPrompt,
+            negativePrompt: src.negativePrompt ?? '',
+            enabled: src.enabled,
+            naturalLanguage: nextNl,
+            interpretation: src.interpretation ?? '',
+            designedByAi: Boolean(src.designedByAi || nextPrompt.trim()),
+            framing: src.framing ?? '',
+            background: allowBackground ? (src.background ?? '') : '',
+            width: src.width ?? null,
+            height: src.height ?? null,
+            detachCharacterDesign: Boolean(src.detachCharacterDesign),
+            characterPosition: allowPosition ? (src.characterPosition ?? null) : null,
+            basePrompt: src.basePrompt ?? '',
+            useCharacterCoords: allowPosition ? src.useCharacterCoords : undefined,
+            ...(nextChars ? { characters: nextChars } : {}),
+          };
+          if (existingIdx !== undefined) {
+            const cur = target.presets[existingIdx]!;
+            target.presets[existingIdx] = {
+              ...baseFields,
+              id: cur.id,
+              resultAssetId: cur.resultAssetId,
+              seed: cur.seed ?? null,
+              suppressed: cur.suppressed,
+              inpaint: cur.inpaint ?? null,
+              revision: cur.revision + 1,
+            };
+            updated++;
+          } else {
+            const createdPreset: Preset = {
+              ...baseFields,
+              id: id(),
+              resultAssetId: null,
+              seed: null,
+              suppressed: false,
+              inpaint: null,
+              revision: 1,
+            };
+            existingIdxByKey.set(createdPreset.key, target.presets.length);
+            target.presets.push(createdPreset);
+            added++;
+          }
+        }
+
+        if (target.design) {
+          target.design = {
+            ...target.design,
+            sourceSheetHash: sourceSheetHash(target.sheet),
+            promptModel: targetSettings.model,
+            promptPolicyVersion: 1,
+          };
+        }
+        target.revision++;
+        target.updatedAt = timestamp;
+        const saved = this.store.put('projects', target);
+        return {
+          project: saved,
+          mode: 'full' as const,
+          matched: updated,
+          updated,
+          added,
+          skipped,
+          pruned,
+          totalPresets: saved.presets.length,
+          ...(resolveFolderPoseGuardMode(targetSettings) !== 'off' && target.folderId
+            ? { poseGuardNote: '폴더 포즈 중복 금지 모드가 ON입니다. 복제된 프리셋 중 같은 폴더 복장과 포즈를 다르게 바꾸고 싶은 슬롯만 patch_presets로 수정하세요.' }
+            : {}),
         };
+      };
+
+      if (isSingle) {
+        return cloneIntoOne(targetIds[0]!);
       }
-      target.revision++;
-      target.updatedAt = timestamp;
-      const saved = this.store.put('projects', target);
+      const results = targetIds.map(tid => {
+        const one = cloneIntoOne(tid);
+        return {
+          projectId: one.project.id,
+          projectName: one.project.name,
+          matched: one.matched,
+          updated: one.updated,
+          added: one.added,
+          skipped: one.skipped,
+          pruned: one.pruned,
+          totalPresets: one.totalPresets,
+          revision: one.project.revision,
+          sourceRevision: one.project.revision,
+          sourceFingerprint: designSourceFingerprint(one.project),
+        };
+      });
       return {
-        project: saved,
-        mode: 'full' as const,
-        matched: updated,
-        updated,
-        added,
-        skipped,
-        totalPresets: saved.presets.length,
-        ...(resolveFolderPoseGuardMode(targetSettings) !== 'off' && target.folderId
-          ? { poseGuardNote: '폴더 포즈 중복 금지 모드가 ON입니다. 복제된 프리셋 중 같은 폴더 복장과 포즈를 다르게 바꾸고 싶은 슬롯만 patch_presets로 수정하세요.' }
-          : {}),
+        batch: true as const,
+        mode: data.mode,
+        targetCount: results.length,
+        results,
       };
     });
   }

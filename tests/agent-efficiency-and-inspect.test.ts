@@ -221,9 +221,10 @@ test('delegate_subagent gating, readOnly isolation, shared turnCtx writes, usage
     const subReadTools = buildAgentTools(studio, false, 'chat', { allowSubagent: false, readOnly: true });
     assert.equal(subReadTools.some(t => t.name === 'delegate_subagent'), false);
     assert.equal(subReadTools.some(t => t.name === 'queue_generation'), false);
+    assert.equal(subReadTools.some(t => t.name === 'manage_queue'), false);
     assert.equal(subReadTools.some(t => t.name === 'patch_presets'), false);
     assert.equal(subReadTools.some(t => t.name === 'apply_character_plan'), false);
-    assert.equal(subReadTools.some(t => t.name === 'list_characters'), true);
+    assert.equal(subReadTools.some(t => t.name === 'inspect_studio'), true);
     assert.equal(subReadTools.some(t => t.name === 'preview_compiled_prompts'), true);
 
     // External MCP must strictly reject delegate_subagent
@@ -342,7 +343,7 @@ test('delegate_subagent gating, readOnly isolation, shared turnCtx writes, usage
                 content: '',
                 tool_calls: [
                   { id: 'sub-bad-write', type: 'function', function: { name: 'patch_presets', arguments: JSON.stringify({ projectId: proj.id, patches: [{ key: 'neutral', addTags: 'forbidden_write' }] }) } },
-                  { id: 'sub-list', type: 'function', function: { name: 'list_characters', arguments: JSON.stringify({}) } },
+                  { id: 'sub-list', type: 'function', function: { name: 'inspect_studio', arguments: JSON.stringify({ includeCharacters: true }) } },
                 ],
               },
             }],

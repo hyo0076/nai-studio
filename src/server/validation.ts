@@ -138,6 +138,11 @@ export const addReferencesFromAssetsSchema = z.object({ assetIds: z.array(makeNa
 export const manageReferencesSchema = z.object({
   projectIds: z.array(makeName()).min(1).max(200).optional(),
   folderId: folderIdSchema.optional(),
+  pairs: z.array(z.object({
+    sourceProjectId: makeName(),
+    targetProjectId: makeName(),
+    sourcePresetKey: makeEmotionKey().optional(),
+  }).strict()).min(1).max(200).optional(),
   action: z.enum(['copy_from_character', 'add_from_assets', 'add_from_preset', 'add_from_files', 'update', 'remove']),
   sourceProjectId: makeName().optional(),
   sourcePresetKey: makeEmotionKey().optional(),
@@ -312,17 +317,36 @@ export const delegateSubagentSchema = z.object({
   folderId: folderIdSchema.optional(),
   readOnly: z.boolean().optional(),
 }).strict();
+export const deletePresetsSchema = z.object({
+  projectId: makeName().optional(),
+  projectIds: z.array(makeName()).min(1).max(200).optional(),
+  folderId: folderIdSchema.optional(),
+  all: z.boolean().optional(),
+  presetIds: z.array(makeName()).min(1).max(1000).optional(),
+  presetKeys: z.array(z.string().trim().min(1).max(160)).min(1).max(1000).optional(),
+  keepKeys: z.array(z.string().trim().min(1).max(160)).min(1).max(1000).optional(),
+}).strict();
+export const manageQueueSchema = z.object({
+  action: z.enum(['queue', 'pause', 'resume']),
+  projectIds: z.array(makeName()).max(500).optional(),
+  presetIds: z.array(makeName()).max(10000).optional(),
+  force: z.boolean().optional(),
+}).strict();
 export const clonePresetsSchema = z.object({
   sourceProjectId: makeName(),
-  targetProjectId: makeName(),
+  targetProjectId: makeName().optional(),
+  targetProjectIds: z.array(makeName()).min(1).max(200).optional(),
+  folderId: folderIdSchema.optional(),
   mode: z.enum(['full', 'layout_only']).default('full'),
-  presetKeys: z.array(makeEmotionKey()).min(1).max(256).optional(),
+  presetKeys: z.array(makeEmotionKey()).min(1).max(500).optional(),
+  excludeKeys: z.array(makeEmotionKey()).min(1).max(500).optional(),
+  pruneMissing: z.boolean().optional(),
   onlyMissing: z.boolean().optional(),
   includeFraming: z.boolean().optional(),
   addTags: makeText().optional(),
-  removeTags: z.array(makeText()).max(64).optional(),
-  replaceTags: z.array(tagReplaceSchema).max(64).optional(),
-  replaceNaturalLanguage: z.array(tagReplaceSchema).max(64).optional(),
+  removeTags: z.array(makeText()).max(500).optional(),
+  replaceTags: z.array(tagReplaceSchema).max(500).optional(),
+  replaceNaturalLanguage: z.array(tagReplaceSchema).max(500).optional(),
   copyCharacterIdentity: z.boolean().optional(),
   overrideCharacterTags: makeText().optional(),
   overrideCharacterNaturalLanguage: makeText().optional(),

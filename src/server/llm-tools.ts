@@ -10,10 +10,12 @@ import {
   batchSchema,
   clonePresetsSchema,
   delegateSubagentSchema,
+  deletePresetsSchema,
   exportSchema,
   folderListSchema,
   folderSchema,
   inspectStudioSchema,
+  manageQueueSchema,
   manageReferencesSchema,
   moveProjectsSchema,
   patchPresetsSchema,
@@ -102,27 +104,28 @@ export function buildStaticChatSystemPrompt(studio: Studio): string {
 [Core Design Rules]
 ${DESIGN_WORKFLOW}
 
-Always read get_design_brief before calling apply_character_plan for any character so sourceRevision/sourceFingerprint/promptContextFingerprint are fresh.
+Always read read_character(includeBrief: true) or inspect_studio(includeBriefMeta: true) before calling apply_character_plan for any character so sourceRevision/sourceFingerprint/promptContextFingerprint are fresh.
 IMPORTANT TOKEN EFFICIENCY & TIMEOUT PREVENTION:
-- OUTPUT TOKEN SAVING (CRITICAL):
-  1) Creating an outfit variant from an existing character OR syncing preset sizes (width/height) between characters? ALWAYS call clone_presets_from_character FIRST (mode: 'layout_only' for 0-token instant size sync; mode: 'full' with copyCharacterIdentity/overrideCharacterTags/replaceTags/replaceNaturalLanguage for instant 0-token cloning of 50-200 presets!), then call patch_presets ONLY on the specific presets that need bespoke tweaks. NEVER re-type 50-200 cloned presets from scratch via apply_character_plan!
-  2) Editing existing presets? ALWAYS use patch_presets (bulk addTags/removeTags/replaceTags or per-preset partial patches) instead of re-emitting all presets via apply_character_plan!
-  3) Creating brand-new presets? Put shared framing/background/width/height/negativePrompt in presetDefaults, and put shared character exclusions ONCE in top-level negativeTags — NEVER copy-paste identical negativePrompt boilerplate into every preset.
-  4) Non-NAI explanation fields (design prose & presets[].interpretation) are OPTIONAL — omit them or keep them minimal on large packs/outfit variants, and keep V5 naturalLanguage tight (1–2 concrete visual sentences).
-  5) Final reply in Korean MUST be concise (5–10 lines summarizing key changes only — NEVER reprint every preset in a long list/table after saving).
+- OUTPUT TOKEN SAVING & 1-CALL BATCH TOOLS (CRITICAL):
+  1) Creating outfit variants from an existing character OR syncing preset sizes/keys across 1..200 characters? ALWAYS call clone_presets_from_character FIRST (supports targetProjectIds[] / folderId, excludeKeys[], pruneMissing: true, replaceTags up to 500 — 0 output tokens!), then call patch_presets ONLY on specific presets needing bespoke tweaks.
+  2) Deleting presets across 1..200 characters? ALWAYS call delete_presets with projectIds[] (or folderId) + presetKeys[] (or keepKeys[]) in ONE call — NEVER read every character just to look up UUIDs!
+  3) Assigning references 1:1 across pairs of characters (e.g. each SFW outfit -> its matching NSFW character)? ALWAYS call manage_references with pairs: [{ sourceProjectId, targetProjectId, sourcePresetKey }] in ONE call!
+  4) Editing existing presets? ALWAYS use patch_presets (bulk addTags/removeTags/replaceTags or per-preset partial patches) instead of re-emitting all presets via apply_character_plan!
+  5) Creating brand-new presets? Put shared framing/background/width/height/negativePrompt in presetDefaults, and put shared character exclusions ONCE in top-level negativeTags — NEVER copy-paste identical negativePrompt boilerplate into every preset.
+  6) Non-NAI explanation fields (design prose & presets[].interpretation) are OPTIONAL — omit them or keep them minimal on large packs/outfit variants, and keep V5 naturalLanguage tight (1–2 concrete visual sentences).
+  7) Final reply in Korean MUST be concise (5–10 lines summarizing key changes only — NEVER reprint every preset in a long list/table after saving).
 - NO REDUNDANT READS (CRITICAL FOR COST):
-  - Check [Current Studio Context] in the latest user message FIRST — it ALREADY includes all folder IDs and the characters in the currently open folder, so skip list_folders/list_characters whenever the ID is already shown there!
-  - Whenever you need multiple pieces of studio info (another folder by folderName, multiple characters' identity/outfit tags, filtered alert/uncreated presets, multiple ON modules, settings/queue), call inspect_studio ONCE instead of chaining 3-6 separate list/read calls! Use characterFields: 'identity_only' when only checking outfit/identity tags across many characters, and presetFilter ('alert'/'uncreated') or presetKeys when checking specific presets!
-  - read_character also supports batch projectIds[], fields ('identity_only'|'compact'|'full'), statusFilter, presetKeys, and includeBrief; read_module supports moduleIds[] or allEnabled: true.
-  - Both read_character AND get_design_brief ALREADY return every preset's width, height, framing, prompt, naturalLanguage, and negativePrompt. NEVER call both read_character and get_design_brief on the same character, and NEVER call preview_compiled_prompts just to inspect sizes or paginate all presets!
+  - Check [Current Studio Context] in the latest user message FIRST — it ALREADY includes all folder IDs and the characters in the currently open folder!
+  - Use inspect_studio ONCE to gather folders, folder-filtered characters (by folderName/folderId), multiple characters' identity/outfit tags (characterFields: 'identity_only'), filtered alert/uncreated presets (presetFilter/presetKeys), ON modules (includeModules: 'enabled_full'), settings, and queue in 1 call!
+  - lookup_prompt_tags supports up to 300 tags in ONE call when the local offline Danbooru dictionary is ON (30 tags for remote fallback) — batch all uncertain tags together instead of calling it 10-20 times!
   - Call preview_compiled_prompts ONLY in compact warnings-only mode (default onlyWarnings: true) for pre-flight conflict checks, or with 1-5 specific presetKeys when debugging.
 - SUB-AGENT DELEGATION (when delegate_subagent is available):
-  - If a task can be finished in 1-2 direct calls with clone_presets_from_character + patch_presets, do it directly instead of delegating (avoids cold cache restart overhead!).
-  - When auditing/inspecting 3+ characters (readOnly: true) or doing large bespoke multi-preset rewrites, delegate ONE coarse subtask per character (do NOT split one character across 3-5 separate delegate_subagent calls).
-- When designing multiple characters, process ONE character at a time (get_design_brief -> apply_character_plan) — NEVER call get_design_brief for many characters in a row before saving plans, or context tokens will snowball! For bulk folder design, the user can also use the "폴더 일괄 설계" tab where each character runs in an isolated minimal-token context.
+  - NEVER delegate tasks solvable in 1 direct batch tool call! (Size sync / outfit clone / key pruning -> clone_presets_from_character; multi-character key deletion -> delete_presets(projectIds, presetKeys); 1:1 reference mapping -> manage_references(pairs); bulk tag replace -> patch_presets(bulk)).
+  - Use delegate_subagent ONLY for genuinely large multi-character read-only audits (readOnly: true) or heavy bespoke creative rewrites across 3+ characters, delegating ONE coarse subtask per character.
+- When designing multiple characters, process ONE character at a time (read_character(includeBrief: true) -> apply_character_plan) — NEVER load full 150-preset dumps for many characters at once!
 - LARGE PRESET BATCHING (CRITICAL): NEVER generate more than ~25 presets in a single apply_character_plan call! Trying to output 50–250 presets in one tool call causes upstream API/OpenRouter timeouts (~8 min limit). Whenever creating or updating 30+ presets, ALWAYS split them into sequential batches of 20–25 presets per apply_character_plan call:
   1) Batch 1: save character design + first 20–25 presets (using presetDefaults & slim optional prose).
-  2) Batch 2+: omit design (already saved) and pass the next 20–25 presets directly using the sourceRevision/sourceFingerprint returned by the previous apply_character_plan call (no need to re-call get_design_brief between batches).
+  2) Batch 2+: omit design (already saved) and pass the next 20–25 presets directly using the sourceRevision/sourceFingerprint returned by the previous apply_character_plan call (no need to re-read between batches).
   3) Continue 20–25 presets per call until every requested preset is saved, then give a brief 5–10 line Korean summary.`;
   return prependTopSystemPrompt(studio, body);
 }
@@ -188,25 +191,19 @@ ${DESIGN_WORKFLOW}
 [Sub-Agent Directive]
 ${modeRule}
 - CRITICAL TOKEN DISCIPLINE:
-  1) Use inspect_studio to fetch multiple characters/modules/filtered presets in ONE call (use characterFields: 'identity_only' when only checking outfit tags, presetFilter/presetKeys for targeted presets, read_module with moduleIds[] or allEnabled: true).
-  2) Both read_character and get_design_brief ALREADY include every preset's width, height, framing, prompt, naturalLanguage, and negativePrompt. NEVER call both on the same character, and NEVER paginate preview_compiled_prompts to check sizes!
-  3) For outfit variants or size syncing from another character, ALWAYS call clone_presets_from_character FIRST (0 output tokens!), then call patch_presets ONLY on presets that truly need custom edits.
+  1) Use inspect_studio to fetch folders, characters, modules, settings, and filtered presets in ONE call (characterFields: 'identity_only' for outfit tags, presetFilter/presetKeys for targeted presets, read_module with moduleIds[]/allEnabled: true).
+  2) Use batch tools directly: clone_presets_from_character(targetProjectIds[], pruneMissing), delete_presets(projectIds[], presetKeys[]), manage_references(pairs[]), patch_presets(bulk), lookup_prompt_tags(up to 300 offline tags in 1 call).
+  3) NEVER call preview_compiled_prompts to paginate preset sizes (read_character & inspect_studio already include width/height/framing/naturalLanguage).
   4) Keep your final reply compact, factual, and free of filler.`;
   return prependTopSystemPrompt(studio, body);
 }
 
 const READ_ONLY_AGENT_TOOLS = new Set([
   'inspect_studio',
-  'list_folders',
-  'list_characters',
   'read_character',
-  'get_design_brief',
   'preview_compiled_prompts',
   'lookup_prompt_tags',
-  'list_modules',
   'read_module',
-  'get_generation_settings',
-  'get_queue_status',
 ]);
 
 function stripBackgroundFromSchema(schema: Record<string, unknown>, keepBackground: boolean): Record<string, unknown> {
@@ -230,11 +227,20 @@ export function buildAgentTools(
   mode: 'chat' | 'single' | 'folder' = 'single',
   options: { allowSubagent?: boolean; readOnly?: boolean } = {},
 ): ToolDef[] {
-  const empty = z.object({}).strict();
   const readOnly = options.readOnly === true;
   const aiBgEnabled = studio.store.settings.background === 'ai'
     || studio.store.list<StylePreset>('styles').some(s => s.generation?.background === 'ai');
   const tools: ToolDef[] = [
+    {
+      name: 'inspect_studio',
+      description: '★통합 배치 조회 (폴더·캐릭터 목록·여러 캐릭터 상세·ON 모듈·설정·대기열을 1회 호출로 조회): includeFolders, folderName/folderId/characterQuery, projectIds[] + characterFields("identity_only"|"compact"|"full") + presetFilter("alert"|"uncreated"|"completed")/presetKeys/presetQuery + includeBriefMeta, includeModules("list"|"enabled_full")/moduleIds[], includeSettings, includeQueue 지원',
+      parameters: inlineToolSchema(inspectStudioSchema.extend({ folderId: mcpFolderId.optional() })),
+    },
+    {
+      name: 'read_character',
+      description: '캐릭터 1명(projectId) 또는 여러 명(projectIds[])의 시트·외형 태그·프리셋·레퍼런스 및 완성/미생성/알림 상태 조회. statusFilter("alert"|"uncreated"|"completed"), presetKeys[], presetQuery, fields("full"|"compact"|"identity_only"), includeBrief: true(모델·규칙·형제포즈·ON모듈 포함) 지원',
+      parameters: inlineToolSchema(readCharacterSchema),
+    },
     {
       name: 'apply_character_plan',
       description: `캐릭터 신규 설계 또는 다수 프리셋 작성 저장. ★출력 토큰 절약: design 상세 해설·presets[].interpretation은 생략 가능, 공통 framing/width/height/negativePrompt는 최상위 presetDefaults에 1번만 작성, 공통 네거티브는 negativeTags에 1번만 작성.${aiBgEnabled ? '' : ' 현재 배경 모드가 AI 지정이 아니므로 background 필드는 절대 넣지 마세요.'} 기존 프리셋 일부 수정·태그 추가/삭제는 patch_presets 사용! 30개 이상은 20~25개씩 나눠 호출(2회차부터 design 생략). 멀티 캐릭터(1~6명)는 companionCharacters + presets[].basePrompt + presets[].characters[], 1명 단독·독립 장면은 detachCharacterDesign: true`,
@@ -247,8 +253,8 @@ export function buildAgentTools(
     },
     {
       name: 'clone_presets_from_character',
-      description: '★초저비용 0토큰 복제/동기화 도구: 다른 캐릭터(sourceProjectId)의 프리셋(키·라벨·width/height·framing·prompt·naturalLanguage·negativePrompt 등)을 대상 캐릭터(targetProjectId)로 서버에서 즉시 복제(mode: "full", 의상 태그/자연어 일괄 치환 및 외형 복사 옵션 포함)하거나, 이미지 크기(width/height)만 1:1 동기화(mode: "layout_only")합니다. 복장 바리에이션 제작·크기 맞추기 시 수백 개 프리셋을 생으로 다시 쓰지 말고 반드시 이 도구를 먼저 쓰세요! (이미지·시드·레퍼런스는 복사하지 않음, 자동 롤백 스냅샷 저장)',
-      parameters: inlineToolSchema(clonePresetsSchema),
+      description: '★초저비용 0토큰 복제/동기화 도구: 원본(sourceProjectId)의 프리셋을 단일(targetProjectId) 또는 다중(targetProjectIds[]/folderId) 캐릭터로 즉시 복제(mode: "full", excludeKeys/presetKeys/의상 치환 최대 500개)하거나 크기·구도만 동기화(mode: "layout_only")하며, pruneMissing: true로 원본에 없는 키도 일괄 정리 가능! 복장 바리에이션 제작·크기/키 통일 시 보조 에이전트 대신 반드시 이 도구를 먼저 쓰세요. (이미지·시드·레퍼런스 미복사, 자동 롤백 스냅샷 저장)',
+      parameters: inlineToolSchema(clonePresetsSchema.extend({ folderId: mcpFolderId.optional() })),
     },
     {
       name: 'preview_compiled_prompts',
@@ -262,57 +268,31 @@ export function buildAgentTools(
     },
     {
       name: 'manage_references',
-      description: '사용자가 명시적으로 요청했을 때 캐릭터 레퍼런스(참고 이미지)를 관리. 다른 캐릭터의 레퍼런스 복사(copy_from_character), 프리셋 결과 이미지 등록(add_from_preset), 스튜디오 에셋 ID로 추가(add_from_assets), 로컬 이미지 파일 추가(add_from_files), 모드·강도·충실도·같은 의상·활성화 변경(update), 제거(remove). projectIds 또는 folderId(폴더 UUID 또는 unfiled)로 여러 캐릭터에 일괄 적용 가능. 요청이 없으면 임의로 건드리지 말 것',
+      description: '사용자가 명시적으로 요청했을 때 캐릭터 레퍼런스(참고 이미지)를 관리. copy_from_character, add_from_preset, add_from_assets, add_from_files, update, remove 지원. projectIds/folderId 일괄 적용 외에 pairs: [{ sourceProjectId, targetProjectId, sourcePresetKey? }]로 여러 캐릭터 간 1:1 매핑 등록·복사도 1회 호출로 처리! 요청이 없으면 임의로 건드리지 말 것',
       parameters: inlineToolSchema(manageReferencesSchema.extend({ folderId: mcpFolderId.optional() })),
     },
     {
       name: 'lookup_prompt_tags',
-      description: '불확실한 NAI/Danbooru 태그(1~30개)의 정확한 표기·뜻·별칭 조회',
+      description: '불확실한 NAI/Danbooru/E621 태그의 정확한 표기·뜻·별칭 조회 (로컬 오프라인 사전 ON 시 1회 최대 300개 일괄 조회 가능, 원격 폴백 시 최대 30개)',
       parameters: inlineToolSchema(tagLookupSchema),
-    },
-    {
-      name: 'inspect_studio',
-      description: '★통합 배치 조회 (1회 호출로 여러 조회 묶기): 폴더 목록(includeFolders), 폴더 이름/ID별 캐릭터 요약(folderName/folderId/characterQuery), 여러 캐릭터 상세·외형·필터링된 프리셋(projectIds[], characterFields: "identity_only"|"compact"|"full", presetFilter: "alert"|"uncreated"|"completed", presetKeys, presetQuery, includeBriefMeta), ON 모듈 본문(includeModules: "list"|"enabled_full" 또는 moduleIds[]), 설정(includeSettings), 대기열(includeQueue)을 한 번에 조회해 호출 횟수와 토큰 절감',
-      parameters: inlineToolSchema(inspectStudioSchema.extend({ folderId: mcpFolderId.optional() })),
-    },
-    {
-      name: 'read_character',
-      description: '캐릭터 1명(projectId) 또는 여러 명(projectIds[])의 시트·외형 태그·프리셋 및 완성(completed)/미생성(uncreated)/알림(hasAlert) 상태 조회. statusFilter("alert"|"uncreated"|"completed"), presetKeys[], presetQuery, fields("full"|"compact"|"identity_only"), includeBrief 옵션으로 필요한 부분만 가볍게 필터링 가능',
-      parameters: inlineToolSchema(readCharacterSchema),
-    },
-    {
-      name: 'list_characters',
-      description: '캐릭터 ID·이름·폴더·설계 상태·완성/미생성/알림 프리셋 개수 및 alertPresetKeys 요약 목록 조회 (folderId 생략 시 전체, 미분류는 unfiled)',
-      parameters: inlineToolSchema(folderListSchema.extend({ folderId: mcpFolderId.optional() })),
     },
   ];
   if (mode === 'chat') {
-    tools.unshift(
-      { name: 'list_folders', description: '폴더 목록과 캐릭터 수 조회', parameters: inlineToolSchema(empty) },
+    tools.push(
       { name: 'create_folder', description: '새 폴더 만들기', parameters: inlineToolSchema(folderSchema) },
       { name: 'move_characters', description: '지정한 캐릭터들을 폴더(또는 unfiled)로 이동', parameters: inlineToolSchema(moveProjectsSchema.extend({ folderId: mcpFolderId })) },
       { name: 'create_character', description: '새 캐릭터 생성 (이름·시트·폴더 지정 가능. 기본은 빈 프리셋으로 생성, 기본 16개 감정이 필요하면 includeDefaultPresets: true)', parameters: inlineToolSchema(projectCreateSchema.extend({ folderId: mcpFolderId.optional() })) },
-      { name: 'get_design_brief', description: '특정 캐릭터의 시트·모델 규칙·지문·활성 프리셋·ON 모듈 목록 조회 (apply_character_plan 전 필수)', parameters: inlineToolSchema(z.object({ projectId: z.string() }).strict()) },
-      { name: 'delete_presets', description: '캐릭터의 불필요한 프리셋 삭제 (all: true로 전체 삭제 또는 presetIds 배열로 선택 삭제)', parameters: inlineToolSchema(z.object({ projectId: z.string().min(1), all: z.boolean().optional(), presetIds: z.array(z.string().min(1)).min(1).max(1000).optional() }).strict()) },
+      { name: 'delete_presets', description: '단일(projectId) 또는 다중(projectIds[]/folderId) 캐릭터의 프리셋 일괄 삭제. all: true, presetIds[], presetKeys[](키 이름으로 여러 복장에서 동일 프리셋 일괄 삭제!), keepKeys[](남길 키 제외 전부 삭제) 지원. 자동 롤백 스냅샷 저장', parameters: inlineToolSchema(deletePresetsSchema.extend({ folderId: mcpFolderId.optional() })) },
       { name: 'set_preset_seed', description: '사용자가 요청한 경우 특정 프리셋 시드 고정/해제', parameters: inlineToolSchema(setPresetSeedSchema) },
-      { name: 'get_generation_settings', description: '현재 스튜디오 생성 설정·화풍·모델 확인', parameters: inlineToolSchema(empty) },
-      { name: 'get_queue_status', description: '생성 대기열·계정 잔량 상태 조회', parameters: inlineToolSchema(empty) },
       { name: 'export_assets', description: '완성된 에셋 WebP ZIP 내보내기 (projectIds, presetKeys 예: ["eating","drinking"], presetIds, assetIds로 특정 프리셋만 필터링 가능)', parameters: inlineToolSchema(exportSchema) },
     );
   }
   if (studio.listEnabledModules().length > 0) {
-    tools.unshift(
-      {
-        name: 'read_module',
-        description: 'ON 가이드 모듈 1개(moduleId), 여러 개(moduleIds[]), 또는 켜진 전체(allEnabled: true)의 본문을 한 번에 읽기 (OFF 모듈은 차단됨)',
-        parameters: inlineToolSchema(readModuleSchema),
-      },
-      ...(mode === 'chat' ? [{
-        name: 'list_modules',
-        description: '현재 ON(활성) 상태인 가이드 모듈 목록 조회',
-        parameters: inlineToolSchema(empty),
-      }] : []),
-    );
+    tools.unshift({
+      name: 'read_module',
+      description: 'ON 가이드 모듈 1개(moduleId), 여러 개(moduleIds[]), 또는 켜진 전체(allEnabled: true)의 본문을 한 번에 읽기 (OFF 모듈은 차단됨)',
+      parameters: inlineToolSchema(readModuleSchema),
+    });
   }
   if (studio.isModuleEnabled(BUILTIN_PRESET_CATALOG_MODULE_ID)) {
     tools.push({
@@ -330,16 +310,10 @@ export function buildAgentTools(
   }
   if (allowQueueGeneration && !readOnly) {
     tools.push({
-      name: 'queue_generation',
-      description: '사용자가 자동 생성 예약을 허용한 경우 빈 프리셋 생성 예약',
-      parameters: inlineToolSchema(batchSchema),
+      name: 'manage_queue',
+      description: '사용자가 자동 생성 예약을 허용한 경우 대기열 제어: action="queue"(빈 프리셋 생성 예약, projectIds/presetIds/force), "pause"(일시정지), "resume"(재개)',
+      parameters: inlineToolSchema(manageQueueSchema),
     });
-    if (mode === 'chat') {
-      tools.push(
-        { name: 'pause_generation', description: '생성 대기열 일시정지', parameters: inlineToolSchema(empty) },
-        { name: 'resume_generation', description: '생성 대기열 재개', parameters: inlineToolSchema(empty) },
-      );
-    }
   }
   if (readOnly) {
     return tools.filter(t => READ_ONLY_AGENT_TOOLS.has(t.name));
@@ -350,7 +324,7 @@ export function buildAgentTools(
     if (subProfile) {
       tools.push({
         name: 'delegate_subagent',
-        description: `사용자가 지정한 경량 보조 모델(${subProfile.name} · ${subProfile.model})에게 대량 조회·검수(readOnly: true) 또는 반복적 의상 치환·문구 다듬기·태그 정리를 독립 컨텍스트로 위임하고 간결한 요약만 돌려받습니다. 메인 대화 컨텍스트 폭발과 비용을 줄일 때 유용합니다. 단순 1~2개 필드 수정은 patch_presets를 직접 쓰고, 여러 캐릭터/수십 프리셋의 전수 조회·감사·반복 치환일 때 굵직한 단위로 위임하세요. (보조 에이전트는 이미지 생성 예약 불가)`,
+        description: `사용자가 지정한 경량 보조 모델(${subProfile.name} · ${subProfile.model})에게 대량 조회·검수(readOnly: true) 또는 다수 캐릭터의 창작적 문구·프롬프트 재작성을 독립 컨텍스트로 위임하고 간결한 요약만 돌려받습니다. ★주의: 크기 동기화·복장 복제·키 정리(clone_presets_from_character), 다중 캐릭터 프리셋 삭제(delete_presets), 1:1 레퍼런스 등록(manage_references pairs), 일괄 태그 치환(patch_presets bulk)처럼 배치 툴 1회로 끝나는 작업은 절대 위임하지 말고 직접 실행하세요! (보조 에이전트는 이미지 생성 예약 불가)`,
         parameters: inlineToolSchema(delegateSubagentSchema.extend({ folderId: mcpFolderId.optional() })),
       });
     }
@@ -470,12 +444,15 @@ export async function executeAgentTool(
         };
       }
       case 'delete_presets': {
-        const parsed = z.object({ projectId: z.string().min(1), all: z.boolean().optional(), presetIds: z.array(z.string().min(1)).min(1).max(1000).optional() }).strict().parse(args);
-        const res = studio.deletePresets(parsed.projectId, { all: parsed.all, presetIds: parsed.presetIds });
-        const latest = studio.project(parsed.projectId);
-        const fp = designSourceFingerprint(latest);
-        turnCtx?.agentMutatedFingerprints.set(latest.id, fp);
-        return { ok: true, body: { ...res, sourceRevision: latest.revision, sourceFingerprint: fp } };
+        const res = studio.deletePresetsBatch(args);
+        if ('results' in res && Array.isArray(res.results)) {
+          for (const row of res.results) {
+            turnCtx?.agentMutatedFingerprints.set(row.projectId, row.sourceFingerprint);
+          }
+        } else if ('projectId' in res && 'sourceFingerprint' in res) {
+          turnCtx?.agentMutatedFingerprints.set(res.projectId, res.sourceFingerprint);
+        }
+        return { ok: true, body: res };
       }
       case 'rename_presets': {
         const res = studio.renamePresets(args);
@@ -575,6 +552,20 @@ export async function executeAgentTool(
       }
       case 'clone_presets_from_character': {
         const res = studio.clonePresetsFromCharacter(args);
+        if ('batch' in res) {
+          for (const row of res.results) {
+            turnCtx?.agentMutatedFingerprints.set(row.projectId, row.sourceFingerprint);
+          }
+          return {
+            ok: true,
+            body: {
+              ok: true,
+              mode: res.mode,
+              targetCount: res.targetCount,
+              results: res.results,
+            },
+          };
+        }
         const savedFp = designSourceFingerprint(res.project);
         turnCtx?.agentMutatedFingerprints.set(res.project.id, savedFp);
         return {
@@ -587,6 +578,7 @@ export async function executeAgentTool(
             updated: res.updated,
             added: res.added,
             skipped: res.skipped,
+            pruned: res.pruned,
             totalPresets: res.totalPresets,
             revision: res.project.revision,
             sourceRevision: res.project.revision,
@@ -647,6 +639,14 @@ export async function executeAgentTool(
         return { ok: true, body: { paused: studio.store.paused, jobs: studio.store.list<Job>('jobs').slice(-30).map(j => ({ id: j.id, projectName: j.projectName, presetLabel: j.presetLabel, status: j.status, error: j.error })) } };
       case 'update_style_prompts':
         return { ok: true, body: studio.updateStylePromptsByAgent(args) };
+      case 'manage_queue': {
+        if (!allowQueueGeneration) throw new StudioError('사용자가 자동 생성 제어를 허용하지 않았습니다.', 403);
+        const parsed = manageQueueSchema.parse(args);
+        if (parsed.action === 'pause') return { ok: true, body: studio.pause() };
+        if (parsed.action === 'resume') return { ok: true, body: studio.resume() };
+        const { action: _action, ...batchArgs } = parsed;
+        return { ok: true, body: studio.enqueueAgent(batchSchema.parse(batchArgs)) };
+      }
       case 'queue_generation':
         if (!allowQueueGeneration) throw new StudioError('사용자가 자동 생성 예약을 허용하지 않았습니다.', 403);
         return { ok: true, body: studio.enqueueAgent(batchSchema.parse(args)) };
