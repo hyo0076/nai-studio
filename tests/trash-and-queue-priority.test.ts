@@ -17,7 +17,7 @@ async function samplePng(r: number, g: number, b: number) {
 
 test('Deleting a character sends it to Trash, protects its assets from storage cleanup, and restores presets/images/snapshots cleanly', async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'nai-trash-test-'));
-  const store = new Store(dir);
+  const store = new Store(dir, Buffer.alloc(32, 44));
   const studio = new Studio(store);
   const app = createApp(studio, { automationToken: 'test-token' });
   const server = app.listen(0, '127.0.0.1');
@@ -104,7 +104,7 @@ test('Deleting a character sends it to Trash, protects its assets from storage c
 
 test('Queue prioritization promotes single image or whole character to #1 in tick() order and activeOnly clear preserves finished jobs', async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'nai-queue-prio-test-'));
-  const store = new Store(dir);
+  const store = new Store(dir, Buffer.alloc(32, 45));
   const png = await samplePng(90, 140, 210);
   const generatedOrder: string[] = [];
   const studio = new Studio(store, {
