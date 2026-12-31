@@ -1,5 +1,6 @@
 import type { Project, Settings } from '../shared/types.js';
 import { composePrompt, Studio } from './studio.js';
+import { findStyleNegativeConflicts } from './prompt-policy.js';
 import { previewCompiledPromptsSchema } from './validation.js';
 
 export interface CompiledPromptWarning {
@@ -8,6 +9,9 @@ export interface CompiledPromptWarning {
     | 'COWBOY_FOOTWEAR_LEAK'
     | 'NUDE_CLOTHING_CONFLICT'
     | 'POS_NEG_CONFLICT'
+    | 'STYLE_NEGATIVE_CONFLICT'
+    | 'NEGATIVE_OVER_500'
+    | 'POSITIVE_DENIAL_PHRASE'
     | 'DUPLICATE_TAGS'
     | 'TOKEN_BUDGET_HIGH'
     | 'MISSING_PROMPT'
@@ -16,6 +20,8 @@ export interface CompiledPromptWarning {
   severity: 'warn' | 'info';
   message: string;
 }
+
+const POSITIVE_DENIAL_RE = /\b(?:no|without|not wearing|never|don't|do not)\s+(?:glasses|hat|shoes|footwear|clothes|clothing|shirt|pants|jeans|skirt|jacket|hoodie|bra|panties|underwear|background|people|weapon|eyes|light|lighting|hands|legs|feet|upper body|full body)\b/gi;
 
 const UPPER_FRAMING_RE = /\b(?:upper body|portrait|close-?up|bust|headshot|face focus|shoulders up|chest up)\b/i;
 const FULL_BODY_RE = /\b(?:full body|wide shot|very wide shot|cowboy shot)\b/i;
@@ -168,13 +174,43 @@ export function previewCompiledPrompts(studio: Studio, rawArgs: unknown) {
     }
 
     // 4. Positive vs Negative contradiction
-    const bareNegSet = new Set(splitBareTags([detached ? '' : project.negativeTags, preset.negativePrompt].filter(Boolean).join(', ')));
+    const customNegRaw = [detached ? '' : project.negativeTags, preset.negativePrompt].filter(Boolean).join(', ');
+    const bareNegSet = new Set(splitBareTags(customNegRaw));
     const bothPosNeg = [...seenPos].filter(t => bareNegSet.has(t));
     if (bothPosNeg.length > 0) {
       warnings.push({
         code: 'POS_NEG_CONFLICT',
         severity: 'warn',
         message: `긍정·부정(UC) 프롬프트에 동시에 들어간 태그가 있습니다: ${bothPosNeg.slice(0, 6).join(', ')}`,
+      });
+    }
+
+    // 4a. Active Style vs Character/Preset Negative contradiction (e.g. pixel art in style + pixel art/pixelated in negative)
+    const styleNegConflicts = findStyleNegativeConflicts(settings, customNegRaw);
+    if (styleNegConflicts.length > 0) {
+      warnings.push({
+        code: 'STYLE_NEGATIVE_CONFLICT',
+        severity: 'warn',
+        message: `활성 화풍·퀄리티 프롬프트(stylePrompt/qualityPrompt/suffixPrompt)와 충돌하는 태그(${styleNegConflicts.slice(0, 6).join(', ')})가 캐릭터/프리셋 네거티브에 포함되어 화풍을 상쇄할 수 있습니다. 네거티브에서 해당 스타일 태그를 제거하세요.`,
+      });
+    }
+
+    // 4b. Negative prompt bloat (>500 chars on character+preset negatives breaks NAI probability manifold)
+    if (customNegRaw.length > 500) {
+      warnings.push({
+        code: 'NEGATIVE_OVER_500',
+        severity: 'warn',
+        message: `캐릭터+프리셋 네거티브 길이(${customNegRaw.length}자)가 500자를 초과했습니다. 네거티브에 금지어를 잔뜩 쌓으면 NAI 확률 분포가 망가져 기괴한 해부학·구도 오류가 발생합니다. 네거티브는 500자 이내(편향 억제용 최소 태그만)로 줄이고, 먼저 포지티브에서 충돌 묘사를 지워 정리하세요.`,
+      });
+    }
+
+    // 4c. Positive denial phrasing ("no X", "without X", "not wearing X") disrupts NAI diffusion probability
+    const denialHits = extractMatches(char1FullSource, POSITIVE_DENIAL_RE);
+    if (denialHits.length > 0) {
+      warnings.push({
+        code: 'POSITIVE_DENIAL_PHRASE',
+        severity: 'warn',
+        message: `포지티브/자연어에 부정 표현(${denialHits.slice(0, 4).join(', ')})이 포함되어 있습니다. NAI에서 포지티브에 부정어를 적으면 확률 경로가 깨져 그림이 망가질 수 있으니, 나오면 안 되는 요소는 포지티브에서 언급 자체를 삭제하세요.`,
       });
     }
 
@@ -261,10 +297,20 @@ export function previewCompiledPrompts(studio: Studio, rawArgs: unknown) {
     runningBytes += entryBytes;
   }
 
+  const resolvedStyle = studio.resolveProjectStyle(project);
   return {
     projectId: project.id,
     projectName: project.name,
     model: settings.model,
+    activeStylePrompts: {
+      readOnly: !settings.allowAiStyleEdit,
+      ...(resolvedStyle ? { presetId: resolvedStyle.id, presetName: resolvedStyle.name } : {}),
+      stylePrompt: settings.stylePrompt,
+      qualityPrompt: settings.qualityPrompt,
+      suffixPrompt: settings.suffixPrompt,
+      negativePrompt: settings.negativePrompt,
+      addQualityTags: settings.addQualityTags,
+    },
     tokenBudget: budget,
     studioHasExactTokenizer: false,
     onlyWarnings,

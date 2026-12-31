@@ -470,11 +470,19 @@ export async function runAutomation(studio:Studio,tool:string,args:unknown,llmAg
     case 'delete_presets':return studio.deletePresetsBatch(args);
     case 'set_preset_seed':{const spec=z.object({projectId:name,presetKey:z.string().min(1),seed:z.number().nullable().optional()}).strict().parse(args);const preset=studio.setPresetSeed(args);const latest=studio.project(spec.projectId);return {preset,sourceRevision:latest.revision,sourceFingerprint:designSourceFingerprint(latest)};}
     case 'update_style_prompts':return studio.updateStylePromptsByAgent(args);
-    case 'list_modules':z.object({}).strict().parse(args);return {modules:studio.listEnabledModules(),note:'현재 ON(활성) 상태인 모듈 목록입니다. 필요한 모듈의 본문은 read_module(moduleId)로 읽어 참고하세요. OFF 모듈은 숨겨져 있으며 읽을 수 없습니다.'};
+    case 'list_modules':{
+      z.object({}).strict().parse(args);
+      const disabledModules=studio.listDisabledModules();
+      return {
+        modules:studio.listEnabledModules(),
+        ...(disabledModules.length?{disabledModules}:{}),
+        note:'modules는 현재 ON(활성) 상태인 모듈 목록(read_module로 본문 열람 가능)입니다. disabledModules는 현재 OFF(비활성) 상태인 모듈의 이름·설명 메타데이터만 제공하며 본문은 읽을 수 없습니다. 현재 작업이나 문제 해결(NSFW·의복 역학, 수인/퍼리, 프리셋 묶음, 오프라인 태그 사전 등)에 도움이 되는 모듈이 OFF라면 사용자에게 상단 [모듈]에서 켜(ON) 두면 더 많은 정보를 참고할 수 있다고 안내하세요.',
+      };
+    }
     case 'read_module':return studio.readEnabledModule(args);
     case 'add_preset_pack':return studio.addPresetPack(args);
     case 'lookup_prompt_tags':return lookupPromptTags(tagLookupSchema.parse(args), fetch, studio.tagLookupOptions());
-    case 'get_generation_settings':z.object({}).strict().parse(args);return {settings:studio.store.settings,emotions:EMOTIONS.map(([key,label])=>({key,label})),note:studio.store.settings.allowAiStyleEdit?'사용자가 AI 화풍·퀄리티 수정을 허용했습니다. 사용자가 그림체·화풍·퀄리티 작성을 요청하면 update_style_prompts 도구로 공통 화풍·퀄리티를 변경할 수 있습니다.':'사용자 전용 설정입니다. AI 화풍 수정이 잠겨 있으므로 변경하거나 캐릭터 태그에 화풍을 덮어쓰면 안 됩니다.'};
+    case 'get_generation_settings':z.object({}).strict().parse(args);return {settings:studio.store.settings,emotions:EMOTIONS.map(([key,label])=>({key,label})),note:studio.store.settings.allowAiStyleEdit?'사용자가 AI 화풍·퀄리티 수정을 허용했습니다. 사용자가 그림체·화풍·퀄리티 작성을 요청하면 update_style_prompts 도구로 공통 화풍·퀄리티를 변경할 수 있습니다. 네거티브 작성 전 활성 화풍 요소를 확인해 충돌 태그를 넣지 마세요.':'사용자 전용 설정입니다(화풍 수정 잠금 · 읽기 전용). stylePrompt·qualityPrompt·suffixPrompt·negativePrompt를 수정하거나 캐릭터 태그에 화풍을 덮어쓸 수는 없지만, 반드시 내용을 읽고 확인하여 활성 화풍 요소(예: pixel art, sketch, monochrome, watercolor 등)를 캐릭터/프리셋 네거티브에 잘못 넣지 않도록 하세요.'};
     case 'queue_generation':return studio.enqueueAgent(batchSchema.parse(args));
     case 'get_queue_status':z.object({}).strict().parse(args);return {paused:studio.store.paused,activeAccountId:studio.store.meta('activeAccountId'),jobs:studio.store.list<Job>('jobs').map(j=>({id:j.id,batchId:j.batchId,projectId:j.projectId,presetId:j.presetId,projectName:j.projectName,presetLabel:j.presetLabel,status:j.status,error:j.error,assetId:j.assetId})),accounts:studio.store.accounts().map(a=>({id:a.id,name:a.name,status:a.status,quota:a.quota}))};
     case 'pause_generation':z.object({}).strict().parse(args);return studio.pause();

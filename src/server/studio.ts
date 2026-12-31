@@ -262,6 +262,11 @@ export class Studio {
       .filter(mod => mod.enabled && mod.id !== BUILTIN_WORKFLOW_MODULE_ID && mod.content.trim())
       .map(mod => ({ id: mod.id, name: mod.name, description: mod.description }));
   }
+  listDisabledModules() {
+    return this.store.list<GuideModule>('modules')
+      .filter(mod => !mod.enabled && mod.id !== BUILTIN_WORKFLOW_MODULE_ID && mod.content.trim())
+      .map(mod => ({ id: mod.id, name: mod.name, description: mod.description, builtin: Boolean(mod.builtin) }));
+  }
   readEnabledModule(input: { moduleId: string }): { id: string; name: string; description: string; content: string };
   readEnabledModule(input: { moduleIds: string[] } | { allEnabled: true }): { modules: Array<{ id: string; name: string; description: string; content: string }>; count: number };
   readEnabledModule(input: unknown): { id: string; name: string; description: string; content: string } | { modules: Array<{ id: string; name: string; description: string; content: string }>; count: number };
@@ -271,7 +276,13 @@ export class Studio {
     const resolveOne = (rawKey: string) => {
       const key = rawKey.trim();
       const mod = all.find(m => m.id === key) ?? all.find(m => m.name.trim().toLowerCase() === key.toLowerCase());
-      if (!mod || !mod.enabled) {
+      if (mod && !mod.enabled) {
+        throw new StudioError(
+          `비활성화(OFF)된 모듈입니다(${mod.name} / ${mod.id}). 사용자가 켠(ON) 모듈만 읽을 수 있습니다. 현재 작업에 도움이 되는 모듈이라면 사용자에게 상단 [모듈]에서 "${mod.name}"을 켜(ON) 두면 더 많은 정보를 참고할 수 있다고 안내하세요.`,
+          403,
+        );
+      }
+      if (!mod) {
         throw new StudioError(`비활성화(OFF)되었거나 존재하지 않는 모듈입니다(${key}). 사용자가 켠(ON) 모듈만 읽을 수 있습니다.`, 403);
       }
       return { id: mod.id, name: mod.name, description: mod.description, content: mod.content };
@@ -338,19 +349,30 @@ export class Studio {
         })
       : p.references;
 
+    const resolvedStyle = this.resolveProjectStyle(p);
+    const activeStylePrompts = {
+      readOnly: !settings.allowAiStyleEdit,
+      ...(resolvedStyle ? { presetId: resolvedStyle.id, presetName: resolvedStyle.name } : {}),
+      stylePrompt: settings.stylePrompt,
+      qualityPrompt: settings.qualityPrompt,
+      suffixPrompt: settings.suffixPrompt,
+      negativePrompt: settings.negativePrompt,
+      addQualityTags: settings.addQualityTags,
+    };
+
     let briefExtras: Record<string, unknown> = {};
     if (options.includeBrief) {
-      const st = this.resolveProjectStyle(p);
       const brief = buildDesignBrief(
         p,
         settings,
         this.store.list<GuideModule>('modules'),
-        st ? { id: st.id, name: st.name } : null,
+        resolvedStyle ? { id: resolvedStyle.id, name: resolvedStyle.name } : null,
         this.folderSiblings(p),
         { assetIds, unseenAssetIds: unseenIds },
       );
       briefExtras = {
         appliedStylePreset: brief.appliedStylePreset,
+        activeStylePrompts: brief.activeStylePrompts,
         background: settings.background,
         width: settings.width,
         height: settings.height,
@@ -359,6 +381,7 @@ export class Studio {
         folderPoseGuardMode: resolveFolderPoseGuardMode(settings),
         ...(brief.siblingPresetPoses ? { siblingPresetPoses: brief.siblingPresetPoses } : {}),
         availableModules: brief.availableModules,
+        ...(brief.disabledModules.length ? { disabledModules: brief.disabledModules } : {}),
       };
     }
 
@@ -372,6 +395,7 @@ export class Studio {
       sourceFingerprint: fp,
       targetModel: settings.model,
       promptContextFingerprint: promptContextFingerprint(settings),
+      ...(options.fields !== 'identity_only' && !options.includeBrief ? { activeStylePrompts } : {}),
       presetCount: p.presets.length,
       presetStatusSummary,
       ...(options.includeSheet ? { sheet: p.sheet } : {}),
@@ -543,12 +567,14 @@ export class Studio {
         guidance: s.guidance,
         allowAnlas: s.allowAnlas,
         allowAiStyleEdit: s.allowAiStyleEdit,
+        styleReadOnly: !s.allowAiStyleEdit,
         allowAiCharacterPosition: Boolean(s.allowAiCharacterPosition),
         folderPoseGuardMode: resolveFolderPoseGuardMode(s),
         stylePrompt: s.stylePrompt,
         qualityPrompt: s.qualityPrompt,
         suffixPrompt: s.suffixPrompt,
         negativePrompt: s.negativePrompt,
+        addQualityTags: s.addQualityTags,
       };
     }
 
@@ -568,12 +594,23 @@ export class Studio {
       };
     }
 
+    let includedModulesSection = false;
     if (parsed.moduleIds?.length) {
       out.modules = (this.readEnabledModule({ moduleIds: parsed.moduleIds }) as { modules: unknown[] }).modules;
+      includedModulesSection = true;
     } else if (parsed.includeModules === 'enabled_full') {
       out.modules = (this.readEnabledModule({ allEnabled: true }) as { modules: unknown[] }).modules;
+      includedModulesSection = true;
     } else if (parsed.includeModules === 'list' || !explicitAny) {
       out.modules = this.listEnabledModules();
+      includedModulesSection = true;
+    }
+    if (includedModulesSection) {
+      const disabledModules = this.listDisabledModules();
+      if (disabledModules.length > 0) {
+        out.disabledModules = disabledModules;
+        out.disabledModulesNote = '현재 OFF(비활성) 상태인 모듈 메타데이터(본문 비공개)입니다. 현재 작업이나 문제 해결(NSFW·의복 역학, 수인/퍼리, 프리셋 묶음, 오프라인 태그 사전 등)에 도움이 되는 모듈이 OFF라면 사용자에게 상단 [모듈]에서 켜(ON) 두면 더 많은 정보를 참고할 수 있다고 안내하세요.';
+      }
     }
 
     const wantCharactersList = parsed.includeCharacters

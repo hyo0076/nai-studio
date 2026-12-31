@@ -17,6 +17,45 @@ export interface ReleaseEntry {
 
 export const RELEASE_CHANGELOG: ReleaseEntry[] = [
   {
+    version: '0.3.19',
+    date: '2027-01-01',
+    headline: '보조 AI 모델 파업·거절 자동 복구 · 읽기 전용 화풍 참조 & 픽셀아트 등 화풍-네거티브 충돌 감지기 · 꺼진(OFF) 추천 모듈 알림 · 의복 역학 가이드 & 긴급 점검 체크리스트 모듈 추가',
+    items: [
+      {
+        title: '화풍 수정 잠금 상태에서도 읽기 전용 화풍 참조(activeStylePrompts) & 화풍-네거티브 충돌 감지기(STYLE_NEGATIVE_CONFLICT)',
+        summary: '화풍 수정이 잠겨(allowAiStyleEdit: false) 있을 때도 AI가 현재 캐릭터/폴더/전역에 적용된 stylePrompt·qualityPrompt·suffixPrompt·전역 negativePrompt를 읽기 전용으로 항상 확인할 수 있게 개선했어요. 픽셀 아트·스케치·흑백·수채화·3D·치비 같은 활성 화풍 태그(또는 유사 태그)를 AI가 습관적으로 캐릭터/프리셋 네거티브에 넣어 화풍을 상쇄해 버리는 사고를 apply_character_plan(promptReview)과 preview_compiled_prompts(STYLE_NEGATIVE_CONFLICT)에서 즉시 감지해 경고해요.',
+        howToUse: '별도 설정 없이 화풍 수정이 잠겨 있어도 AI가 자동으로 활성 화풍을 읽어 네거티브 충돌을 피하며, 프리셋 저장·사전 점검 시 화풍 충돌 태그가 있으면 바로 경고를 띄워 수정해요.',
+        whereToFind: '내장 [AI 에이전트] 컨텍스트 · read_character · get_design_brief · inspect_studio · preview_compiled_prompts · apply_character_plan',
+        aiSupport: '캐릭터별/폴더별 개별 화풍 프리셋까지 자동 반영되며, 수정 잠금(update_style_prompts 403 차단)은 그대로 엄격하게 유지돼요.',
+        manualControl: '기존처럼 [설정 → 화풍·퀄리티]의 허용 스위치를 끄면 AI는 화풍을 절대 변경할 수 없고 오직 읽기 전용으로만 참고해요.',
+      },
+      {
+        title: '꺼진(OFF) 추천 모듈 메타데이터 알림 (본문 비공개 유지 + 필요 시 사용자 ON 권장)',
+        summary: 'AI가 NSFW·의복 역학·수인/퍼리(E621)·프리셋 묶음 카탈로그·오프라인 태그 사전 같은 영역에서 작업하거나 문제를 해결할 때 관련 모듈이 OFF 상태여도 존재를 몰라 헤매던 문제를 해결했어요. 이제 꺼진 모듈은 본문을 절대 노출하지 않고 이름·설명 메타데이터(disabledModules)만 AI에게 알려 주어, 현재 작업에 도움이 되는 모듈이 꺼져 있다면 사용자에게 상단 [모듈]에서 켜 두라고 먼저 안내해요.',
+        howToUse: 'NSFW나 수인 캐릭터 등을 작업할 때 관련 모듈이 OFF 상태라면 AI가 "상단 [모듈]에서 해당 모듈을 켜 두면 더 정확한 가이드/사전을 참고할 수 있다"고 먼저 알려 줘요.',
+        whereToFind: '상단 [모듈] · 내장 [AI 에이전트] 컨텍스트 · list_modules · inspect_studio · get_design_brief · read_character(includeBrief: true)',
+        aiSupport: 'OFF 모듈 본문은 read_module(403 차단)과 모든 조회 응답에서 여전히 100% 비공개로 보호돼요.',
+        manualControl: '안내를 보고 필요할 때만 상단 [모듈]에서 원하는 모듈 스위치를 ON/OFF할 수 있어요.',
+      },
+      {
+        title: '내장 AI 보조 모델(Sub-Agent) 파업·검열 거절 자동 복구 (토큰 낭비 방지)',
+        summary: '메인 모델이 보조 모델(delegate_subagent)에게 작업을 위임했을 때 보조 모델이 안전 필터(SAFETY/PROHIBITED_CONTENT)나 소프트 거절·0툴 빈 응답으로 파업해 전체 대화가 그대로 멈춰 버리던 문제를 해결했어요. 이제 보조 모델이 파업하면 구조화된 사유를 메인 모델에 전달해 최대 1회 재지시하거나 메인 모델이 직접 배치 도구로 완수하도록 자동 복구하며, 재시도 한도(1회)를 넘긴 3차 위임은 보조 API 호출 0토큰으로 즉시 차단해 불필요한 비용 낭비를 막아요.',
+        howToUse: '[설정 → 내장 AI API]에서 보조 모델을 켜둔 채 대화하면, 보조 모델이 중간에 파업하더라도 대화가 끊기지 않고 메인 모델이 이어서 끝까지 처리해요.',
+        whereToFind: '내장 [AI 에이전트] (자유 대화 · 단일/폴더 일괄 설계 · delegate_subagent)',
+        aiSupport: '보조 모델 파업 직후 메인 모델이 수동적으로 멈추려는 경우에도 시스템이 1회 자동 이어가기 신호를 보내 캐시된 컨텍스트를 살린 채 완수해요.',
+        manualControl: '기존 응답 되돌리기(Undo)와 롤백 스냅샷 구조는 100% 그대로 유지돼요.',
+      },
+      {
+        title: '신규 기본 모듈 [주인님이 열받았을 때 체크리스트] 추가 · 의복 물리 역학 가이드 보강 · 500자 네거티브/포지티브 부정어 감지기',
+        summary: '출력 결과가 붕괴되거나 사용자가 화를 낼 때 AI가 최우선으로 열어 모든 ON/OFF 모듈·툴·활성 화풍·프롬프트를 강제 점검하는 기본 모듈 [주인님이 열받았을 때 체크리스트]를 추가했어요(기본 ON). NAI 확산 확률을 망가뜨리는 과도한 네거티브(500자 초과)와 포지티브 부정 표현(no X/without X)을 경고하는 감지기를 preview_compiled_prompts에 추가했고, 고급 NSFW 연출 가이드 모듈에는 청바지 내리기·닫힌 상의 올리기·앞열림 상의 열기·파인 옷 내리기·셔츠 겨드랑이 팔 빼기/소매 걷기 등 의복 물리 역학 원칙을 단부르 사전 검증 태그 기준으로 대폭 보강했어요.',
+        howToUse: '업데이트 후 앱을 재시작하면 직접 수정하지 않은 기본 모듈이 자동으로 최신 버전(v7)으로 반영돼요. 출력이 꼬일 때 "체크리스트 확인하고 원인부터 찾아"라고 지시하면 더욱 정확하게 진단해요.',
+        whereToFind: '상단 [모듈] → [주인님이 열받았을 때 체크리스트] · [고급 NAI 프롬프트 연출 가이드 (NSFW·역동 연출)] · preview_compiled_prompts',
+        aiSupport: '사용자가 직접 커스텀 수정한 기본 모듈(userEdited: true)은 덮어쓰지 않고 보존해요.',
+        manualControl: '모듈 창에서 언제든 내용을 직접 수정하거나 [기본값 복원] 및 ON/OFF 전환을 할 수 있어요.',
+      },
+    ],
+  },
+  {
     version: '0.3.18',
     date: '2026-12-31',
     headline: '대형 DB 버튼 클릭 멈춤(2.5초→즉각 반응) 전면 해결 · 전 구간 1줄 고정 바 & 스크롤 고정(Sticky) 선택 바 · AI 배치 조회/수정(inspect_studio·300태그 오프라인 사전·툴 다이어트) 대폭 강화',

@@ -57,7 +57,7 @@ export function buildCompactBriefForAgent(studio: Studio, project: Project) {
   return {
     systemPrompt: prependTopSystemPrompt(
       studio,
-      `${brief.instructions}\n\n[Model Prompt Rules (${brief.targetModel})]\n- Mode: ${brief.promptPolicy.mode}\n- Tag rules: ${brief.promptPolicy.tagRules.join(' ')}\n- Natural language: ${JSON.stringify(brief.promptPolicy.naturalLanguage)}\n- Eyes: ${brief.promptPolicy.eyes.join(' ')}\n\nYou are running inside Nyoru Studio's fast built-in agent. The target character's complete brief is ALREADY provided in the user message — do NOT waste turns calling list_characters/get_design_brief unless the user asks about a different character. Call read_module only when requested or relevant, lookup_prompt_tags only for uncertain tags. OUTPUT TOKEN EFFICIENCY (CRITICAL): (1) Use patch_presets instead of apply_character_plan whenever editing existing presets (addTags/removeTags/replaceTags or updating specific fields without re-outputting unchanged naturalLanguage/negativePrompt). (2) Put shared negative exclusions ONCE in top-level negativeTags and shared framing/size/background in presetDefaults — NEVER repeat identical negativePrompt across presets. (3) Non-NAI prose (design descriptions/personality & presets[].interpretation) is optional — omit or keep ultra-brief to save output tokens; keep V5 naturalLanguage concise (1-2 sentences). (4) If creating/updating 30+ presets, split into sequential batches of 20-25 presets per apply_character_plan call (Batch 2+: omit design). (5) Keep final Korean summary under 5-10 lines (never reprint a giant table of every preset).`,
+      `${brief.instructions}\n\n[Model Prompt Rules (${brief.targetModel})]\n- Mode: ${brief.promptPolicy.mode}\n- Tag rules: ${brief.promptPolicy.tagRules.join(' ')}\n- Natural language: ${JSON.stringify(brief.promptPolicy.naturalLanguage)}\n- Eyes: ${brief.promptPolicy.eyes.join(' ')}\n\nYou are running inside Nyoru Studio's fast built-in agent. The target character's complete brief is ALREADY provided in the user message — do NOT waste turns calling list_characters/get_design_brief unless the user asks about a different character. Call read_module only when requested or relevant, lookup_prompt_tags only for uncertain tags. OUTPUT TOKEN EFFICIENCY (CRITICAL): (1) Use patch_presets instead of apply_character_plan whenever editing existing presets (addTags/removeTags/replaceTags or updating specific fields without re-outputting unchanged naturalLanguage/negativePrompt). (2) Put shared negative exclusions ONCE in top-level negativeTags and shared framing/size/background in presetDefaults — NEVER repeat identical negativePrompt across presets. (3) Non-NAI prose (design descriptions/personality & presets[].interpretation) is optional — omit or keep ultra-brief to save output tokens; keep V5 naturalLanguage concise (1-2 sentences). (4) If creating/updating 30+ presets, split into sequential batches of 20-25 presets per apply_character_plan call (Batch 2+: omit design). (5) If delegate_subagent returns subagentBlocked/refusal/abnormal finish, DO NOT halt the run: either narrow/clarify the delegated task in neutral technical terms and retry delegate_subagent at most ONCE, or finish directly yourself using studio tools (and stop delegating if retryExhausted is true). (6) Keep final Korean summary under 5-10 lines (never reprint a giant table of every preset).`,
     ),
     compactBrief: {
       projectId: brief.projectId,
@@ -68,6 +68,7 @@ export function buildCompactBriefForAgent(studio: Studio, project: Project) {
       targetModel: brief.targetModel,
       promptContextFingerprint: brief.promptContextFingerprint,
       appliedStylePreset: brief.appliedStylePreset,
+      activeStylePrompts: brief.activeStylePrompts,
       settingsSummary: {
         model: settings.model,
         width: settings.width,
@@ -76,6 +77,11 @@ export function buildCompactBriefForAgent(studio: Studio, project: Project) {
         ...(settings.background === 'custom' ? { backgroundPrompt: settings.backgroundPrompt ?? '' } : {}),
         allowAnlas: settings.allowAnlas,
         allowAiStyleEdit: settings.allowAiStyleEdit,
+        stylePrompt: settings.stylePrompt,
+        qualityPrompt: settings.qualityPrompt,
+        suffixPrompt: settings.suffixPrompt,
+        negativePrompt: settings.negativePrompt,
+        addQualityTags: settings.addQualityTags,
         allowAiCharacterPosition: Boolean(settings.allowAiCharacterPosition),
         preventDuplicateFolderPresetPoses: resolveFolderPoseGuardMode(settings) !== 'off',
         folderPoseGuardMode: resolveFolderPoseGuardMode(settings),
@@ -90,6 +96,7 @@ export function buildCompactBriefForAgent(studio: Studio, project: Project) {
       presetStatusSummary,
       requiredPresets: brief.requiredPresets,
       availableModules: brief.availableModules,
+      ...(brief.disabledModules.length ? { disabledModules: brief.disabledModules } : {}),
     },
   };
 }
@@ -122,6 +129,7 @@ IMPORTANT TOKEN EFFICIENCY & TIMEOUT PREVENTION:
 - SUB-AGENT DELEGATION (when delegate_subagent is available):
   - NEVER delegate tasks solvable in 1 direct batch tool call! (Size sync / outfit clone / key pruning -> clone_presets_from_character; multi-character key deletion -> delete_presets(projectIds, presetKeys); 1:1 reference mapping -> manage_references(pairs); bulk tag replace -> patch_presets(bulk)).
   - Use delegate_subagent ONLY for genuinely large multi-character read-only audits (readOnly: true) or heavy bespoke creative rewrites across 3+ characters, delegating ONE coarse subtask per character.
+  - SUB-AGENT STRIKE / REFUSAL RECOVERY: If delegate_subagent fails with subagentBlocked, refusal, or abnormal finish, NEVER stop the whole run and waste cached context! First either narrow/re-scope the delegated task with concise neutral technical instructions and re-delegate AT MOST ONCE (maxSubagentRetries: 1), OR take over directly as the main model using studio batch tools (patch_presets / apply_character_plan / clone_presets_from_character). Once retryExhausted is true, do NOT call delegate_subagent again — finish directly.
 - When designing multiple characters, process ONE character at a time (read_character(includeBrief: true) -> apply_character_plan) — NEVER load full 150-preset dumps for many characters at once!
 - LARGE PRESET BATCHING (CRITICAL): NEVER generate more than ~25 presets in a single apply_character_plan call! Trying to output 50–250 presets in one tool call causes upstream API/OpenRouter timeouts (~8 min limit). Whenever creating or updating 30+ presets, ALWAYS split them into sequential batches of 20–25 presets per apply_character_plan call:
   1) Batch 1: save character design + first 20–25 presets (using presetDefaults & slim optional prose).
@@ -137,16 +145,49 @@ IMPORTANT TOKEN EFFICIENCY & TIMEOUT PREVENTION:
 export function buildDynamicChatContextNote(studio: Studio, context: { folderId?: string | null; projectId?: string }): string {
   const settings = studio.store.settings;
   const enabledModules = studio.listEnabledModules();
+  const disabledModules = studio.listDisabledModules();
   const allFolders = studio.listFolders();
   const allProjects = studio.store.list<Project>('projects');
   const activeFolder = context.folderId ? allFolders.find(f => f.id === context.folderId) : null;
+  let activeProject: Project | null = null;
   let activeProjectSummary = '없음';
   if (context.projectId) {
     try {
       const p = studio.project(context.projectId);
+      activeProject = p;
       activeProjectSummary = `${p.name} (projectId: ${p.id}, folderId: ${p.folderId ?? 'unfiled'}, presets: ${p.presets.length})`;
     } catch { /* ignore */ }
   }
+  const activeStyleInfo = (() => {
+    if (activeProject) {
+      const resolved = studio.resolveProjectSettings(activeProject);
+      const preset = studio.resolveProjectStyle(activeProject);
+      return {
+        label: preset ? `캐릭터 화풍: ${preset.name}` : '전역 화풍',
+        stylePrompt: resolved.stylePrompt,
+        qualityPrompt: resolved.qualityPrompt,
+        suffixPrompt: resolved.suffixPrompt,
+        negativePrompt: resolved.negativePrompt,
+      };
+    }
+    const folderStyle = activeFolder?.stylePresetId ? studio.store.get<StylePreset>('styles', activeFolder.stylePresetId) : null;
+    if (folderStyle) {
+      return {
+        label: `폴더 화풍: ${folderStyle.name}`,
+        stylePrompt: folderStyle.stylePrompt,
+        qualityPrompt: folderStyle.qualityPrompt,
+        suffixPrompt: folderStyle.suffixPrompt,
+        negativePrompt: folderStyle.negativePrompt,
+      };
+    }
+    return {
+      label: '전역 화풍',
+      stylePrompt: settings.stylePrompt,
+      qualityPrompt: settings.qualityPrompt,
+      suffixPrompt: settings.suffixPrompt,
+      negativePrompt: settings.negativePrompt,
+    };
+  })();
   const openFolderId = context.folderId ?? null;
   const openFolderProjects = allProjects.filter(p => (p.folderId ?? null) === openFolderId);
   const maxListedChars = 80;
@@ -166,17 +207,24 @@ export function buildDynamicChatContextNote(studio: Studio, context: { folderId?
       + (allFolders.length > 40 ? ` | ...(+${allFolders.length - 40} more)` : '')
       + (unfiledCount > 0 ? ` | 미분류(${unfiledCount}, id:unfiled)` : '')
     : (unfiledCount > 0 ? `미분류(${unfiledCount}, id:unfiled)` : '없음');
+  const clipStyle = (v: string) => {
+    const trimmed = v.trim();
+    if (!trimmed) return '(없음)';
+    return trimmed.length > 260 ? `${trimmed.slice(0, 260)}...` : trimmed;
+  };
   return `[Current Studio Context]
 - Model: ${settings.model} (${settings.model.startsWith('v5') ? 'V5: tags + separate naturalLanguage' : 'V4.5: tags-only'})
 - Background mode: ${settings.background}${settings.background === 'custom' ? ` (${settings.backgroundPrompt ?? ''})` : ''}
 - Recommended size: ${settings.width}x${settings.height} · Allow Anlas: ${settings.allowAnlas}
-- AI Style Edit Allowed: ${settings.allowAiStyleEdit}
+- AI Style Edit Allowed: ${settings.allowAiStyleEdit} (${settings.allowAiStyleEdit ? 'editable via update_style_prompts only if user asks' : 'READ-ONLY — do NOT modify, and NEVER negate active style terms in character/preset negatives!'})
+- Active Style Prompts (${activeStyleInfo.label}, read-only reference): stylePrompt="${clipStyle(activeStyleInfo.stylePrompt)}" | qualityPrompt="${clipStyle(activeStyleInfo.qualityPrompt)}" | suffixPrompt="${clipStyle(activeStyleInfo.suffixPrompt)}" | globalNegative="${clipStyle(activeStyleInfo.negativePrompt)}"
 - Folder Outfit Pose-Uniqueness Mode: ${resolveFolderPoseGuardMode(settings) !== 'off' ? 'ON (same-folder same-preset >= 70% instruction overlap is rejected by server; resets every 3 outfits)' : 'OFF'}
 - Currently open folder: ${activeFolder ? `${activeFolder.name} (folderId: ${activeFolder.id})` : '미분류 (unfiled)'}
 - Currently selected character: ${activeProjectSummary}
 - Characters in open folder (${openFolderProjects.length}): ${openFolderCharsLine}
 - All folders: ${foldersLine}
-- Enabled (ON) guide modules: ${enabledModules.length ? enabledModules.map(m => `${m.name} (${m.id}): ${m.description}`).join(' | ') : '없음'}`;
+- Enabled (ON) guide modules: ${enabledModules.length ? enabledModules.map(m => `${m.name} (${m.id}): ${m.description}`).join(' | ') : '없음'}
+- Disabled (OFF) guide modules (unreadable until user turns ON in [모듈] — proactively notify user if relevant to their task/troubleshooting): ${disabledModules.length ? disabledModules.map(m => `${m.name} (${m.id}): ${m.description}`).join(' | ') : '없음'}`;
 }
 
 export function buildSubagentSystemPrompt(studio: Studio, readOnly: boolean): string {
@@ -233,12 +281,12 @@ export function buildAgentTools(
   const tools: ToolDef[] = [
     {
       name: 'inspect_studio',
-      description: '★통합 배치 조회 (폴더·캐릭터 목록·여러 캐릭터 상세·ON 모듈·설정·대기열을 1회 호출로 조회): includeFolders, folderName/folderId/characterQuery, projectIds[] + characterFields("identity_only"|"compact"|"full") + presetFilter("alert"|"uncreated"|"completed")/presetKeys/presetQuery + includeBriefMeta, includeModules("list"|"enabled_full")/moduleIds[], includeSettings, includeQueue 지원',
+      description: '★통합 배치 조회 (폴더·캐릭터 목록·여러 캐릭터 상세·ON 모듈+OFF 추천 모듈 목록·읽기 전용 화풍 포함 설정·대기열을 1회 호출로 조회): includeFolders, folderName/folderId/characterQuery, projectIds[] + characterFields("identity_only"|"compact"|"full") + presetFilter("alert"|"uncreated"|"completed")/presetKeys/presetQuery + includeBriefMeta, includeModules("list"|"enabled_full")/moduleIds[], includeSettings, includeQueue 지원',
       parameters: inlineToolSchema(inspectStudioSchema.extend({ folderId: mcpFolderId.optional() })),
     },
     {
       name: 'read_character',
-      description: '캐릭터 1명(projectId) 또는 여러 명(projectIds[])의 시트·외형 태그·프리셋·레퍼런스 및 완성/미생성/알림 상태 조회. statusFilter("alert"|"uncreated"|"completed"), presetKeys[], presetQuery, fields("full"|"compact"|"identity_only"), includeBrief: true(모델·규칙·형제포즈·ON모듈 포함) 지원',
+      description: '캐릭터 1명(projectId) 또는 여러 명(projectIds[])의 시트·외형 태그·프리셋·레퍼런스·적용된 화풍(읽기 전용 activeStylePrompts) 및 완성/미생성/알림 상태 조회. statusFilter("alert"|"uncreated"|"completed"), presetKeys[], presetQuery, fields("full"|"compact"|"identity_only"), includeBrief: true(모델·규칙·형제포즈·ON/OFF 모듈 안내 포함) 지원',
       parameters: inlineToolSchema(readCharacterSchema),
     },
     {
@@ -324,7 +372,7 @@ export function buildAgentTools(
     if (subProfile) {
       tools.push({
         name: 'delegate_subagent',
-        description: `사용자가 지정한 경량 보조 모델(${subProfile.name} · ${subProfile.model})에게 대량 조회·검수(readOnly: true) 또는 다수 캐릭터의 창작적 문구·프롬프트 재작성을 독립 컨텍스트로 위임하고 간결한 요약만 돌려받습니다. ★주의: 크기 동기화·복장 복제·키 정리(clone_presets_from_character), 다중 캐릭터 프리셋 삭제(delete_presets), 1:1 레퍼런스 등록(manage_references pairs), 일괄 태그 치환(patch_presets bulk)처럼 배치 툴 1회로 끝나는 작업은 절대 위임하지 말고 직접 실행하세요! (보조 에이전트는 이미지 생성 예약 불가)`,
+        description: `사용자가 지정한 경량 보조 모델(${subProfile.name} · ${subProfile.model})에게 대량 조회·검수(readOnly: true) 또는 다수 캐릭터의 창작적 문구·프롬프트 재작성을 독립 컨텍스트로 위임하고 간결한 요약만 돌려받습니다. ★주의: 크기 동기화·복장 복제·키 정리(clone_presets_from_character), 다중 캐릭터 프리셋 삭제(delete_presets), 1:1 레퍼런스 등록(manage_references pairs), 일괄 태그 치환(patch_presets bulk)처럼 배치 툴 1회로 끝나는 작업은 절대 위임하지 말고 직접 실행하세요! 보조 모델이 거부·차단(subagentBlocked)되면 전체 작업을 멈추지 말고 지시를 다듬어 최대 1회만 재위임하거나 메인 모델이 직접 스튜디오 도구로 마무리하세요. (보조 에이전트는 이미지 생성 예약 불가)`,
         parameters: inlineToolSchema(delegateSubagentSchema.extend({ folderId: mcpFolderId.optional() })),
       });
     }
@@ -332,9 +380,19 @@ export function buildAgentTools(
   return tools;
 }
 
+export interface SubagentBlockedInfo {
+  failureKind: 'provider_block' | 'abnormal_finish' | 'soft_refusal' | 'empty_noop' | 'retry_exhausted' | 'provider_error';
+  subagentProfile: string;
+  subagentModel: string;
+  retryExhausted: boolean;
+  error: string;
+}
+
 export interface AgentTurnContext {
   initialFingerprints: Map<string, string>;
   agentMutatedFingerprints: Map<string, string>;
+  subagentStrikeCount: number;
+  lastSubagentBlocked: SubagentBlockedInfo | null;
 }
 
 export function createAgentTurnContext(studio: Studio): AgentTurnContext {
@@ -342,7 +400,12 @@ export function createAgentTurnContext(studio: Studio): AgentTurnContext {
   for (const proj of studio.store.list<Project>('projects')) {
     initialFingerprints.set(proj.id, designSourceFingerprint(proj));
   }
-  return { initialFingerprints, agentMutatedFingerprints: new Map() };
+  return {
+    initialFingerprints,
+    agentMutatedFingerprints: new Map(),
+    subagentStrikeCount: 0,
+    lastSubagentBlocked: null,
+  };
 }
 
 export interface AgentToolExecutionResult {
@@ -404,6 +467,7 @@ export async function executeAgentTool(
             targetModel: brief.targetModel,
             promptContextFingerprint: brief.promptContextFingerprint,
             appliedStylePreset: brief.appliedStylePreset,
+            activeStylePrompts: brief.activeStylePrompts,
             background: settings.background,
             width: settings.width,
             height: settings.height,
@@ -440,6 +504,7 @@ export async function executeAgentTool(
               hasAlert: p.hasAlert,
             })),
             availableModules: brief.availableModules,
+            ...(brief.disabledModules.length ? { disabledModules: brief.disabledModules } : {}),
           },
         };
       }

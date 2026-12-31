@@ -72,8 +72,18 @@ test('inspect_studio resolves folderName, batches characters/modules/settings/qu
   assert.equal(snap.characterDetails[0].presets, undefined, 'identity_only must omit presets array');
   assert.ok(snap.modules.some((m: any) => m.id === 'mod-on-1' && m.content === 'ON_CONTENT_ALPHA'));
   assert.ok(!snap.modules.some((m: any) => m.id === 'mod-off-1'), 'OFF modules must never leak');
+  assert.ok(snap.disabledModules.some((m: any) => m.id === 'mod-off-1' && m.name === '꺼진 가이드 1' && !('content' in m)));
+  assert.equal(JSON.stringify(snap).includes('SECRET_OFF_CONTENT'), false, 'OFF module content must NEVER appear anywhere in inspect_studio');
   assert.equal(snap.settings.model, store.settings.model);
+  assert.equal(snap.settings.styleReadOnly, !store.settings.allowAiStyleEdit);
   assert.equal(snap.queue.paused, store.paused);
+
+  // list_modules exposes ON modules + metadata-only disabledModules (never content)
+  const modListRes = await runAutomation(studio, 'list_modules', {}) as Record<string, any>;
+  assert.ok(modListRes.modules.some((m: any) => m.id === 'mod-on-1'));
+  assert.ok(!modListRes.modules.some((m: any) => m.id === 'mod-off-1'));
+  assert.ok(modListRes.disabledModules.some((m: any) => m.id === 'mod-off-1' && !('content' in m)));
+  assert.equal(JSON.stringify(modListRes).includes('SECRET_OFF_CONTENT'), false);
 
   // 2. Filtered preset inspect (presetFilter: 'alert') returns ONLY the 1 alert preset instead of all 16
   const alertOnly = await runAutomation(studio, 'inspect_studio', {
@@ -154,10 +164,14 @@ test('buildDynamicChatContextNote injects compact folder and open-folder charact
   studio.createProject({ name: '호노카', folderId: f2.id });
 
   const staticBefore = buildStaticChatSystemPrompt(studio);
+  studio.saveSettings({ allowAiStyleEdit: false, stylePrompt: 'pixel art, 16-bit, artist:dotter', qualityPrompt: 'best quality', negativePrompt: 'blurry' });
   const note = buildDynamicChatContextNote(studio, { folderId: f1.id, projectId: p1.id });
   assert.match(note, /타이라 미노리\[16, id:/u);
   assert.match(note, /미노리\(1, id:/u);
   assert.match(note, /호노카\(1, id:/u);
+  assert.match(note, /Active Style Prompts.*pixel art, 16-bit, artist:dotter/u);
+  assert.match(note, /READ-ONLY/u);
+  assert.match(note, /Disabled \(OFF\) guide modules.*builtin-advanced-nai-prompting/u);
 
   // Adding another character or switching folder MUST NOT mutate static system prompt
   studio.createProject({ name: '미노리 nsfw', folderId: f1.id });

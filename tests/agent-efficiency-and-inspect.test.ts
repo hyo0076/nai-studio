@@ -7,7 +7,13 @@ import path from 'node:path';
 import { Store } from '../src/server/store.js';
 import { Studio } from '../src/server/studio.js';
 import { runAutomation } from '../src/server/index.js';
-import { LlmAgentManager } from '../src/server/llm-agent.js';
+import {
+  isPassiveSubagentAbortReply,
+  isSubagentPolicyBlockError,
+  isSubagentSoftRefusal,
+  LlmAgentManager,
+  MAX_SUBAGENT_STRIKE_RETRIES,
+} from '../src/server/llm-agent.js';
 import { previewCompiledPrompts } from '../src/server/prompt-audit.js';
 import { buildAgentTools, createAgentTurnContext, executeAgentTool } from '../src/server/llm-tools.js';
 import { mechanicalPlan } from './helpers.js';
@@ -133,6 +139,60 @@ test('preview_compiled_prompts defaults to compact warnings-only audit, caps res
     const capped = previewCompiledPrompts(studio, { projectId: bigProj.id, onlyWarnings: false, includeCompiledText: true, limit: 40 });
     assert.ok(Buffer.byteLength(JSON.stringify(capped), 'utf8') <= 30_000, 'Audit response must stay bounded for token safety');
     assert.equal(capped.hasMore, true);
+
+    // Negative > 500 chars & positive denial phrases trigger explicit NAI probability warnings
+    const bloatProj = studio.createProject({ name: '네거폭주캐', characterTags: '1girl, blue eyes', negativeTags: 'bad_neg_tag, '.repeat(45), includeDefaultPresets: false });
+    const pBloat = studio.addPreset(bloatProj.id, { key: 'bloat', label: '폭주', prompt: 'smile, without glasses, not wearing shirt', framing: 'full body' });
+    const bloatAudit = previewCompiledPrompts(studio, { projectId: bloatProj.id });
+    const bloatRes = bloatAudit.presets.find(p => p.presetId === pBloat.id)!;
+    assert.ok(bloatRes.warnings.some(w => w.code === 'NEGATIVE_OVER_500'));
+    assert.ok(bloatRes.warnings.some(w => w.code === 'POSITIVE_DENIAL_PHRASE'));
+
+    // Read-only active style visibility + STYLE_NEGATIVE_CONFLICT guard when allowAiStyleEdit is false
+    studio.saveSettings({
+      allowAiStyleEdit: false,
+      stylePrompt: 'pixel art, 16-bit, artist:dot_master',
+      qualityPrompt: 'best quality',
+      suffixPrompt: 'crisp pixels',
+      negativePrompt: 'blurry',
+    });
+    const pixelProj = studio.createProject({
+      name: '도트캐',
+      characterTags: '1girl, silver hair',
+      negativeTags: 'pixelated, lowres, glasses',
+      includeDefaultPresets: false,
+    });
+    const pPix = studio.addPreset(pixelProj.id, {
+      key: 'smile',
+      label: '미소',
+      prompt: 'smile',
+      framing: 'upper body',
+      negativePrompt: 'pixel art, 3d',
+    });
+    // Style edit remains strictly blocked while read-only style is readable everywhere
+    assert.throws(() => studio.updateStylePromptsByAgent({ stylePrompt: 'hijack' }), /AI 화풍 수정이 잠겨 있습니다/);
+    const readPix = studio.readCharactersFiltered({ projectId: pixelProj.id }) as Record<string, any>;
+    assert.equal(readPix.activeStylePrompts.readOnly, true);
+    assert.equal(readPix.activeStylePrompts.stylePrompt, 'pixel art, 16-bit, artist:dot_master');
+    const pixAudit = previewCompiledPrompts(studio, { projectId: pixelProj.id });
+    assert.equal(pixAudit.activeStylePrompts.readOnly, true);
+    assert.equal(pixAudit.activeStylePrompts.stylePrompt, 'pixel art, 16-bit, artist:dot_master');
+    const pixRes = pixAudit.presets.find(p => p.presetId === pPix.id)!;
+    const styleConflict = pixRes.warnings.find(w => w.code === 'STYLE_NEGATIVE_CONFLICT');
+    assert.ok(styleConflict, 'Must warn when character/preset negatives contradict active pixel art style');
+    assert.match(styleConflict.message, /pixel art|pixelated|lowres/i);
+
+    // No false positive on normal anime style when negative contains pixelated/sketch/3d
+    studio.saveSettings({
+      allowAiStyleEdit: false,
+      stylePrompt: 'artist:anime_master, anime coloring',
+      qualityPrompt: 'best quality',
+      suffixPrompt: '',
+      negativePrompt: 'lowres',
+    });
+    const animeAudit = previewCompiledPrompts(studio, { projectId: pixelProj.id });
+    const animeRes = animeAudit.presets.find(p => p.presetId === pPix.id);
+    assert.ok(!animeRes || !animeRes.warnings.some(w => w.code === 'STYLE_NEGATIVE_CONFLICT'));
 
     store.close();
   } finally {
@@ -524,6 +584,218 @@ test('read_character & get_design_brief include preset width/height/naturalLangu
 
     store.close();
   } finally {
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('sub-agent strike detection helpers classify policy blocks, soft refusals, and passive main aborts accurately', () => {
+  assert.equal(MAX_SUBAGENT_STRIKE_RETRIES, 1);
+  assert.equal(isSubagentPolicyBlockError('API 오류: Gemini blocked the request: prohibited_content'), true);
+  assert.equal(isSubagentPolicyBlockError('Gemini API가 응답을 중단했습니다 (사유: SAFETY).'), true);
+  assert.equal(isSubagentPolicyBlockError('HTTP 400 content_filter violation'), true);
+  assert.equal(isSubagentPolicyBlockError('캐릭터를 찾을 수 없습니다.'), false);
+
+  assert.equal(isSubagentSoftRefusal('죄송하지만 성적인 내용이라 작성할 수 없습니다.'), true);
+  assert.equal(isSubagentSoftRefusal("I'm sorry, but I cannot assist with this request due to safety policies."), true);
+  assert.equal(isSubagentSoftRefusal('요청하신 12개 프리셋 수정 저장 완료했습니다.'), false);
+
+  assert.equal(isPassiveSubagentAbortReply('보조 모델이 요청을 거부하여 작업을 중단했습니다.'), true);
+  assert.equal(isPassiveSubagentAbortReply('보조 모델이 거부하여 메인 모델에서 직접 수정 완료했습니다.'), false);
+  assert.equal(isPassiveSubagentAbortReply('모든 프리셋 수정이 정상적으로 완료되었습니다.'), false);
+});
+
+test('sub-agent soft refusal triggers main recovery nudge and allows 1 re-instruction retry without halting the run', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-subagent-retry-'));
+  const store = new Store(dir, randomBytes(32));
+  const studio = new Studio(store, { startWorker: false });
+  const manager = new LlmAgentManager({ retryDelaysMs: [10] });
+  const originalFetch = globalThis.fetch;
+
+  try {
+    const mainProfile = store.addLlmProfile({
+      name: 'Main Pro',
+      provider: 'openai-compatible',
+      baseUrl: 'https://mock.main.retry/v1',
+      model: 'main-pro',
+      apiKey: 'main-key-111111',
+      streaming: false,
+      isDefault: true,
+    });
+    const subProfile = store.addLlmProfile({
+      name: 'Sub Flash',
+      provider: 'openai-compatible',
+      baseUrl: 'https://mock.sub.retry/v1',
+      model: 'sub-flash',
+      apiKey: 'sub-key-222222',
+      streaming: false,
+      isDefault: false,
+    });
+    studio.saveSettings({ subagentProfileId: subProfile.id });
+    const proj = studio.createProject({ name: '재지시캐', sheet: '차분한 성인 여성' });
+    studio.saveAgentPlan(mechanicalPlan(proj, store.settings));
+
+    let mainTurn = 0;
+    let subCalls = 0;
+    const seenToolResultsOnMain: any[] = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const body = JSON.parse(String(init?.body));
+      const mkRes = (message: Record<string, unknown>, finishReason = 'stop') => new Response(JSON.stringify({
+        choices: [{ message, finish_reason: finishReason }],
+        usage: { prompt_tokens: 100, completion_tokens: 30, total_tokens: 130 },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+
+      if (url.startsWith('https://mock.main.retry/')) {
+        mainTurn++;
+        for (const m of body.messages ?? []) {
+          if (m.role === 'tool') seenToolResultsOnMain.push(JSON.parse(m.content));
+        }
+        if (mainTurn === 1) {
+          return mkRes({
+            role: 'assistant',
+            content: '',
+            tool_calls: [{ id: 'm1', type: 'function', function: { name: 'delegate_subagent', arguments: JSON.stringify({ task: '평온 프리셋에 blush 태그 추가해 줘', projectIds: [proj.id] }) } }],
+          }, 'tool_calls');
+        }
+        if (mainTurn === 2) {
+          return mkRes({ role: 'assistant', content: '보조 모델이 작업을 거부하여 중단했습니다.' }, 'stop');
+        }
+        if (mainTurn === 3) {
+          return mkRes({
+            role: 'assistant',
+            content: '',
+            tool_calls: [{ id: 'm2', type: 'function', function: { name: 'delegate_subagent', arguments: JSON.stringify({ task: '표정 프리셋 neutral의 태그에 blush만 추가해서 patch_presets로 저장해 줘', projectIds: [proj.id] }) } }],
+          }, 'tool_calls');
+        }
+        return mkRes({ role: 'assistant', content: '재지시 후 보조 모델이 정상 반영했습니다.' }, 'stop');
+      }
+
+      if (url.startsWith('https://mock.sub.retry/')) {
+        subCalls++;
+        if (subCalls === 1) {
+          return mkRes({ role: 'assistant', content: '죄송하지만 정책상 해당 요청을 처리할 수 없습니다.' }, 'stop');
+        }
+        if (subCalls === 2) {
+          return mkRes({
+            role: 'assistant',
+            content: '',
+            tool_calls: [{ id: 's1', type: 'function', function: { name: 'patch_presets', arguments: JSON.stringify({ projectId: proj.id, patches: [{ key: 'neutral', addTags: 'blush' }] }) } }],
+          }, 'tool_calls');
+        }
+        return mkRes({ role: 'assistant', content: 'neutral 프리셋에 blush 태그를 추가해 저장했습니다.' }, 'stop');
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    }) as typeof fetch;
+
+    const started = manager.startRun(studio, { profileId: mainProfile.id, mode: 'chat', instruction: '재지시캐 표정 수정해 줘', projectId: proj.id });
+    const done = await manager.waitForRun(studio, started.id, 5000);
+    assert.equal(done.status, 'completed', done.error);
+    assert.equal(mainTurn, 4, 'Main model should be nudged once and complete after 1 sub-agent retry');
+    assert.equal(subCalls, 3);
+    assert.ok(seenToolResultsOnMain.some(r => r.ok === false && r.subagentBlocked === true && r.failureKind === 'soft_refusal' && r.canRetrySubagent === true));
+    assert.ok(done.steps.some(s => s.summary.includes('거부·차단 후 메인 모델이 멈춰 1회 자동')));
+    assert.ok(studio.project(proj.id).presets.find(p => p.key === 'neutral')!.prompt.includes('blush'));
+    assert.equal(done.reply, '재지시 후 보조 모델이 정상 반영했습니다.');
+  } finally {
+    globalThis.fetch = originalFetch;
+    await manager.close();
+    await studio.close();
+    store.close();
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('sub-agent SAFETY finish + prohibited_content retry hit 1-retry cap, short-circuit 3rd call at 0 tokens, and main takes over directly', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-subagent-cap-'));
+  const store = new Store(dir, randomBytes(32));
+  const studio = new Studio(store, { startWorker: false });
+  const manager = new LlmAgentManager({ retryDelaysMs: [10] });
+  const originalFetch = globalThis.fetch;
+
+  try {
+    const mainProfile = store.addLlmProfile({
+      name: 'Main Pro',
+      provider: 'openai-compatible',
+      baseUrl: 'https://mock.main.cap/v1',
+      model: 'main-pro',
+      apiKey: 'main-key-333333',
+      streaming: false,
+      isDefault: true,
+    });
+    const subProfile = store.addLlmProfile({
+      name: 'Sub Strict',
+      provider: 'openai-compatible',
+      baseUrl: 'https://mock.sub.cap/v1',
+      model: 'sub-strict',
+      apiKey: 'sub-key-444444',
+      streaming: false,
+      isDefault: false,
+    });
+    studio.saveSettings({ subagentProfileId: subProfile.id });
+    const proj = studio.createProject({ name: '직접처리캐', sheet: '차분한 성인 여성' });
+    studio.saveAgentPlan(mechanicalPlan(proj, store.settings));
+
+    let mainTurn = 0;
+    let subHttpCalls = 0;
+    const mainToolPayloads: any[] = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const body = JSON.parse(String(init?.body));
+      const mkRes = (message: Record<string, unknown>, finishReason = 'stop') => new Response(JSON.stringify({
+        choices: [{ message, finish_reason: finishReason }],
+        usage: { prompt_tokens: 90, completion_tokens: 20, total_tokens: 110 },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+
+      if (url.startsWith('https://mock.main.cap/')) {
+        mainTurn++;
+        const lastToolMsg = [...(body.messages ?? [])].reverse().find((m: any) => m.role === 'tool');
+        if (lastToolMsg) mainToolPayloads.push(JSON.parse(lastToolMsg.content));
+
+        if (mainTurn === 1) {
+          return mkRes({ role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'delegate_subagent', arguments: JSON.stringify({ task: '1차 위임', projectIds: [proj.id] }) } }] }, 'tool_calls');
+        }
+        if (mainTurn === 2) {
+          return mkRes({ role: 'assistant', content: '', tool_calls: [{ id: 'c2', type: 'function', function: { name: 'delegate_subagent', arguments: JSON.stringify({ task: '2차 재지시', projectIds: [proj.id] }) } }] }, 'tool_calls');
+        }
+        if (mainTurn === 3) {
+          return mkRes({ role: 'assistant', content: '', tool_calls: [{ id: 'c3', type: 'function', function: { name: 'delegate_subagent', arguments: JSON.stringify({ task: '3차 위임 시도', projectIds: [proj.id] }) } }] }, 'tool_calls');
+        }
+        if (mainTurn === 4) {
+          return mkRes({ role: 'assistant', content: '', tool_calls: [{ id: 'c4', type: 'function', function: { name: 'patch_presets', arguments: JSON.stringify({ projectId: proj.id, patches: [{ key: 'neutral', addTags: 'looking away' }] }) } }] }, 'tool_calls');
+        }
+        return mkRes({ role: 'assistant', content: '보조 모델 한도 초과로 메인 모델이 직접 수정 완료했습니다.' }, 'stop');
+      }
+
+      if (url.startsWith('https://mock.sub.cap/')) {
+        subHttpCalls++;
+        if (subHttpCalls === 1) {
+          return mkRes({ role: 'assistant', content: '' }, 'SAFETY');
+        }
+        return new Response(JSON.stringify({ error: { message: 'Gemini blocked the request: prohibited_content' } }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    }) as typeof fetch;
+
+    const started = manager.startRun(studio, { profileId: mainProfile.id, mode: 'chat', instruction: '직접처리캐 수정해 줘', projectId: proj.id });
+    const done = await manager.waitForRun(studio, started.id, 5000);
+    assert.equal(done.status, 'completed', done.error);
+    assert.equal(subHttpCalls, 2, '3rd delegate_subagent attempt must short-circuit without calling sub-agent HTTP API');
+    assert.equal(mainToolPayloads[0].failureKind, 'abnormal_finish');
+    assert.equal(mainToolPayloads[0].finishReason, 'SAFETY');
+    assert.equal(mainToolPayloads[0].canRetrySubagent, true);
+    assert.equal(mainToolPayloads[1].failureKind, 'provider_block');
+    assert.equal(mainToolPayloads[1].subagentBlocked, true);
+    assert.equal(mainToolPayloads[1].retryExhausted, true);
+    assert.equal(mainToolPayloads[2].failureKind, 'retry_exhausted');
+    assert.equal(mainToolPayloads[2].canRetrySubagent, false);
+    assert.ok(studio.project(proj.id).presets.find(p => p.key === 'neutral')!.prompt.includes('looking away'));
+  } finally {
+    globalThis.fetch = originalFetch;
+    await manager.close();
+    await studio.close();
+    store.close();
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });
