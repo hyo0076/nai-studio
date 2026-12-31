@@ -146,19 +146,21 @@ export function AssetBoard({ project, presets, state, inspectedId, tileSize = 'm
   function exportImages(ids: string[]) { setMenu(null); onExport(ids); }
   function editImage(assetId: string) { const asset = assetMap.get(assetId); setMenu(null); if (asset) onEdit(asset); }
   return <div className="asset-board">
-    {selected.size > 0 && <div className="selection-actions" role="toolbar" aria-label="선택한 에셋 작업">
-      <div className="selection-summary">
-        <strong>{selected.size}개 선택됨</strong>
-        {selectedAssetIds.length !== selected.size && <span className="muted">이미지 {selectedAssetIds.length}개</span>}
-        <button className="selection-clear" onClick={() => updateSelection(new Set())}><X size={13} />해제</button>
-      </div>
-      <div className="selection-buttons">
-        <Button variant="ghost" busy={task.busy} disabled={!generatable([...selected])} onClick={() => void generate([...selected])}><Play size={14} />선택 생성</Button>
-        <Button variant="ghost" disabled={!selected.size} onClick={() => onOpenInpaint([...selected])}><Layers size={14} />인페인트 마스크</Button>
-        <Button variant="ghost" busy={task.busy} disabled={!selectedAssetIds.length} onClick={() => void addToReferences(selectedAssetIds)}><ImagePlus size={14} />레퍼런스에 추가</Button>
-        <Button variant="ghost" disabled={!selectedAssetIds.length} onClick={() => exportImages(selectedAssetIds)}><ArrowDownToLine size={14} />WebP 내보내기</Button>
-        <Button variant="danger" busy={task.busy} disabled={!selectedAssetIds.length} onClick={() => void removeImages(selectedAssetIds)}><Trash2 size={14} />이미지 삭제</Button>
-        <Button variant="danger" busy={task.busy} disabled={!selected.size} onClick={() => setConfirmDeletePresets([...selected])}><Trash2 size={14} />선택 프리셋 삭제 ({selected.size})</Button>
+    {selected.size > 0 && <div className="selection-actions-sticky">
+      <div className="selection-actions" role="toolbar" aria-label="선택한 에셋 작업">
+        <div className="selection-summary">
+          <strong>{selected.size}개<span className="hide-xs"> 선택됨</span></strong>
+          {selectedAssetIds.length !== selected.size && <span className="selection-img-count muted">이미지 {selectedAssetIds.length}</span>}
+          <button type="button" className="selection-clear" title="선택 해제" onClick={() => updateSelection(new Set())}><X size={13} /><span className="hide-xs">해제</span></button>
+        </div>
+        <div className="selection-buttons">
+          <Button variant="ghost" busy={task.busy} disabled={!generatable([...selected])} title="선택한 프리셋 생성·재생성" onClick={() => void generate([...selected])}><Play size={13} />생성</Button>
+          <Button variant="ghost" disabled={!selected.size} title="선택한 프리셋에 인페인트 마스크 적용" onClick={() => onOpenInpaint([...selected])}><Layers size={13} />마스크</Button>
+          <Button variant="ghost" busy={task.busy} disabled={!selectedAssetIds.length} title="선택한 이미지를 레퍼런스에 추가" onClick={() => void addToReferences(selectedAssetIds)}><ImagePlus size={13} />레퍼런스</Button>
+          <Button variant="ghost" disabled={!selectedAssetIds.length} title="선택한 이미지 WebP 내보내기" onClick={() => exportImages(selectedAssetIds)}><ArrowDownToLine size={13} />WebP</Button>
+          <Button variant="danger" busy={task.busy} disabled={!selectedAssetIds.length} title="선택한 이미지만 삭제 (프리셋 유지)" onClick={() => void removeImages(selectedAssetIds)}><Trash2 size={13} />이미지 삭제</Button>
+          <Button variant="danger" busy={task.busy} disabled={!selected.size} title="선택한 프리셋 슬롯 삭제" onClick={() => setConfirmDeletePresets([...selected])}><Trash2 size={13} />프리셋 삭제 ({selected.size})</Button>
+        </div>
       </div>
     </div>}
     <ErrorNotice message={task.error} onDismiss={() => task.setError(null)} />{notice && <p className="selection-notice" role="status">{notice}</p>}
