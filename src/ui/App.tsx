@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDownToLine, BellOff, BookOpen, Bot, ChevronDown, ChevronRight, ExternalLink, FolderInput, FolderPlus, ImageOff, Images, Layers2, ListOrdered, LoaderCircle, Menu, MoreHorizontal, PanelRightClose, PanelRightOpen, Pause, Play, Plus, RotateCcw, Search, SlidersHorizontal, Sparkles, Trash2, Trophy, X } from 'lucide-react';
-import type { Asset, Preset, Project, ProjectFolder, StudioState, UpdateCheckResult } from '../shared/types';
+import type { Asset, Job, Preset, Project, ProjectFolder, StudioState, UpdateCheckResult } from '../shared/types';
 import { api, errorMessage } from './api';
 import { Button, Dialog, EmptyState, ErrorNotice, Field, IconButton, useTask } from './components';
 import { ExportDialog, ImportDialog, jobLabels, NewProjectDialog, QueueDialog } from './StudioDialogs';
@@ -25,6 +25,9 @@ const InpaintBatchDialog = lazy(() => import('./InpaintBatchDialog').then(m => (
 type Modal = 'new-project' | 'import' | 'export' | 'settings' | 'modules' | 'llm' | 'accounts' | 'integration' | 'queue' | 'new-preset' | 'worldcup' | 'references' | 'rollback' | 'agent' | null;
 export type GeneratePayload = { projectIds?: string[]; presetIds?: string[]; force?: boolean };
 export type RequestGenerateFn = (payload: GeneratePayload, onQueued?: (result: { queued: number; batchId: string | null }) => void) => Promise<void>;
+const EMPTY_FOLDERS: ProjectFolder[] = [];
+const isPreparedPreset = (item: Project, slot: Preset) => Boolean(slot.enabled && !slot.resultAssetId && !slot.suppressed && slot.prompt.trim() && (slot.detachCharacterDesign || item.characterTags.trim()));
+const prepared = (item: Project) => item.presets.filter(slot => isPreparedPreset(item, slot));
 
 export function App() {
   const [state, setState] = useState<StudioState | null>(null); const [connectionError, setConnectionError] = useState<string | null>(null);
@@ -161,16 +164,32 @@ export function App() {
       document.removeEventListener('keydown', onKeyDown);
     };
   }, [openPopover]);
-  const openRollback = (tab: RollbackTab) => { setRollbackTab(tab); setModal('rollback'); };
-  const prepared = (item: Project) => item.presets.filter(slot => slot.enabled && !slot.resultAssetId && !slot.suppressed && slot.prompt.trim() && (slot.detachCharacterDesign || item.characterTags.trim()));
-  const preparedCount = project ? prepared(project).length : 0;
-  const activeRefCount = project?.references.filter(r => r.enabled).length ?? 0;
-  const folderProjects = state?.projects.filter(item => (item.folderId ?? null) === selectedFolderId) ?? [];
-  const folderName = selectedFolderId ? state?.folders?.find(folder => folder.id === selectedFolderId)?.name ?? '폴더' : '미분류';
-  const allPreparedCount = folderProjects.reduce((sum, item) => sum + prepared(item).length, 0);
-  const folderHasAssets = folderProjects.some(item => item.presets.some(preset => preset.resultAssetId));
+  const stateRef = useRef<StudioState | null>(null);
+  stateRef.current = state;
+  const openRollback = useCallback((tab: RollbackTab) => { setRollbackTab(tab); setModal('rollback'); }, []);
+  const preparedCount = useMemo(() => (project ? prepared(project).length : 0), [project]);
+  const activeRefCount = useMemo(() => project?.references.filter(r => r.enabled).length ?? 0, [project]);
+  const folderProjects = useMemo(
+    () => state?.projects.filter(item => (item.folderId ?? null) === selectedFolderId) ?? [],
+    [state?.projects, selectedFolderId],
+  );
+  const folderName = useMemo(
+    () => (selectedFolderId ? state?.folders?.find(folder => folder.id === selectedFolderId)?.name ?? '폴더' : '미분류'),
+    [selectedFolderId, state?.folders],
+  );
+  const { allPreparedCount, folderHasAssets } = useMemo(() => {
+    let prep = 0;
+    let hasAssets = false;
+    for (const item of folderProjects) {
+      for (const slot of item.presets) {
+        if (slot.resultAssetId) hasAssets = true;
+        else if (isPreparedPreset(item, slot)) prep++;
+      }
+    }
+    return { allPreparedCount: prep, folderHasAssets: hasAssets };
+  }, [folderProjects]);
   useEffect(() => { if (project && !project.presets.some(preset => preset.id === selectedPresetId)) setSelectedPresetId(project.presets[0]?.id || ''); }, [project, selectedPresetId]);
-  const preset = project?.presets.find(item => item.id === selectedPresetId);
+  const preset = useMemo(() => project?.presets.find(item => item.id === selectedPresetId), [project, selectedPresetId]);
   const assetMap = useMemo(() => new Map(state?.assets.map(asset => [asset.id, asset]) || []), [state?.assets]);
   const [seenAssetIds, setSeenAssetIds] = useState<Set<string> | null>(() => {
     try {
@@ -266,12 +285,40 @@ export function App() {
     void api('/api/seen-assets', 'POST', { assetIds: ids }).catch(() => {});
   }, [unseenAssetIds]);
   const task = useTask(refresh);
-  const activeJobs = state?.jobs.filter(job => ['queued', 'running', 'waiting'].includes(job.status)) || [];
-  const runningJob = activeJobs.find(job => job.status === 'running') || activeJobs[0];
-  const connectedAccount = state?.accounts.find(account => account.id === state.activeAccountId);
-  const readyCount = project?.presets.filter(item => item.resultAssetId && assetMap.has(item.resultAssetId)).length || 0;
-  const projectImageCount = project && state ? state.assets.filter(a => a.projectId === project.id && a.kind !== 'reference').length : 0;
-  const newCount = project?.presets.filter(item => item.resultAssetId && unseenAssetIds.has(item.resultAssetId)).length || 0;
+  const taskRunRef = useRef(task.run);
+  taskRunRef.current = task.run;
+  const { activeJobs, runningJob, activeJobProjectIds } = useMemo(() => {
+    const active: Job[] = [];
+    const projIds = new Set<string>();
+    let running: Job | undefined;
+    for (const job of state?.jobs ?? []) {
+      if (job.status === 'queued' || job.status === 'running' || job.status === 'waiting') {
+        active.push(job);
+        projIds.add(job.projectId);
+        if (!running && job.status === 'running') running = job;
+      }
+    }
+    return { activeJobs: active, runningJob: running ?? active[0], activeJobProjectIds: projIds };
+  }, [state?.jobs]);
+  const activeJobByPresetId = useMemo(() => {
+    const map = new Map<string, Job>();
+    if (!project) return map;
+    for (const job of activeJobs) {
+      if (job.projectId === project.id && !map.has(job.presetId)) map.set(job.presetId, job);
+    }
+    return map;
+  }, [activeJobs, project?.id]);
+  const connectedAccount = useMemo(() => state?.accounts.find(account => account.id === state.activeAccountId), [state?.accounts, state?.activeAccountId]);
+  const readyCount = useMemo(() => project?.presets.filter(item => item.resultAssetId && assetMap.has(item.resultAssetId)).length || 0, [project, assetMap]);
+  const projectImageCount = useMemo(() => {
+    if (!project || !state?.assets) return 0;
+    let count = 0;
+    for (const a of state.assets) {
+      if (a.projectId === project.id && a.kind !== 'reference') count++;
+    }
+    return count;
+  }, [project?.id, state?.assets]);
+  const newCount = useMemo(() => project?.presets.filter(item => item.resultAssetId && unseenAssetIds.has(item.resultAssetId)).length || 0, [project, unseenAssetIds]);
   const trimmedPresetSearch = presetSearch.trim();
   const { displayedPresets, searchAllTabMatchCount } = useMemo(() => {
     if (!project) return { displayedPresets: [] as Project['presets'], searchAllTabMatchCount: 0 };
@@ -294,10 +341,29 @@ export function App() {
     }
     return { displayedPresets: list, searchAllTabMatchCount: allTabCount };
   }, [project, filter, trimmedPresetSearch, unseenAssetIds, pinnedNewPresetIds]);
-  const menuProject = state?.projects.find(item => item.id === projectMenu?.projectId);
-  const chooseProject = (id: string, folderId?: string | null) => { const next = state?.projects.find(item => item.id === id); setSelectedFolderId(folderId === undefined ? next?.folderId ?? null : folderId); setSelectedProjectId(id); setSidebarOpen(false); setProjectMenu(null); };
-  const chooseFolder = (id: string | null) => { setSelectedFolderId(id); setSelectedProjectId(state?.projects.find(item => (item.folderId ?? null) === id)?.id ?? ''); setProjectMenu(null); };
-  const openExport = (folder = false) => { setExportFolder(folder); setModal('export'); };
+  const menuProject = useMemo(() => state?.projects.find(item => item.id === projectMenu?.projectId), [state?.projects, projectMenu?.projectId]);
+  const chooseProject = useCallback((id: string, folderId?: string | null) => {
+    const next = stateRef.current?.projects.find(item => item.id === id);
+    setSelectedFolderId(folderId === undefined ? next?.folderId ?? null : folderId);
+    setSelectedProjectId(id);
+    setSidebarOpen(false);
+    setProjectMenu(null);
+  }, []);
+  const chooseFolder = useCallback((id: string | null) => {
+    setSelectedFolderId(id);
+    setSelectedProjectId(stateRef.current?.projects.find(item => (item.folderId ?? null) === id)?.id ?? '');
+    setProjectMenu(null);
+  }, []);
+  const openExport = useCallback((folder = false) => { setExportFolder(folder); setModal('export'); }, []);
+  const handleInspectPreset = useCallback((id: string) => { setSelectedPresetId(id); setInspectorOpen(true); }, []);
+  const handleEditAsset = useCallback((asset: Asset) => { setEditingAsset(asset); }, []);
+  const handleExportSelectedAssets = useCallback((ids: string[]) => { setSelectedAssets(new Set(ids)); setExportFolder(false); setModal('export'); }, []);
+  const handleAssetSelectionChange = useCallback((ids: string[]) => { setSelectedAssets(new Set(ids)); }, []);
+  const handleOpenInpaint = useCallback((ids: string[]) => { setInpaintTargetPresetIds(ids); }, []);
+  const handleOpenReferences = useCallback(() => { setModal('references'); }, []);
+  const handleResetInspectorWidth = useCallback(() => { setInspectorWidth(360); }, []);
+  const handlePresetDeleted = useCallback(() => { setSelectedPresetId(''); }, []);
+  const handleCloseInspector = useCallback(() => { setInspectorOpen(false); }, []);
   const requestDeleteProject = (id: string) => {
     setProjectMenu(null);
     const target = state?.projects.find(item => item.id === id) ?? null;
@@ -321,13 +387,14 @@ export function App() {
     });
   };
   const trashedCount = state?.trashedProjectCount ?? 0;
-  const requestGenerate: RequestGenerateFn = async (payload, onQueued) => {
-    if (!state) return;
-    const targets = payload.projectIds ? state.projects.filter(p => payload.projectIds!.includes(p.id)) : state.projects;
+  const requestGenerate: RequestGenerateFn = useCallback(async (payload, onQueued) => {
+    const currentState = stateRef.current;
+    if (!currentState) return;
+    const targets = payload.projectIds ? currentState.projects.filter(p => payload.projectIds!.includes(p.id)) : currentState.projects;
     const refsCount = targets.reduce((sum, p) => {
       const enabledRefs = p.references.filter(r => r.enabled).length;
       if (!enabledRefs) return sum;
-      const effModel = (p.stylePresetId ? state.styles.find(s => s.id === p.stylePresetId)?.generation?.model : undefined) ?? state.settings.model;
+      const effModel = (p.stylePresetId ? currentState.styles.find(s => s.id === p.stylePresetId)?.generation?.model : undefined) ?? currentState.settings.model;
       const targetPresets = payload.presetIds ? p.presets.filter(s => payload.presetIds!.includes(s.id)) : p.presets.filter(s => s.enabled);
       const allV5Inpaint = effModel === 'v5-full' && targetPresets.length > 0 && targetPresets.every(s => s.inpaint?.enabled);
       return sum + (allV5Inpaint ? 0 : enabledRefs);
@@ -336,11 +403,11 @@ export function App() {
       setPendingGenerate({ payload, activeRefCount: refsCount, onQueued });
       return;
     }
-    await task.run(async () => {
+    await taskRunRef.current(async () => {
       const result = await api<{ queued: number; batchId: string | null }>('/api/generate', 'POST', { ...payload, ...(refsCount > 0 ? { confirmReferenceAnlas: true } : {}) });
       onQueued?.(result);
     });
-  };
+  }, []);
   const generate = (all = false) => {
     const projects = (all ? folderProjects : [project!]).filter(item => item && prepared(item).length);
     if (!projects.length) return;
@@ -353,7 +420,7 @@ export function App() {
       <div className="brand"><span className="brand-mark"><Layers2 size={20} /></span><span>Nyoru <strong>STUDIO</strong></span><IconButton className="sidebar-close" label="목록 닫기" onClick={() => setSidebarOpen(false)}><X size={18} /></IconButton></div>
       <div className="sidebar-intro"><span>캐릭터 작업실 <span className="count">{state.projects.length}</span></span><IconButton label="폴더 만들기" onClick={() => setFolderEditor('new')}><FolderPlus size={17} /></IconButton></div>
       <div className="sidebar-search"><Search size={15} /><input aria-label="캐릭터 검색" value={search} onChange={event => setSearch(event.target.value)} placeholder="모든 폴더에서 찾기" /></div>
-      <FolderSidebar state={state} search={search} selectedFolderId={selectedFolderId} selectedProjectId={selectedProjectId} unseenProjectIds={unseenProjectIds} projectMenu={projectMenu} onFolder={chooseFolder} onProject={chooseProject} onManage={setFolderEditor} onProjectMenu={setProjectMenu} />
+      <FolderSidebar projects={state.projects} folders={state.folders ?? EMPTY_FOLDERS} paused={state.paused} assetMap={assetMap} activeJobProjectIds={activeJobProjectIds} search={search} selectedFolderId={selectedFolderId} selectedProjectId={selectedProjectId} unseenProjectIds={unseenProjectIds} projectMenuProjectId={projectMenu?.projectId ?? null} onFolder={chooseFolder} onProject={chooseProject} onManage={setFolderEditor} onProjectMenu={setProjectMenu} />
       <Button className="add-character" onClick={() => setModal('new-project')}><Plus size={17} />캐릭터 추가</Button>
       {trashedCount > 0 && (
         <button type="button" className="sidebar-trash-btn" onClick={() => openRollback('trash')} title="삭제된 캐릭터를 확인하고 복구할 수 있어요">
@@ -542,7 +609,7 @@ export function App() {
               <IconButton className="desktop-inspector-toggle" label={inspectorOpen ? '편집 패널 닫기' : '편집 패널 열기'} onClick={() => setInspectorOpen(value => !value)}>{inspectorOpen ? <PanelRightClose size={18} /> : <PanelRightOpen size={18} />}</IconButton>
             </div>
           </div>
-          {displayedPresets.length ? <AssetBoard key={project.id} project={project} presets={displayedPresets} state={state} inspectedId={selectedPresetId} tileSize={tileSize} unseenAssetIds={unseenAssetIds} onMarkAssetSeen={markAssetSeen} syncedPresetIds={syncedPresetIds} onPresetSelectionChange={setSelectedPresetIds} onRequestGenerate={requestGenerate} onOpenInpaint={ids => setInpaintTargetPresetIds(ids)} refresh={refresh} onInspect={id => { setSelectedPresetId(id); setInspectorOpen(true); }} onEdit={asset => setEditingAsset(asset)} onExport={ids => { setSelectedAssets(new Set(ids)); setExportFolder(false); setModal('export'); }} onAssetSelectionChange={ids => setSelectedAssets(new Set(ids))} /> : <EmptyState icon={trimmedPresetSearch ? <Search size={30} /> : <Images size={30} />} title={trimmedPresetSearch ? `‘${trimmedPresetSearch}’ 검색 결과가 없어요` : filter === 'ready' ? '완성된 에셋이 아직 없어요' : filter === 'empty' ? '모든 프리셋에 이미지가 있어요' : filter === 'new' ? '확인하지 않은 새 이미지가 없어요' : '감정 프리셋을 추가하세요'} action={trimmedPresetSearch ? <div className="button-row">{filter !== 'all' && searchAllTabMatchCount > 0 && <Button variant="primary" onClick={() => setFilter('all')}>전체 탭에서 보기 ({searchAllTabMatchCount}개)</Button>}<Button onClick={() => setPresetSearch('')}>검색어 지우기</Button></div> : <Button onClick={() => filter !== 'all' ? setFilter('all') : setModal('new-preset')}>{filter !== 'all' ? '전체 보기' : '프리셋 추가'}</Button>} />}
+          {displayedPresets.length ? <AssetBoard key={project.id} project={project} presets={displayedPresets} allAssets={state.assets} assetMap={assetMap} activeJobByPresetId={activeJobByPresetId} paused={state.paused} inspectedId={selectedPresetId} tileSize={tileSize} unseenAssetIds={unseenAssetIds} onMarkAssetSeen={markAssetSeen} syncedPresetIds={syncedPresetIds} onPresetSelectionChange={setSelectedPresetIds} onRequestGenerate={requestGenerate} onOpenInpaint={handleOpenInpaint} refresh={refresh} onInspect={handleInspectPreset} onEdit={handleEditAsset} onExport={handleExportSelectedAssets} onAssetSelectionChange={handleAssetSelectionChange} /> : <EmptyState icon={trimmedPresetSearch ? <Search size={30} /> : <Images size={30} />} title={trimmedPresetSearch ? `‘${trimmedPresetSearch}’ 검색 결과가 없어요` : filter === 'ready' ? '완성된 에셋이 아직 없어요' : filter === 'empty' ? '모든 프리셋에 이미지가 있어요' : filter === 'new' ? '확인하지 않은 새 이미지가 없어요' : '감정 프리셋을 추가하세요'} action={trimmedPresetSearch ? <div className="button-row">{filter !== 'all' && searchAllTabMatchCount > 0 && <Button variant="primary" onClick={() => setFilter('all')}>전체 탭에서 보기 ({searchAllTabMatchCount}개)</Button>}<Button onClick={() => setPresetSearch('')}>검색어 지우기</Button></div> : <Button onClick={() => filter !== 'all' ? setFilter('all') : setModal('new-preset')}>{filter !== 'all' ? '전체 보기' : '프리셋 추가'}</Button>} />}
         </> : <div className="welcome folder-welcome"><div className="welcome-title"><span className="welcome-line" /><h1>{folderName}</h1><p>이 폴더에 아직 캐릭터가 없어요.<br />새 캐릭터를 만들거나 파일을 가져오세요.</p></div><div className="welcome-actions"><Button variant="primary" onClick={() => setModal('import')}><FolderInput size={17} />이 폴더로 가져오기</Button><Button onClick={() => setModal('new-project')}><Plus size={17} />캐릭터 만들기</Button></div></div>}
       </div>
       <footer className="workspace-bottom-bar">
@@ -706,10 +773,10 @@ export function App() {
       )}
       {runningJob && <button className="queue-dock" onClick={() => setModal('queue')}><span className="queue-dock-icon">{state.paused ? <Pause size={17} /> : <LoaderCircle size={17} className="spin" />}</span><span className="grow"><strong>{state.paused ? '생성을 잠시 멈췄어요' : `${runningJob.projectName} · ${runningJob.presetLabel}`}</strong><small>{state.paused ? '대기열에서 이어서 생성할 수 있어요.' : `${jobLabels[runningJob.status]} · 남은 작업 ${activeJobs.length}개`}</small></span><span>대기열 보기</span><ChevronRight size={16} /></button>}
     </main>
-    {project && inspectorOpen && <><button className="inspector-backdrop" aria-label="편집 패널 닫기" onClick={() => setInspectorOpen(false)} /><Inspector project={project} preset={preset} state={state} refresh={refresh} onResizeWidth={setInspectorWidth} onResetWidth={() => setInspectorWidth(360)} onRequestGenerate={requestGenerate} onOpenReferences={() => setModal('references')} onOpenRollback={openRollback} onOpenInpaint={ids => setInpaintTargetPresetIds(ids)} onEdit={asset => setEditingAsset(asset)} onPresetDeleted={() => setSelectedPresetId('')} onClose={() => setInspectorOpen(false)} /></>}
+    {project && inspectorOpen && <><button className="inspector-backdrop" aria-label="편집 패널 닫기" onClick={handleCloseInspector} /><Inspector project={project} preset={preset} state={state} assetMap={assetMap} refresh={refresh} onResizeWidth={setInspectorWidth} onResetWidth={handleResetInspectorWidth} onRequestGenerate={requestGenerate} onOpenReferences={handleOpenReferences} onOpenRollback={openRollback} onOpenInpaint={handleOpenInpaint} onEdit={handleEditAsset} onPresetDeleted={handlePresetDeleted} onClose={handleCloseInspector} /></>}
     {modal === 'new-project' && <NewProjectDialog folders={state.folders ?? []} defaultFolderId={selectedFolderId ?? null} onClose={() => setModal(null)} refresh={refresh} onCreated={created => { chooseProject(created.id, created.folderId ?? null); setModal(null); }} />}
     {modal === 'import' && <ImportDialog folders={state.folders ?? []} defaultFolderId={selectedFolderId ?? null} onClose={() => setModal(null)} refresh={refresh} onImported={(id, folderId) => { if (id) chooseProject(id, folderId); }} />}
-    {modal === 'export' && <ExportDialog state={state} project={project} folderId={selectedFolderId ?? null} folderProjectIds={folderProjects.map(item => item.id)} folderName={folderName} initialFolder={exportFolder} selectedAssetIds={[...selectedAssets]} onClose={() => setModal(null)} />}
+    {modal === 'export' && <ExportDialog state={state} assetMap={assetMap} project={project} folderId={selectedFolderId ?? null} folderProjectIds={folderProjects.map(item => item.id)} folderName={folderName} initialFolder={exportFolder} selectedAssetIds={[...selectedAssets]} onClose={() => setModal(null)} />}
     <Suspense fallback={null}>
     {(modal === 'settings' || modal === 'modules' || modal === 'llm' || modal === 'accounts' || modal === 'integration') && <SettingsDialog state={state} theme={theme} onSelectTheme={setTheme} refresh={refresh} onOpenChangelog={() => { setPendingChangelog(null); setChangelogJustUpdated(false); setChangelogOpen(true); }} onClose={() => setModal(null)} initialTab={modal === 'modules' ? 'modules' : modal === 'llm' ? 'llm' : modal === 'accounts' ? 'accounts' : modal === 'integration' ? 'integration' : 'prompts'} />}
     {modal === 'agent' && <AgentDialog state={state} project={project} folderId={selectedFolderId ?? null} folderProjects={folderProjects} folderName={folderName} onOpenLlmSettings={() => setModal('llm')} onOpenRollback={tab => openRollback(tab)} refresh={refresh} onClose={() => setModal(null)} />}
