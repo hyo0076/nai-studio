@@ -3,8 +3,8 @@ import express, { type Request, type Response, type NextFunction } from 'express
 import multer from 'multer';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync, statSync } from 'node:fs';
-import { lstat, readFile, realpath } from 'node:fs/promises';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, rmSync, unlinkSync, statSync } from 'node:fs';
+import { lstat, readFile, realpath, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z, ZodError } from 'zod';
@@ -27,6 +27,7 @@ import { parseRisuPresetFile, renderRisuPresetPrompt } from './risup.js';
 import { inspectStudioStorage, cleanupStudioStorage, WebpCompressionManager } from './storage-cleanup.js';
 import { loadHexToken, redactSecrets, sameSecret } from './security.js';
 import { UUID_PATTERN, assertRealFileInsideDir, isPathInsideDir, readBoundedLocalFile, resolveInsideDir } from './path-safety.js';
+import { streamZip64Store } from './zip64-stream.js';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 export const PORT = Number(process.env.NAI_STUDIO_PORT ?? 3210);
@@ -295,13 +296,79 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
     studio.store.deleteRisuPreset(pid);
     res.json({ok:true});
   });
-  app.get('/api/folders/:id/export-bundle',async(req,res)=>{
+  app.get('/api/folders/:id/export-bundle/info',async(req,res)=>{
     const rawId=String(req.params.id);
     const folderId=rawId==='unfiled'?null:rawId;
-    const bundle=await studio.exportFolderBundle(folderId);
+    const bundle=await studio.prepareFolderBundle(folderId);
+    res.json({
+      ok:true,
+      filename:bundle.filename,
+      folderName:bundle.folderName,
+      characterCount:bundle.characterCount,
+      fileCount:bundle.fileCount,
+      totalBytes:Number(bundle.totalBytes),
+      totalBytesStr:bundle.totalBytes.toString(),
+      useZip64:bundle.useZip64,
+    });
+  });
+  app.get('/api/folders/:id/export-bundle',async(req,res)=>{
+    req.setTimeout(0);
+    res.setTimeout(0);
+    const rawId=String(req.params.id);
+    const folderId=rawId==='unfiled'?null:rawId;
+    const bundle=await studio.prepareFolderBundle(folderId);
+    res.status(200);
     res.setHeader('Content-Type','application/zip');
     res.setHeader('Content-Disposition',`attachment; filename="folder-full-backup.zip"; filename*=UTF-8''${encodeURIComponent(bundle.filename)}`);
-    res.send(bundle.buffer);
+    res.setHeader('Content-Length',bundle.totalBytes.toString());
+    res.setHeader('Cache-Control','no-store');
+    res.setHeader('X-Content-Type-Options','nosniff');
+    res.flushHeaders();
+    const abort=new AbortController();
+    const onClose=()=>{if(!res.writableEnded)abort.abort();};
+    req.on('close',onClose);
+    res.on('close',onClose);
+    try{
+      await streamZip64Store(bundle.plan,res,{signal:abort.signal,endStream:true});
+    }catch(err){
+      if(!res.destroyed&&!res.writableEnded)res.destroy(err instanceof Error?err:undefined);
+    }finally{
+      req.off('close',onClose);
+      res.off('close',onClose);
+    }
+  });
+  const tmpUploadsDir=path.join(studio.store.dataDir,'tmp-uploads');
+  const bundleUpload=multer({
+    storage:multer.diskStorage({
+      destination(_req,_file,cb){
+        try{mkdirSync(tmpUploadsDir,{recursive:true});cb(null,tmpUploadsDir);}
+        catch(err){cb(err as Error,tmpUploadsDir);}
+      },
+      filename(_req,_file,cb){
+        cb(null,`restore-${Date.now()}-${randomBytes(8).toString('hex')}.zip`);
+      },
+    }),
+    limits:{fileSize:20*1024*1024*1024,files:1,fields:10,fieldSize:64*1024},
+  });
+  app.post('/api/folders/restore-bundle',(req,res,next)=>{req.setTimeout(0);res.setTimeout(0);next();},bundleUpload.single('file'),async(req,res)=>{
+    if(!req.file)throw new StudioError('복원할 폴더 백업(.zip) 파일을 선택하세요.');
+    const tempPath=req.file.path;
+    try{
+      const originalFilename=Buffer.from(req.file.originalname,'latin1').toString('utf8');
+      const createFolderFromBackup=req.body.createFolderFromBackup==='true'||req.body.createFolderFromBackup==='1';
+      const rawFolderId=req.body.folderId;
+      const folderId=createFolderFromBackup
+        ? undefined
+        : folderIdSchema.parse(rawFolderId===undefined||rawFolderId===''||rawFolderId==='null'?null:rawFolderId);
+      const restored=await studio.restoreFolderBundleFromFile(tempPath,{
+        folderId,
+        createFolderFromBackup,
+        originalFilename,
+      });
+      res.status(201).json(restored);
+    }finally{
+      await unlink(tempPath).catch(()=>{});
+    }
   });
   app.delete('/api/assets/:id',async(req,res)=>{await studio.deleteAsset(String(req.params.id));res.json({ok:true});});
   app.post('/api/assets/delete',async(req,res)=>{const input=z.object({assetIds:z.array(name).min(1).max(1000)}).strict().parse(req.body);res.json(await studio.deleteAssets(input.assetIds));});
@@ -523,6 +590,15 @@ export async function runAutomation(studio:Studio,tool:string,args:unknown,llmAg
         sourceFingerprint:designSourceFingerprint(res.project),
       };
     }
+    case 'clone_presets_from_character':{
+      const res=studio.clonePresetsFromCharacter(args);
+      return {
+        ok:true,projectId:res.project.id,mode:res.mode,matched:res.matched,updated:res.updated,added:res.added,skipped:res.skipped,totalPresets:res.totalPresets,
+        revision:res.project.revision,sourceRevision:res.project.revision,
+        sourceFingerprint:designSourceFingerprint(res.project),
+        ...('poseGuardNote' in res && res.poseGuardNote ? { poseGuardNote: res.poseGuardNote } : {}),
+      };
+    }
     case 'preview_compiled_prompts':return previewCompiledPrompts(studio,args);
     case 'rename_presets':{
       const res=studio.renamePresets(args);
@@ -566,7 +642,9 @@ function acquireServerLock(dir:string){
   return ()=>{try{if(readFileSync(file,'utf8')===value)unlinkSync(file);}catch{}};
 }
 export function startServer(){
-  const release=acquireServerLock(DATA_DIR);let store:Store;
+  const release=acquireServerLock(DATA_DIR);
+  try{rmSync(path.join(DATA_DIR,'tmp-uploads'),{recursive:true,force:true});}catch{}
+  let store:Store;
   try{store=new Store(DATA_DIR);}catch(error){release();throw error;}
   const studio=new Studio(store);let closing=false;
   const llmAgent=new LlmAgentManager({selfPort:PORT});
@@ -574,6 +652,7 @@ export function startServer(){
   let app:ReturnType<typeof createApp>;
   try{app=createApp(studio,{port:PORT,shutdown:()=>shutdown(),llmAgent});}catch(error){void llmAgent.close();void studio.close();store.close();release();throw error;}
   const server=app.listen(PORT,'127.0.0.1',()=>console.log(`Nyoru Studio http://127.0.0.1:${PORT}`));
+  server.requestTimeout=0;
   server.on('error',e=>{console.error(e instanceof Error?e.message:'서버를 시작하지 못했습니다.');shutdown(1);});
   process.once('exit',release);process.on('SIGINT',()=>shutdown());process.on('SIGTERM',()=>shutdown());
   return {server,studio,store};

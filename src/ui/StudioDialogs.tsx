@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { Archive, ArrowUpToLine, ChevronLeft, ChevronRight, ChevronsUp, Download, FileText, FolderInput, FolderOpen, ImagePlus, Pause, Play, Plus, RotateCcw, Sparkles, Trash2, Upload, X } from 'lucide-react';
 import { DEFAULT_PIXEL_ART_OPTIONS, PIXEL_ART_PRESETS, WEBP_EXPORT_PRESETS, type ExportResult, type JobStatus, type PixelArtDitherMode, type PixelArtFormat, type PixelArtOptions, type PixelArtPaletteMode, type Project, type ProjectFolder, type StudioState } from '../shared/types';
-import { api, bytes, dateTime, errorMessage } from './api';
-import { FolderSelect } from './FolderDialogs';
+import { api, bytes, dateTime, errorMessage, uploadFormWithProgress } from './api';
+import { FolderBundleDownloadButton, FolderSelect } from './FolderDialogs';
 import { Button, Dialog, EmptyState, ErrorNotice, Field, IconButton, Toggle, useTask } from './components';
 
 export function NewProjectDialog({ folders, defaultFolderId, onClose, onCreated, refresh }: { folders: ProjectFolder[]; defaultFolderId: string | null; onClose: () => void; onCreated: (project: Project) => void; refresh: () => Promise<void> }) {
@@ -19,18 +19,165 @@ export function NewProjectDialog({ folders, defaultFolderId, onClose, onCreated,
   </Dialog>;
 }
 
+interface RestoreBundleResponse {
+  folder: ProjectFolder | null;
+  folderId: string | null;
+  projects: Project[];
+  styles: unknown[];
+  restoredImages: number;
+  restoredReferences: number;
+  warnings: string[];
+}
+
 export function ImportDialog({ folders, defaultFolderId, onClose, refresh, onImported }: { folders: ProjectFolder[]; defaultFolderId: string | null; onClose: () => void; refresh: () => Promise<void>; onImported: (id?: string, folderId?: string | null) => void }) {
+  const [mode, setMode] = useState<'standard' | 'backup'>('standard');
   const [folderId, setFolderId] = useState<string | null>(defaultFolderId);
   const validFolder = folderId === null || folders.some(folder => folder.id === folderId);
-  const [files, setFiles] = useState<File[]>([]); const [drag, setDrag] = useState(false); const [result, setResult] = useState<{ projects: Project[]; styles: unknown[]; warnings: string[] } | null>(null);
-  const input = useRef<HTMLInputElement>(null); const task = useTask(refresh);
-  function addFiles(newFiles: FileList | null) { if (newFiles) { setFiles(current => [...current, ...Array.from(newFiles).filter(file => !current.some(old => old.name === file.name && old.size === file.size))]); setResult(null); } }
-  return <Dialog title="파일 가져오기" subtitle="캐릭터 시트와 프리셋을 여러 개 한 번에 가져올 수 있어요." onClose={onClose} footer={<><span className="muted">{files.length > 0 ? `${files.length}개 · ${bytes(files.reduce((sum, file) => sum + file.size, 0))}` : '다중 파일 지원'}</span><Button onClick={onClose}>{result ? '닫기' : '취소'}</Button><Button variant="primary" disabled={!files.length || !!result || !validFolder} busy={task.busy} onClick={() => void task.run(async () => { if (!validFolder) return; const form = new FormData(); if (folderId) form.append('folderId', folderId); files.forEach(file => form.append('files', file)); const imported = await api<{ projects: Project[]; styles: unknown[]; warnings: string[] }>('/api/import', 'POST', form); setResult(imported); await refresh(); onImported(imported.projects[0]?.id, imported.projects[0]?.folderId ?? null); })}><FolderInput size={16} />가져오기</Button></>}>
-    <FolderSelect folders={folders} value={folderId} onChange={setFolderId} disabled={task.busy || !!result} />
-    <input ref={input} type="file" className="visually-hidden" multiple accept=".png,.charx,.json,.txt,.md,.tar,.zip" onChange={event => { addFiles(event.target.files); event.target.value = ''; }} />
-    <button className={`dropzone ${drag ? 'dragging' : ''}`} onClick={() => input.current?.click()} onDragOver={event => { event.preventDefault(); setDrag(true); }} onDragLeave={() => setDrag(false)} onDrop={event => { event.preventDefault(); setDrag(false); addFiles(event.dataTransfer.files); }}><Upload size={30} /><strong>파일을 놓거나 선택하세요</strong><span>PNG · CHARX · JSON · TXT · MD · TAR · ZIP</span></button>
-    <div className="import-file-list">{files.map((file, index) => <div className="compact-row" key={`${file.name}-${index}`}><FileText size={17} /><span className="grow truncate">{file.name}</span><small>{bytes(file.size)}</small><IconButton label={`${file.name} 목록에서 제외`} disabled={task.busy} onClick={() => setFiles(current => current.filter((_, i) => i !== index))}><X size={15} /></IconButton></div>)}</div>
-    <ErrorNotice message={task.error} />{result && <div className="import-result"><strong>캐릭터 {result.projects.length}개 · 화풍 프리셋 {result.styles.length}개를 가져왔어요.</strong>{result.warnings.length > 0 && <ul>{result.warnings.map((warning, i) => <li key={i}>{warning}</li>)}</ul>}<p>상단 ‘AI 에이전트’나 연결한 MCP AI에게 시트 해석과 감정 표현 작성을 맡길 수 있어요. 가져온 화풍 프리셋은 설정의 ‘화풍·퀄리티’에서 직접 적용하세요.</p></div>}
+  const [files, setFiles] = useState<File[]>([]);
+  const [drag, setDrag] = useState(false);
+  const [result, setResult] = useState<{ projects: Project[]; styles: unknown[]; warnings: string[] } | null>(null);
+  const [backupFile, setBackupFile] = useState<File | null>(null);
+  const [createFolderFromBackup, setCreateFolderFromBackup] = useState(true);
+  const [uploadProgress, setUploadProgress] = useState<{ phase: 'uploading' | 'restoring'; loaded: number; total: number } | null>(null);
+  const [backupResult, setBackupResult] = useState<RestoreBundleResponse | null>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const backupInput = useRef<HTMLInputElement>(null);
+  const task = useTask(refresh);
+
+  function addFiles(newFiles: FileList | null) {
+    if (!newFiles) return;
+    const picked = Array.from(newFiles);
+    setFiles(current => [...current, ...picked.filter(file => !current.some(old => old.name === file.name && old.size === file.size))]);
+    setResult(null);
+  }
+  function pickBackupFile(newFiles: FileList | null) {
+    if (!newFiles?.length) return;
+    setBackupFile(newFiles[0]!);
+    setBackupResult(null);
+  }
+  const oversizedZip = files.find(file => /\.zip$/i.test(file.name) && (file.size > 200 * 1024 * 1024 || /-full-backup\.zip$/i.test(file.name)));
+
+  const hasDone = mode === 'standard' ? !!result : !!backupResult;
+  const canSubmit = mode === 'standard'
+    ? files.length > 0 && !result && validFolder
+    : Boolean(backupFile) && !backupResult && (createFolderFromBackup || validFolder);
+
+  const footerSummary = mode === 'standard'
+    ? (files.length > 0 ? `${files.length}개 · ${bytes(files.reduce((sum, file) => sum + file.size, 0))}` : '다중 파일 지원 (200 MB 이하)')
+    : (uploadProgress
+        ? (uploadProgress.phase === 'uploading'
+            ? `전송 중… ${uploadProgress.total > 0 ? Math.min(100, Math.round((uploadProgress.loaded / uploadProgress.total) * 100)) : 0}% (${bytes(uploadProgress.loaded)} / ${bytes(uploadProgress.total)})`
+            : '서버에서 캐릭터·이미지 복원 중…')
+        : (backupFile ? `${backupFile.name} · ${bytes(backupFile.size)}` : '2GB+ 대용량 ZIP64 백업 복원'));
+
+  return <Dialog
+    title="파일 가져오기"
+    subtitle="캐릭터 시트·카드·프리셋을 가져오거나, 대용량 폴더 백업(.zip)을 통째로 복원해요."
+    onClose={onClose}
+    footer={<>
+      <span className="muted">{footerSummary}</span>
+      <Button onClick={onClose}>{hasDone ? '닫기' : '취소'}</Button>
+      <Button
+        variant="primary"
+        disabled={!canSubmit}
+        busy={task.busy}
+        onClick={() => void task.run(async () => {
+          if (mode === 'standard') {
+            if (!validFolder) return;
+            const form = new FormData();
+            if (folderId) form.append('folderId', folderId);
+            files.forEach(file => form.append('files', file));
+            const imported = await api<{ projects: Project[]; styles: unknown[]; warnings: string[] }>('/api/import', 'POST', form);
+            setResult(imported);
+            await refresh();
+            onImported(imported.projects[0]?.id, imported.projects[0]?.folderId ?? null);
+          } else {
+            if (!backupFile || (!createFolderFromBackup && !validFolder)) return;
+            const form = new FormData();
+            form.append('createFolderFromBackup', createFolderFromBackup ? '1' : '0');
+            if (!createFolderFromBackup && folderId) form.append('folderId', folderId);
+            form.append('file', backupFile);
+            setUploadProgress({ phase: 'uploading', loaded: 0, total: backupFile.size });
+            try {
+              const restored = await uploadFormWithProgress<RestoreBundleResponse>(
+                '/api/folders/restore-bundle',
+                form,
+                (loaded, total) => {
+                  setUploadProgress(loaded >= total ? { phase: 'restoring', loaded, total } : { phase: 'uploading', loaded, total });
+                },
+              );
+              setBackupResult(restored);
+              await refresh();
+              onImported(restored.projects[0]?.id, restored.folderId);
+            } finally {
+              setUploadProgress(null);
+            }
+          }
+        })}
+      >
+        <FolderInput size={16} />{mode === 'standard' ? '가져오기' : '백업 복원'}
+      </Button>
+    </>}
+  >
+    <div className="filter-tabs" role="tablist" aria-label="가져오기 방식 선택">
+      <button type="button" role="tab" aria-selected={mode === 'standard'} className={mode === 'standard' ? 'active' : ''} disabled={task.busy} onClick={() => setMode('standard')}>일반 파일 가져오기</button>
+      <button type="button" role="tab" aria-selected={mode === 'backup'} className={mode === 'backup' ? 'active' : ''} disabled={task.busy} onClick={() => setMode('backup')}>폴더 백업(.zip) 복원 · 2GB+ 지원</button>
+    </div>
+
+    {mode === 'standard' ? (
+      <>
+        <FolderSelect folders={folders} value={folderId} onChange={setFolderId} disabled={task.busy || !!result} />
+        <input ref={input} type="file" className="visually-hidden" multiple accept=".png,.charx,.json,.txt,.md,.tar,.zip" onChange={event => { addFiles(event.target.files); event.target.value = ''; }} />
+        <button className={`dropzone ${drag ? 'dragging' : ''}`} onClick={() => input.current?.click()} onDragOver={event => { event.preventDefault(); setDrag(true); }} onDragLeave={() => setDrag(false)} onDrop={event => { event.preventDefault(); setDrag(false); addFiles(event.dataTransfer.files); }}><Upload size={30} /><strong>파일을 놓거나 선택하세요</strong><span>PNG · CHARX · JSON · TXT · MD · TAR · ZIP (소형 폴더 백업 포함)</span></button>
+        <div className="import-file-list">{files.map((file, index) => <div className="compact-row" key={`${file.name}-${index}`}><FileText size={17} /><span className="grow truncate">{file.name}</span><small>{bytes(file.size)}</small><IconButton label={`${file.name} 목록에서 제외`} disabled={task.busy} onClick={() => setFiles(current => current.filter((_, i) => i !== index))}><X size={15} /></IconButton></div>)}</div>
+        {oversizedZip && !result && (
+          <div className="inline-note" style={{ marginTop: '12px' }}>
+            <Archive size={16} />
+            <p className="grow"><strong>{oversizedZip.name}</strong> ({bytes(oversizedZip.size)})은 폴더 백업 파일이거나 200 MB를 넘어요. 대용량 스트리밍 복원 모드로 옮기면 메모리 부담 없이 바로 복원할 수 있어요.</p>
+            <Button onClick={() => { setBackupFile(oversizedZip); setBackupResult(null); setFiles(cur => cur.filter(f => f !== oversizedZip)); setMode('backup'); }}>백업 복원으로 전환</Button>
+          </div>
+        )}
+        <ErrorNotice message={task.error} />
+        {result && <div className="import-result"><strong>캐릭터 {result.projects.length}개 · 화풍 프리셋 {result.styles.length}개를 가져왔어요.</strong>{result.warnings.length > 0 && <ul>{result.warnings.map((warning, i) => <li key={i}>{warning}</li>)}</ul>}<p>상단 ‘AI 에이전트’나 연결한 MCP AI에게 시트 해석과 감정 표현 작성을 맡길 수 있어요. 가져온 화풍 프리셋은 설정의 ‘화풍·퀄리티’에서 직접 적용하세요.</p></div>}
+      </>
+    ) : (
+      <div className="stack">
+        <p className="field-hint">Nyoru Studio에서 <strong>폴더 내용물 통째로 내보내기(.zip)</strong>로 만든 백업 파일을 디스크 스트리밍으로 복원해요. 2GB·4GB 이상 ZIP64 파일도 안전하게 처리하며, 캐릭터 시트·프리셋·디자인·완성 이미지·참고 이미지를 그대로 되살려요.</p>
+        <label className="ref-dont-ask-row">
+          <input type="checkbox" checked={createFolderFromBackup} disabled={task.busy || !!backupResult} onChange={e => setCreateFolderFromBackup(e.target.checked)} />
+          <span>백업에 기록된 폴더 이름으로 새 폴더를 자동으로 만들기</span>
+        </label>
+        {!createFolderFromBackup && (
+          <FolderSelect folders={folders} value={folderId} onChange={setFolderId} label="복원할 대상 폴더" disabled={task.busy || !!backupResult} />
+        )}
+        <input ref={backupInput} type="file" className="visually-hidden" accept=".zip" onChange={event => { pickBackupFile(event.target.files); event.target.value = ''; }} />
+        <button className={`dropzone ${drag ? 'dragging' : ''}`} disabled={task.busy} onClick={() => backupInput.current?.click()} onDragOver={event => { event.preventDefault(); setDrag(true); }} onDragLeave={() => setDrag(false)} onDrop={event => { event.preventDefault(); setDrag(false); pickBackupFile(event.dataTransfer.files); }}>
+          <Archive size={30} />
+          <strong>{backupFile ? backupFile.name : '폴더 백업 ZIP 파일을 놓거나 선택하세요'}</strong>
+          <span>{backupFile ? `${bytes(backupFile.size)} · 클릭해서 다른 파일 선택` : '*-full-backup.zip · 최대 20 GB 스트리밍 복원'}</span>
+        </button>
+        {backupFile && !backupResult && (
+          <div className="compact-row">
+            <Archive size={17} />
+            <span className="grow truncate">{backupFile.name}</span>
+            <small>{bytes(backupFile.size)}</small>
+            <IconButton label="선택 취소" disabled={task.busy} onClick={() => setBackupFile(null)}><X size={15} /></IconButton>
+          </div>
+        )}
+        <ErrorNotice message={task.error} />
+        {backupResult && (
+          <div className="import-result">
+            <strong>
+              {backupResult.folder ? `폴더 “${backupResult.folder.name}” 생성 · ` : ''}
+              캐릭터 {backupResult.projects.length}명 · 이미지 {backupResult.restoredImages.toLocaleString()}장
+              {backupResult.restoredReferences > 0 ? ` · 참고 ${backupResult.restoredReferences}장` : ''}
+              {backupResult.styles.length > 0 ? ` · 화풍 ${backupResult.styles.length}개` : ''} 복원 완료!
+            </strong>
+            {backupResult.warnings.length > 0 && <ul>{backupResult.warnings.map((warning, i) => <li key={i}>{warning}</li>)}</ul>}
+          </div>
+        )}
+      </div>
+    )}
   </Dialog>;
 }
 
@@ -92,6 +239,8 @@ export function ExportDialog({ state, project: initialProject, folderId, folderP
   const [previewError, setPreviewError] = useState<string | null>(null);
   const previewReqSeq = useRef(0);
   const [result, setResult] = useState<ExportResult | null>(null);
+  const [bundleStatus, setBundleStatus] = useState('');
+  const [bundleError, setBundleError] = useState('');
   const task = useTask(); const openFolderTask = useTask();
   const assetById = new Map(state.assets.map(asset => [asset.id, asset]));
   const scopedProjects = scope === 'current'
@@ -194,10 +343,19 @@ export function ExportDialog({ state, project: initialProject, folderId, folderP
       </Field>
 
       {scope === 'folder' && folderExists && folderProjectIds.length > 0 && (
-        <div className="inline-note">
-          <Download size={16} />
-          <p className="grow">시트·프리셋 설정·원본 이미지까지 폴더 내용물을 통째로 백업하고 싶다면 오른쪽 버튼으로 바로 받을 수 있어요.</p>
-          <a className="button" href={`/api/folders/${targets.folderId ?? 'unfiled'}/export-bundle`} download><Download size={14} />폴더 통째로 백업 (.zip)</a>
+        <div className="stack" style={{ gap: '8px' }}>
+          <div className="inline-note">
+            <Download size={16} />
+            <p className="grow">시트·프리셋 설정·원본 이미지까지 폴더 내용물을 통째로 백업하고 싶다면 오른쪽 버튼으로 바로 받을 수 있어요. (2GB+ 대용량 ZIP64 스트리밍 지원)</p>
+            <FolderBundleDownloadButton
+              folderId={targets.folderId}
+              label="폴더 통째로 백업 (.zip)"
+              onStatus={setBundleStatus}
+              onError={setBundleError}
+            />
+          </div>
+          {bundleStatus && <p className="selection-notice" role="status" style={{ marginBottom: 0 }}>{bundleStatus}</p>}
+          <ErrorNotice message={bundleError} />
         </div>
       )}
 

@@ -5,11 +5,22 @@ import tar from 'tar-stream';
 import type { StylePreset } from '../shared/types.js';
 import { readSafeZip, validateArchiveEntryName } from './zip-safety.js';
 
-export interface ImportedPreset { key: string; label: string; prompt: string; negativePrompt?: string; enabled?: boolean }
-export interface ImportedImage { filename: string; buffer: Buffer; presetKey?: string; kind?: 'imported' | 'reference' }
+export interface ImportedPreset {
+  key: string; label: string; prompt: string; negativePrompt?: string; enabled?: boolean;
+  framing?: string; background?: string; width?: number | null; height?: number | null; seed?: number | null;
+  naturalLanguage?: string; interpretation?: string; designedByAi?: boolean;
+  detachCharacterDesign?: boolean; characterPosition?: { x: number; y: number } | null;
+  basePrompt?: string; useCharacterCoords?: boolean; characters?: unknown[];
+}
+export interface ImportedImage {
+  filename: string; buffer: Buffer; presetKey?: string; kind?: 'imported' | 'reference';
+  attach?: boolean; referenceIndex?: number;
+}
 export interface ImportedProject {
-  name: string; exportName?: string; sheet: string; characterTags?: string; negativeTags?: string;
-  presets?: ImportedPreset[]; images?: ImportedImage[]; references?: unknown[]; source?: string; raw?: unknown;
+  name: string; exportName?: string; sheet: string; characterTags?: string; characterNaturalLanguage?: string; negativeTags?: string;
+  presets?: ImportedPreset[]; images?: ImportedImage[]; references?: unknown[];
+  design?: unknown; companionCharacters?: unknown[]; originalId?: string; isNyoruBackup?: boolean;
+  source?: string; raw?: unknown;
 }
 export interface ImportResult { projects: ImportedProject[]; styles: Array<Omit<StylePreset, 'id'>>; warnings: string[] }
 export interface ImportLimits { inputBytes: number; unpackedBytes: number; entries: number; projects: number; metadataBytes: number }
@@ -232,6 +243,117 @@ function importCard(value: JsonObject, result: ImportResult, source: string, fil
   pushProject(result, project);
 }
 
+function sanitizeBackupSegment(raw: string, fallback: string): string {
+  return (raw || fallback).replace(/[<>:"/\\|?*\x00-\x1f]/gu, '_').replace(/[. ]+$/u, '').trim() || fallback;
+}
+
+function importNyoruStylePreset(value: unknown, result: ImportResult, source: string): boolean {
+  const entry = object(value);
+  if (!entry || typeof entry.name !== 'string' || typeof entry.stylePrompt !== 'string' || !('negativePrompt' in entry)) return false;
+  const generation = object(entry.generation);
+  result.styles.push({
+    name: str(entry.name) || '가져온 화풍',
+    stylePrompt: str(entry.stylePrompt),
+    qualityPrompt: str(entry.qualityPrompt),
+    suffixPrompt: str(entry.suffixPrompt),
+    negativePrompt: str(entry.negativePrompt),
+    ...(generation ? { generation: generation as StylePreset['generation'] } : {}),
+    source,
+    raw: value,
+  });
+  return true;
+}
+
+function isNyoruCharacterData(data: JsonObject): boolean {
+  return typeof data.name === 'string' && Array.isArray(data.presets) && ('characterTags' in data || 'exportName' in data || 'sheet' in data);
+}
+
+function importNyoruCharacter(data: JsonObject, result: ImportResult, source: string, files?: Archive, prefix = '') {
+  const name = str(data.name).trim() || stem(source);
+  const exportName = str(data.exportName).trim() || undefined;
+  let sheet = str(data.sheet);
+  if (!sheet.trim() && files) {
+    const sheetBuf = files.get(`${prefix}sheet.txt`);
+    if (sheetBuf) sheet = sheetBuf.toString('utf8').replace(/^\uFEFF/u, '');
+  }
+  const stemToPresetKey = new Map<string, string>();
+  const presets: ImportedPreset[] = [];
+  for (let i = 0; i < array(data.presets).length; i++) {
+    const p = object(array(data.presets)[i]);
+    if (!p) continue;
+    const rawKey = str(p.key).trim() || `scene_${String(i + 1).padStart(3, '0')}`;
+    const rawId = str(p.id).trim() || rawKey;
+    const label = str(p.label).trim() || rawKey;
+    const preset: ImportedPreset = {
+      key: rawKey,
+      label,
+      prompt: str(p.prompt),
+      negativePrompt: str(p.negativePrompt),
+      enabled: typeof p.enabled === 'boolean' ? p.enabled : true,
+      ...(typeof p.framing === 'string' ? { framing: p.framing } : {}),
+      ...(typeof p.background === 'string' ? { background: p.background } : {}),
+      ...(typeof p.width === 'number' || p.width === null ? { width: p.width as number | null } : {}),
+      ...(typeof p.height === 'number' || p.height === null ? { height: p.height as number | null } : {}),
+      ...(typeof p.seed === 'number' || p.seed === null ? { seed: p.seed as number | null } : {}),
+      ...(typeof p.naturalLanguage === 'string' ? { naturalLanguage: p.naturalLanguage } : {}),
+      ...(typeof p.interpretation === 'string' ? { interpretation: p.interpretation } : {}),
+      ...(typeof p.designedByAi === 'boolean' ? { designedByAi: p.designedByAi } : {}),
+      ...(typeof p.detachCharacterDesign === 'boolean' ? { detachCharacterDesign: p.detachCharacterDesign } : {}),
+      ...(object(p.characterPosition) && typeof (p.characterPosition as JsonObject).x === 'number' && typeof (p.characterPosition as JsonObject).y === 'number'
+        ? { characterPosition: { x: Number((p.characterPosition as JsonObject).x), y: Number((p.characterPosition as JsonObject).y) } }
+        : p.characterPosition === null ? { characterPosition: null } : {}),
+      ...(typeof p.basePrompt === 'string' ? { basePrompt: p.basePrompt } : {}),
+      ...(typeof p.useCharacterCoords === 'boolean' ? { useCharacterCoords: p.useCharacterCoords } : {}),
+      ...(Array.isArray(p.characters) ? { characters: p.characters } : {}),
+    };
+    presets.push(preset);
+    stemToPresetKey.set(sanitizeBackupSegment(rawKey, rawId).toLocaleLowerCase('en-US'), rawKey);
+    stemToPresetKey.set(rawKey.toLocaleLowerCase('en-US'), rawKey);
+  }
+  const images: ImportedImage[] = [];
+  if (files) {
+    const imgPrefix = `${prefix}images/`;
+    const refPrefix = `${prefix}references/`;
+    const refEntries: Array<{ index: number; filename: string; buffer: Buffer }> = [];
+    for (const [entryName, buf] of files) {
+      if (!imageExtension.test(entryName)) continue;
+      if (entryName.startsWith(imgPrefix)) {
+        const rel = entryName.slice(imgPrefix.length);
+        if (!rel || rel.includes('/')) continue;
+        const matchedKey = stemToPresetKey.get(stem(rel).toLocaleLowerCase('en-US'));
+        images.push({ filename: basename(rel), buffer: buf, presetKey: matchedKey, kind: 'imported', attach: Boolean(matchedKey) });
+      } else if (entryName.startsWith(refPrefix)) {
+        const rel = entryName.slice(refPrefix.length);
+        if (!rel || rel.includes('/')) continue;
+        const m = /^ref_(\d+)\.[^.]+$/iu.exec(rel);
+        const idx = m ? Number(m[1]) - 1 : refEntries.length;
+        refEntries.push({ index: idx, filename: basename(rel), buffer: buf });
+      }
+    }
+    refEntries.sort((a, b) => a.index - b.index);
+    for (const ref of refEntries) {
+      images.push({ filename: ref.filename, buffer: ref.buffer, kind: 'reference', referenceIndex: ref.index });
+    }
+  }
+  pushProject(result, {
+    name,
+    ...(exportName ? { exportName } : {}),
+    sheet,
+    characterTags: str(data.characterTags),
+    characterNaturalLanguage: str(data.characterNaturalLanguage),
+    negativeTags: str(data.negativeTags),
+    presets,
+    images,
+    references: array(data.references),
+    ...(object(data.design) ? { design: data.design } : {}),
+    ...(Array.isArray(data.companionCharacters) ? { companionCharacters: data.companionCharacters } : {}),
+    ...(str(data.id) ? { originalId: str(data.id) } : {}),
+    isNyoruBackup: true,
+    source,
+    raw: data,
+  });
+}
+
 function importJson(value: unknown, result: ImportResult, source: string, files?: Archive, prefix = '', depth = 0) {
   if (depth > 5) { warn(result, `${source}: 중첩 자료 구조가 너무 깊어 건너뛰었습니다.`); return; }
   if (Array.isArray(value)) {
@@ -242,6 +364,7 @@ function importJson(value: unknown, result: ImportResult, source: string, files?
   if (!data) { warn(result, `${source}: 지원하지 않는 JSON 구조입니다.`); return; }
   if (cardData(data)) { importCard(data, result, source, files, prefix); return; }
   if (object(data.scenes) && (object(data.presets) || Array.isArray(data.presets))) { importSDProject(data, result, source, files, prefix); return; }
+  if (isNyoruCharacterData(data)) { importNyoruCharacter(data, result, source, files, prefix); return; }
   if (importStyle(data, result, source)) { warn(result, '가져온 그림체는 후보로 저장하며 활성 공통 설정을 덮어쓰지 않습니다.'); return; }
   for (const key of ['characters', 'cards', 'projects']) {
     if (Array.isArray(data[key])) { importJson(data[key], result, source, files, prefix, depth + 1); return; }
@@ -280,6 +403,31 @@ function importArchive(files: Archive, result: ImportResult, source: string) {
     if (!known.includes(str(manifest?.type))) warn(result, `${name}: 지원하지 않는 백업 유형 ${str(manifest?.type)}입니다. 인식 가능한 프로젝트만 확인합니다.`);
     if (name === '_backup.json') warn(result, '전체 백업 중 프로젝트 자료만 가져옵니다. 계정·환경 설정·활성 그림체는 복원하지 않습니다.');
   }
+  const nyoruChars = [...files.keys()].filter(name => /(?:^|\/)character\.json$/iu.test(name));
+  if (nyoruChars.length) {
+    const folderJsonEntry = [...files.keys()].find(name => /(?:^|\/)folder\.json$/iu.test(name));
+    if (folderJsonEntry) {
+      try {
+        const folderMeta = object(json(files.get(folderJsonEntry)!));
+        if (folderMeta?.stylePreset && importNyoruStylePreset(folderMeta.stylePreset, result, `${source}/${folderJsonEntry}`)) {
+          warn(result, '백업에 포함된 폴더 화풍 프리셋은 후보로 저장했습니다. 활성 공통 설정은 덮어쓰지 않습니다.');
+        }
+      } catch (error) {
+        warn(result, `${folderJsonEntry}: ${(error as Error).message}`);
+      }
+    }
+    for (const entry of nyoruChars) {
+      const prefix = entry.includes('/') ? entry.slice(0, entry.lastIndexOf('/') + 1) : '';
+      try {
+        const parsed = object(json(files.get(entry)!));
+        if (parsed && isNyoruCharacterData(parsed)) importNyoruCharacter(parsed, result, `${source}/${entry}`, files, prefix);
+        else warn(result, `${entry}: Nyoru Studio 캐릭터 백업 형식이 아닙니다.`);
+      } catch (error) {
+        if (result.projects.length >= IMPORT_LIMITS.projects) throw error;
+        warn(result, `${entry}: ${(error as Error).message}`);
+      }
+    }
+  }
   const cards = [...files.keys()].filter(name => /(?:^|\/)card\.json$/iu.test(name));
   const projects = [...files.keys()].filter(name => /(?:^|\/)project\.json$/iu.test(name));
   const candidates = [...new Set([...cards, ...projects])];
@@ -293,7 +441,7 @@ function importArchive(files: Archive, result: ImportResult, source: string) {
     try { importJson(json(global), result, `${source}/global_presets.json`); }
     catch (error) { warn(result, `글로벌 프리셋을 읽지 못했습니다: ${(error as Error).message}`); }
   }
-  if (!candidates.length && !global) {
+  if (!nyoruChars.length && !candidates.length && !global) {
     const jsonFiles = [...files.keys()].filter(name => name.endsWith('.json') && !basename(name).startsWith('_'));
     for (const entry of jsonFiles) {
       try { importJson(json(files.get(entry)!), result, `${source}/${entry}`, undefined); }

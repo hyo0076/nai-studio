@@ -1,8 +1,87 @@
 import { useState } from 'react';
 import { Download, FolderPlus, Palette, RotateCcw, Save, Trash2 } from 'lucide-react';
 import type { Project, ProjectFolder, StylePreset } from '../shared/types';
-import { api } from './api';
+import { api, bytes, errorMessage } from './api';
 import { Button, Dialog, ErrorNotice, Field, useTask } from './components';
+
+interface FolderBundleInfo {
+  ok: true;
+  filename: string;
+  folderName: string;
+  characterCount: number;
+  fileCount: number;
+  totalBytes: number;
+  totalBytesStr: string;
+  useZip64: boolean;
+}
+
+export function FolderBundleDownloadButton({
+  folderId,
+  disabled = false,
+  label = '폴더 내용물 통째로 내보내기 (.zip)',
+  onStatus,
+  onError,
+}: {
+  folderId: string | null;
+  disabled?: boolean;
+  label?: string;
+  onStatus?: (message: string) => void;
+  onError?: (message: string) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState('');
+  const [error, setError] = useState('');
+
+  async function handleDownload() {
+    if (disabled || busy) return;
+    setBusy(true);
+    setError('');
+    setStatus('');
+    onError?.('');
+    onStatus?.('');
+    try {
+      const encodedId = folderId ?? 'unfiled';
+      const info = await api<FolderBundleInfo>(`/api/folders/${encodedId}/export-bundle/info`);
+      const summary = `백업 다운로드 시작됨 · ${info.characterCount}명 · ${info.fileCount.toLocaleString()}개 파일 · ${bytes(info.totalBytes)}${info.useZip64 ? ' (ZIP64)' : ''}`;
+      setStatus(summary);
+      onStatus?.(summary);
+      const link = document.createElement('a');
+      link.href = `/api/folders/${encodedId}/export-bundle`;
+      link.download = info.filename;
+      link.rel = 'noopener';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    } catch (err) {
+      const message = errorMessage(err);
+      setError(message);
+      onError?.(message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const externalFeedback = Boolean(onStatus || onError);
+  if (externalFeedback) {
+    return (
+      <Button disabled={disabled} busy={busy} onClick={() => void handleDownload()}>
+        <Download size={15} />{busy ? '백업 준비 중…' : label}
+      </Button>
+    );
+  }
+
+  return (
+    <div className="stack" style={{ gap: '8px' }}>
+      <div className="button-row end">
+        <Button disabled={disabled} busy={busy} onClick={() => void handleDownload()}>
+          <Download size={15} />{busy ? '백업 준비 중…' : label}
+        </Button>
+      </div>
+      {status && <p className="selection-notice" role="status" style={{ marginBottom: 0 }}>{status}</p>}
+      <ErrorNotice message={error} />
+    </div>
+  );
+}
 
 export function FolderSelect({ folders, value, onChange, label = '저장할 폴더', disabled = false }: { folders: ProjectFolder[]; value: string | null; onChange: (id: string | null) => void; label?: string; disabled?: boolean }) {
   const missing = value !== null && !folders.some(folder => folder.id === value);
@@ -55,18 +134,8 @@ export function FolderDialog({ folder, count, styles = [], onOpenRollback, onClo
       <div className="section-heading">
         <h3>폴더 내용물 통째로 내보내기</h3>
       </div>
-      <p className="field-hint">이 폴더 안의 캐릭터 시트·프리셋 설정·완성 이미지·참고 이미지를 하나의 ZIP 파일로 통째로 백업해요.</p>
-      <div className="button-row end">
-        <a
-          className={`button ${count === 0 ? 'disabled' : ''}`}
-          href={count > 0 ? `/api/folders/${folder.id}/export-bundle` : undefined}
-          download
-          aria-disabled={count === 0}
-          onClick={event => { if (count === 0) event.preventDefault(); }}
-        >
-          <Download size={15} />폴더 내용물 통째로 내보내기 (.zip)
-        </a>
-      </div>
+      <p className="field-hint">이 폴더 안의 캐릭터 시트·프리셋 설정·완성 이미지·참고 이미지를 무압축 스트리밍 ZIP64 파일로 통째로 백업해요. 2GB·4GB 이상 대용량 폴더도 메모리 부담 없이 바로 받을 수 있고, [파일 가져오기 → 폴더 백업 복원]으로 그대로 복원할 수 있어요.</p>
+      <FolderBundleDownloadButton folderId={folder.id} disabled={count === 0} />
     </section>}
     {folder && <div className="folder-delete-section">
       <p><strong>폴더만 삭제</strong>하면 캐릭터 {count}명과 에셋은 미분류에 안전하게 남아요.</p>
