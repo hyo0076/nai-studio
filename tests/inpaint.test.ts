@@ -104,7 +104,7 @@ test('buildPayload builds valid V4.5, V5 Full Transparent, and V5 Curated infill
 
 test('Shared mask library supports Scenario 1 (shared base+mask batch), Scenario 2 (per-preset image+mask), persistence after gen, storage protection, and AI plan preservation', async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'nai-inpaint-e2e-'));
-  const store = new Store(dir);
+  const store = new Store(dir, Buffer.alloc(32, 41));
   const resultPng = await makeRgbaImage(512, 512, 1);
   const receivedInpaints: Array<{ prompt: string; inpaint?: GenerationInpaint }> = [];
   const studio = new Studio(store, {
@@ -373,7 +373,7 @@ test('Inpaint masks are quantized to 8x8 latent grid blocks in buildPayload (wit
 
   // 3. Studio.createMask saves 8x8-aligned 4-channel RGBA PNG on disk
   const dir = mkdtempSync(path.join(os.tmpdir(), 'nai-inpaint-grid-'));
-  const store = new Store(dir);
+  const store = new Store(dir, Buffer.alloc(32, 42));
   const studio = new Studio(store);
   try {
     const saved = await studio.createMask({
@@ -449,7 +449,7 @@ test('Inpaint cutout output modes (cutout_transparent and cutout_white) isolate 
 
   // 3. End-to-end Studio tick() with cutout_transparent + keepFullInHistory=true, then cutout_white + keepFullInHistory=false
   const dir = mkdtempSync(path.join(os.tmpdir(), 'nai-inpaint-cutout-'));
-  const store = new Store(dir);
+  const store = new Store(dir, Buffer.alloc(32, 43));
   const studio = new Studio(store, {
     subscription: async () => ({ active: true, tier: 3, quota: 100, unavailable: false, anlas: 1000 }),
     generate: async () => ({ buffer: genPng, mime: 'image/png' }),

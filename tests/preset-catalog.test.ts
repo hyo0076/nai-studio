@@ -32,7 +32,11 @@ test('catalog upgrade seeds OFF, preserves existing data and remembers edited mo
     assert.throws(() => studio.readEnabledModule({ moduleId }), /OFF/);
     await assert.rejects(runAutomation(studio, 'add_preset_pack', { projectId: project.id, packId: 'emotion_mega', sourceRevision: project.revision }), /OFF/);
     const brief = buildDesignBrief(project, store.settings, store.list<GuideModule>('modules'));
-    assert.ok(!JSON.stringify(brief).includes(moduleId));
+    assert.ok(!brief.availableModules.some(m => m.id === moduleId));
+    const disabledEntry = brief.disabledModules.find(m => m.id === moduleId);
+    assert.ok(disabledEntry, 'OFF module metadata should be exposed in disabledModules for user recommendation');
+    assert.equal('content' in disabledEntry, false);
+    assert.ok(!JSON.stringify(brief).includes('emotion_mega'), 'OFF module content must never leak into brief');
     assert.ok(!brief.instructions.includes('그라데이션'));
 
     const edited = { ...mod, enabled: true, content: `${mod.content}\n사용자 메모` };

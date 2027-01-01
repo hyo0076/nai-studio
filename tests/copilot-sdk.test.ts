@@ -296,7 +296,7 @@ test('built-in AI agent executes test, chat tool calls, follow-up turns, and fol
     fakeRuntime.onRun = async (opts) => {
       const toolNames = opts.tools.map(t => t.name);
       assert.ok(toolNames.includes('create_folder'));
-      assert.ok(toolNames.includes('list_characters'));
+      assert.ok(toolNames.includes('inspect_studio'));
       assert.equal(toolNames.some(n => /bash|shell|exec|read_file|write_file/i.test(n)), false);
 
       const createFolder = opts.tools.find(t => t.name === 'create_folder')!;

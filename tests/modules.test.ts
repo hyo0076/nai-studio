@@ -5,9 +5,11 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { BUILTIN_MODULE_VERSION, Store } from '../src/server/store.js';
-import { buildDesignBrief, BUILTIN_WORKFLOW_MODULE_ID, DEFAULT_GUIDE_MODULES, DESIGN_WORKFLOW } from '../src/server/design-workflow.js';
+import { buildDesignBrief, BUILTIN_ADVANCED_PROMPTING_MODULE_ID, BUILTIN_EMERGENCY_CHECKLIST_MODULE_ID, BUILTIN_WORKFLOW_MODULE_ID, DEFAULT_GUIDE_MODULES, DESIGN_WORKFLOW } from '../src/server/design-workflow.js';
 import { Studio } from '../src/server/studio.js';
 import { isNewerVersion, normalizeGithubRepo } from '../src/server/updater.js';
+import { buildCompactBriefForAgent, buildDynamicChatContextNote } from '../src/server/llm-tools.js';
+import { inspectPromptPlan } from '../src/server/prompt-policy.js';
 import { mechanicalPlan } from './helpers.js';
 import sharp from 'sharp';
 import type { GuideModule, Job } from '../src/shared/types.js';
@@ -58,17 +60,27 @@ test('default guide modules seed, edit, toggle, and flow into get_design_brief',
     assert.ok(listedMod);
     assert.equal('content' in listedMod, false);
     assert.ok(!brief.availableModules.some(m => m.id === 'custom-disabled'));
+    // disabledModules exposes metadata ONLY (no content!) so AI can recommend enabling helpful OFF modules
+    const offMod = brief.disabledModules.find(m => m.id === 'custom-disabled');
+    assert.ok(offMod);
+    assert.equal('content' in offMod, false);
+    assert.equal(JSON.stringify(brief).includes('SHOULD_NOT_APPEAR'), false);
+    assert.ok(brief.disabledModules.some(m => m.id === BUILTIN_ADVANCED_PROMPTING_MODULE_ID));
+    assert.ok(brief.instructions.includes('disabledModules'));
 
     // list_modules / read_module allow ON modules (by id or name) and strictly block OFF modules
     const onList = studio.listEnabledModules();
     assert.ok(onList.some(m => m.id === 'custom-pose-guide'));
     assert.ok(!onList.some(m => m.id === 'custom-disabled'));
+    const offList = studio.listDisabledModules();
+    assert.ok(offList.some(m => m.id === 'custom-disabled'));
+    assert.equal(JSON.stringify(offList).includes('SHOULD_NOT_APPEAR'), false);
     const readById = studio.readEnabledModule({ moduleId: 'custom-pose-guide' });
     assert.ok(readById.content.includes('specific_tag_a'));
     const readByName = studio.readEnabledModule({ moduleId: '구도·태그 가이드' });
     assert.equal(readByName.id, 'custom-pose-guide');
     assert.throws(() => studio.readEnabledModule({ moduleId: 'custom-disabled' }), /비활성화\(OFF\)/);
-    assert.throws(() => studio.readEnabledModule({ moduleId: '비활성 모듈' }), /비활성화\(OFF\)/);
+    assert.throws(() => studio.readEnabledModule({ moduleId: '비활성 모듈' }), /\[모듈\]/);
 
     // Resetting built-in restores DESIGN_WORKFLOW
     const def = DEFAULT_GUIDE_MODULES.find(m => m.id === BUILTIN_WORKFLOW_MODULE_ID)!;
@@ -457,6 +469,97 @@ test('Store auto-upgrades unmodified legacy built-in workflow module while prese
     const preserved = store.get<GuideModule>('modules', BUILTIN_WORKFLOW_MODULE_ID)!;
     assert.equal(preserved.content, 'USER_CUSTOM_WORKFLOW_OVERRIDE');
     assert.equal(preserved.userEdited, true);
+
+    // 4. Unmodified v4 advanced prompting module auto-upgrades to v5 with Clothing Physics & Exposure Mechanics while preserving enabled state
+    const adv = store.get<GuideModule>('modules', BUILTIN_ADVANCED_PROMPTING_MODULE_ID)!;
+    store.put<GuideModule>('modules', {
+      ...adv,
+      content: 'OLD_V4_ADVANCED_CONTENT',
+      enabled: true,
+      userEdited: false,
+      builtinVersion: 4,
+    });
+    store.close();
+
+    store = new Store(dir, key);
+    const upgradedAdv = store.get<GuideModule>('modules', BUILTIN_ADVANCED_PROMPTING_MODULE_ID)!;
+    assert.equal(upgradedAdv.enabled, true);
+    assert.equal(upgradedAdv.builtinVersion, BUILTIN_MODULE_VERSION);
+    assert.equal(upgradedAdv.userEdited, false);
+    assert.ok(upgradedAdv.content.includes('Clothing Physics & Exposure Mechanics'));
+    assert.ok(upgradedAdv.content.includes('pants around ankles'));
+    assert.ok(upgradedAdv.content.includes('shirt partially removed'));
+
+    // 5. Built-in emergency checklist module seeds enabled by default with 500-char negative cap & tool audit rules
+    const emergency = store.get<GuideModule>('modules', BUILTIN_EMERGENCY_CHECKLIST_MODULE_ID)!;
+    assert.ok(emergency);
+    assert.equal(emergency.name, '주인님이 열받았을 때 체크리스트');
+    assert.equal(emergency.enabled, true);
+    assert.equal(emergency.builtin, true);
+    assert.ok(emergency.content.includes('500 characters') || emergency.content.includes('500자'));
+    assert.ok(emergency.content.includes('preview_compiled_prompts'));
+    assert.ok(emergency.content.includes('lookup_prompt_tags'));
+    assert.ok(emergency.content.includes('disabledModules'));
+    assert.ok(emergency.content.includes('builtin-advanced-nai-prompting'));
+    assert.ok(emergency.content.includes('activeStylePrompts'));
+    assert.ok(emergency.content.includes('pixel art'));
+    store.close();
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('read-only active style prompts propagate from character/folder style presets into briefs, chat context, and inspectPromptPlan', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-style-readonly-'));
+  try {
+    const store = new Store(dir, randomBytes(32));
+    const studio = new Studio(store, { startWorker: false });
+    studio.saveSettings({
+      allowAiStyleEdit: false,
+      stylePrompt: 'artist:default_anime',
+      qualityPrompt: 'best quality',
+      suffixPrompt: '',
+      negativePrompt: 'blurry',
+    });
+    const pixelStyle = store.put('styles', {
+      id: 'style-pixel-16bit',
+      name: '16비트 픽셀 화풍',
+      stylePrompt: 'pixel art, 16-bit, dot art',
+      qualityPrompt: 'crisp pixel grid',
+      suffixPrompt: 'retro palette',
+      negativePrompt: 'blurry, jpeg artifacts',
+    });
+    const folder = studio.createFolder({ name: '도트 게임 폴더' });
+    const project = studio.createProject({ name: '도트 용사', sheet: '짧은 은발, 용사', folderId: folder.id, includeDefaultPresets: true });
+    studio.applyFolderStyle(folder.id, { stylePresetId: pixelStyle.id });
+    const refreshed = studio.project(project.id);
+
+    // 1. Compact brief for built-in single/folder agent sees character's resolved pixel art style as read-only + OFF modules metadata
+    const compact = buildCompactBriefForAgent(studio, refreshed);
+    assert.equal(compact.compactBrief.activeStylePrompts.readOnly, true);
+    assert.equal(compact.compactBrief.activeStylePrompts.presetName, '16비트 픽셀 화풍');
+    assert.equal(compact.compactBrief.activeStylePrompts.stylePrompt, 'pixel art, 16-bit, dot art');
+    assert.equal(compact.compactBrief.settingsSummary.stylePrompt, 'pixel art, 16-bit, dot art');
+    assert.ok(compact.compactBrief.disabledModules?.some(m => m.id === BUILTIN_ADVANCED_PROMPTING_MODULE_ID));
+    assert.ok(compact.systemPrompt.includes('Active Style Prompts (READ-ONLY)'));
+
+    // 2. Dynamic chat context note resolves selected character's pixel art preset (and folder preset when no character selected)
+    const charCtx = buildDynamicChatContextNote(studio, { folderId: folder.id, projectId: refreshed.id });
+    assert.match(charCtx, /캐릭터 화풍: 16비트 픽셀 화풍/u);
+    assert.match(charCtx, /pixel art, 16-bit, dot art/u);
+    const folderCtx = buildDynamicChatContextNote(studio, { folderId: folder.id });
+    assert.match(folderCtx, /폴더 화풍: 16비트 픽셀 화풍/u);
+    assert.match(folderCtx, /pixel art, 16-bit, dot art/u);
+
+    // 3. inspectPromptPlan flags character/preset negatives that contradict the active pixel art style
+    const resolvedSettings = studio.resolveProjectSettings(refreshed);
+    const plan = mechanicalPlan(refreshed, resolvedSettings);
+    plan.negativeTags = 'pixelated, glasses';
+    plan.presets[0] = { ...plan.presets[0]!, negativePrompt: 'pixel art' };
+    const issues = inspectPromptPlan(plan, resolvedSettings);
+    assert.ok(issues.some(i => i.field === 'negativeTags' && i.severity === 'review' && /pixelated/i.test(i.message)));
+    assert.ok(issues.some(i => i.field.endsWith('.negativePrompt') && i.severity === 'review' && /pixel art/i.test(i.message)));
+
     store.close();
   } finally {
     try { rmSync(dir, { recursive: true, force: true }); } catch {}

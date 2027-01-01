@@ -54,6 +54,85 @@ function bareTags(value: string): Set<string> {
   return new Set(value.replace(/[-+]?\d+(?:\.\d+)?::|::|[{}\[\]]/g, '').split(',').map(tag => tag.trim().toLowerCase()).filter(Boolean));
 }
 
+const STYLE_NEGATIVE_FAMILIES: Array<{ styleRe: RegExp; negRe: RegExp }> = [
+  {
+    styleRe: /\b(?:pixel\s*art|pixelated|dot\s*art|8-?bit|16-?bit|pixel\s*sprite|sprite\s*art)\b/i,
+    negRe: /\b(?:pixel\s*art|pixelated|pixels?|dot\s*art|mosaic|lowres|8-?bit|16-?bit|retro)\b/gi,
+  },
+  {
+    styleRe: /\b(?:monochrome|greyscale|grayscale|black\s*and\s*white|spot\s*color)\b/i,
+    negRe: /\b(?:monochrome|greyscale|grayscale|black\s*and\s*white)\b/gi,
+  },
+  {
+    styleRe: /\b(?:sketch|rough\s*sketch|pencil|graphite|lineart|ink\s*drawing|oekaki)\b/i,
+    negRe: /\b(?:sketch|rough\s*sketch|unfinished|pencil|lineart|messy\s*lines|oekaki)\b/gi,
+  },
+  {
+    styleRe: /\b(?:watercolor|oil\s*painting|painterly|gouache|impasto|traditional\s*media|acrylic\s*paint)\b/i,
+    negRe: /\b(?:watercolor|oil\s*painting|painterly|gouache|traditional\s*media|brushstrokes)\b/gi,
+  },
+  {
+    styleRe: /\b(?:3d|cgi|3d\s*render|photorealistic|realistic|blender)\b/i,
+    negRe: /\b(?:3d|cgi|3d\s*render|photorealistic|realistic|photo)\b/gi,
+  },
+  {
+    styleRe: /\b(?:chibi|super\s*deformed)\b/i,
+    negRe: /\b(?:chibi|super\s*deformed)\b/gi,
+  },
+  {
+    styleRe: /\b(?:retro\s*artstyle|1980s|1990s|1970s|vintage|classic\s*anime)\b/i,
+    negRe: /\b(?:retro\s*artstyle|retro|1980s|1990s|vintage)\b/gi,
+  },
+  {
+    styleRe: /\b(?:flat\s*color|cel\s*shading)\b/i,
+    negRe: /\b(?:flat\s*color|cel\s*shading)\b/gi,
+  },
+  {
+    styleRe: /\b(?:thick\s*outlines|bold\s*lineart)\b/i,
+    negRe: /\b(?:thick\s*outlines|bold\s*lineart|heavy\s*lines)\b/gi,
+  },
+  {
+    styleRe: /\b(?:no\s*lineart|lineless)\b/i,
+    negRe: /\b(?:no\s*lineart|lineless)\b/gi,
+  },
+  {
+    styleRe: /\bsepia\b/i,
+    negRe: /\bsepia\b/gi,
+  },
+];
+
+/**
+ * Detect character/preset negative tags that directly contradict or cancel out the user's active
+ * style/quality/suffix prompts (e.g. putting "pixel art" or "pixelated" into negatives when active style is pixel art).
+ */
+export function findStyleNegativeConflicts(
+  settings: Pick<Settings, 'stylePrompt' | 'qualityPrompt' | 'suffixPrompt'>,
+  negativeText: string,
+): string[] {
+  const activeStyleSource = [settings.stylePrompt, settings.qualityPrompt, settings.suffixPrompt]
+    .map(part => (part ?? '').trim())
+    .filter(Boolean)
+    .join(', ');
+  if (!activeStyleSource || !negativeText.trim()) return [];
+  const conflicts = new Set<string>();
+  const styleBare = bareTags(activeStyleSource);
+  const negBare = bareTags(negativeText);
+  for (const tag of negBare) {
+    if (tag.length >= 2 && styleBare.has(tag)) conflicts.add(tag);
+  }
+  const strippedStyle = activeStyleSource.replace(/[-+]?\d+(?:\.\d+)?::|::|[{}\[\]]/g, ' ');
+  const strippedNeg = negativeText.replace(/[-+]?\d+(?:\.\d+)?::|::|[{}\[\]]/g, ' ');
+  for (const family of STYLE_NEGATIVE_FAMILIES) {
+    if (!family.styleRe.test(strippedStyle)) continue;
+    const copy = new RegExp(family.negRe.source, family.negRe.flags);
+    let m: RegExpExecArray | null;
+    while ((m = copy.exec(strippedNeg)) !== null) {
+      conflicts.add(m[0].trim().toLowerCase());
+    }
+  }
+  return [...conflicts];
+}
+
 export function inspectPromptPlan(plan: PromptPlan, settings: Settings): PromptIssue[] {
   const issues: PromptIssue[] = [];
   const allowBackground = settings.background === 'ai';
@@ -66,6 +145,14 @@ export function inspectPromptPlan(plan: PromptPlan, settings: Settings): PromptI
     issues.push(...naturalLanguageIssues(plan.design.naturalLanguage ?? '', 'design.naturalLanguage'));
   }
   issues.push(...tagIssues(plan.negativeTags ?? '', 'negativeTags'));
+  const charStyleNegConflicts = findStyleNegativeConflicts(settings, plan.negativeTags ?? '');
+  if (charStyleNegConflicts.length > 0) {
+    issues.push({
+      field: 'negativeTags',
+      severity: 'review',
+      message: `활성 화풍·퀄리티 프롬프트와 충돌하는 태그(${charStyleNegConflicts.slice(0, 6).join(', ')})가 캐릭터 negativeTags에 들어 있습니다. 화풍이 상쇄되므로 제거하세요.`,
+    });
+  }
   for (const [idx, comp] of (plan.companionCharacters ?? []).entries()) {
     issues.push(
       ...tagIssues(comp.characterTags ?? '', `companionCharacters[${idx}].characterTags`),
@@ -96,6 +183,14 @@ export function inspectPromptPlan(plan: PromptPlan, settings: Settings): PromptI
     const positive = bareTags(`${commonTags}, ${preset.prompt}`);
     const negative = bareTags(`${plan.negativeTags ?? ''}, ${preset.negativePrompt ?? ''}`);
     for (const tag of positive) if (negative.has(tag)) issues.push({ field, severity: 'review', message: `“${tag}”가 캐릭터의 긍정·부정 지시에 동시에 있어요. 의도한 표현인지 확인하세요.` });
+    const presetStyleNegConflicts = findStyleNegativeConflicts(settings, preset.negativePrompt ?? '');
+    if (presetStyleNegConflicts.length > 0) {
+      issues.push({
+        field: `${field}.negativePrompt`,
+        severity: 'review',
+        message: `활성 화풍·퀄리티 프롬프트와 충돌하는 태그(${presetStyleNegConflicts.slice(0, 6).join(', ')})가 프리셋 negativePrompt에 들어 있습니다. 화풍을 망가뜨리므로 제거하세요.`,
+      });
+    }
     for (const [a, b] of [['open mouth', 'closed mouth'], ['eyes closed', 'wide-eyed'], ['tareme', 'tsurime'], ['looking at viewer', 'averting eyes']]) {
       if (positive.has(a!) && positive.has(b!)) issues.push({ field, severity: 'review', message: `“${a}”와 “${b}”가 함께 있어요. 고정 구조와 일시적인 감정을 구분하고 의도한 비대칭이 아니라면 정리하세요.` });
     }

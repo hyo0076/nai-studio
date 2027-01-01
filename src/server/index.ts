@@ -549,18 +549,10 @@ export async function runAutomation(studio:Studio,tool:string,args:unknown,llmAg
       if(Buffer.byteLength(JSON.stringify(result),'utf8')>40_000)throw new StudioError(`목록이 응답 크기 제한을 넘습니다(대상 ${matching.length}명). 같은 folderId 필터를 유지하고 limit:10, offset:${offset}으로 다시 조회한 뒤 offset을 10씩 늘려 빈 배열까지 읽으세요.`,413);
       return result;
     }
-    case 'read_character':{
-      const p=studio.project(z.object({projectId:name}).strict().parse(args).projectId);
-      const s=studio.resolveProjectSettings(p);
-      const assetIdSet=studio.store.listAssetIds();
-      const unseenSet=studio.store.unseenAssetIdSet(assetIdSet);
-      const presetStatusSummary=studio.store.presetStatusSummary(p,assetIdSet,unseenSet);
-      const presets=p.presets.map(slot=>{
-        const completed=Boolean(slot.resultAssetId&&assetIdSet.has(slot.resultAssetId));
-        return {...slot,hasImage:completed,assetStatus:completed?('completed' as const):('uncreated' as const),hasAlert:Boolean(completed&&slot.resultAssetId&&unseenSet.has(slot.resultAssetId))};
-      });
-      return {...p,presets,presetStatusSummary,sourceRevision:p.revision,sourceFingerprint:designSourceFingerprint(p),targetModel:s.model,promptContextFingerprint:promptContextFingerprint(s)};
-    }
+    case 'inspect_studio':
+      return studio.inspectStudio(args, { maxResponseBytes: 38_000 });
+    case 'read_character':
+      return studio.readCharactersFiltered(args);
     case 'get_design_brief':{
       const proj=studio.project(z.object({projectId:name}).strict().parse(args).projectId);
       const st=studio.resolveProjectStyle(proj);
@@ -592,8 +584,11 @@ export async function runAutomation(studio:Studio,tool:string,args:unknown,llmAg
     }
     case 'clone_presets_from_character':{
       const res=studio.clonePresetsFromCharacter(args);
+      if('batch' in res){
+        return { ok:true, mode:res.mode, targetCount:res.targetCount, results:res.results };
+      }
       return {
-        ok:true,projectId:res.project.id,mode:res.mode,matched:res.matched,updated:res.updated,added:res.added,skipped:res.skipped,totalPresets:res.totalPresets,
+        ok:true,projectId:res.project.id,mode:res.mode,matched:res.matched,updated:res.updated,added:res.added,skipped:res.skipped,pruned:res.pruned,totalPresets:res.totalPresets,
         revision:res.project.revision,sourceRevision:res.project.revision,
         sourceFingerprint:designSourceFingerprint(res.project),
         ...('poseGuardNote' in res && res.poseGuardNote ? { poseGuardNote: res.poseGuardNote } : {}),
@@ -605,14 +600,22 @@ export async function runAutomation(studio:Studio,tool:string,args:unknown,llmAg
       return {ok:true,projectId:res.project.id,renamed:res.renamed,sourceRevision:res.project.revision,sourceFingerprint:designSourceFingerprint(res.project)};
     }
     case 'manage_references':return studio.manageReferences(manageReferencesSchema.extend({folderId:mcpFolderId.optional()}).parse(args));
-    case 'delete_presets':{const spec=z.object({projectId:name,all:z.boolean().optional(),presetIds:z.array(name).min(1).max(1000).optional()}).strict().parse(args);const res=studio.deletePresets(spec.projectId,{all:spec.all,presetIds:spec.presetIds});const latest=studio.project(spec.projectId);return {...res,sourceRevision:latest.revision,sourceFingerprint:designSourceFingerprint(latest)};}
+    case 'delete_presets':return studio.deletePresetsBatch(args);
     case 'set_preset_seed':{const spec=z.object({projectId:name,presetKey:z.string().min(1),seed:z.number().nullable().optional()}).strict().parse(args);const preset=studio.setPresetSeed(args);const latest=studio.project(spec.projectId);return {preset,sourceRevision:latest.revision,sourceFingerprint:designSourceFingerprint(latest)};}
     case 'update_style_prompts':return studio.updateStylePromptsByAgent(args);
-    case 'list_modules':z.object({}).strict().parse(args);return {modules:studio.listEnabledModules(),note:'현재 ON(활성) 상태인 모듈 목록입니다. 필요한 모듈의 본문은 read_module(moduleId)로 읽어 참고하세요. OFF 모듈은 숨겨져 있으며 읽을 수 없습니다.'};
+    case 'list_modules':{
+      z.object({}).strict().parse(args);
+      const disabledModules=studio.listDisabledModules();
+      return {
+        modules:studio.listEnabledModules(),
+        ...(disabledModules.length?{disabledModules}:{}),
+        note:'modules는 현재 ON(활성) 상태인 모듈 목록(read_module로 본문 열람 가능)입니다. disabledModules는 현재 OFF(비활성) 상태인 모듈의 이름·설명 메타데이터만 제공하며 본문은 읽을 수 없습니다. 현재 작업이나 문제 해결(NSFW·의복 역학, 수인/퍼리, 프리셋 묶음, 오프라인 태그 사전 등)에 도움이 되는 모듈이 OFF라면 사용자에게 상단 [모듈]에서 켜(ON) 두면 더 많은 정보를 참고할 수 있다고 안내하세요.',
+      };
+    }
     case 'read_module':return studio.readEnabledModule(args);
     case 'add_preset_pack':return studio.addPresetPack(args);
     case 'lookup_prompt_tags':return lookupPromptTags(tagLookupSchema.parse(args), fetch, studio.tagLookupOptions());
-    case 'get_generation_settings':z.object({}).strict().parse(args);return {settings:studio.store.settings,emotions:EMOTIONS.map(([key,label])=>({key,label})),note:studio.store.settings.allowAiStyleEdit?'사용자가 AI 화풍·퀄리티 수정을 허용했습니다. 사용자가 그림체·화풍·퀄리티 작성을 요청하면 update_style_prompts 도구로 공통 화풍·퀄리티를 변경할 수 있습니다.':'사용자 전용 설정입니다. AI 화풍 수정이 잠겨 있으므로 변경하거나 캐릭터 태그에 화풍을 덮어쓰면 안 됩니다.'};
+    case 'get_generation_settings':z.object({}).strict().parse(args);return {settings:studio.store.settings,emotions:EMOTIONS.map(([key,label])=>({key,label})),note:studio.store.settings.allowAiStyleEdit?'사용자가 AI 화풍·퀄리티 수정을 허용했습니다. 사용자가 그림체·화풍·퀄리티 작성을 요청하면 update_style_prompts 도구로 공통 화풍·퀄리티를 변경할 수 있습니다. 네거티브 작성 전 활성 화풍 요소를 확인해 충돌 태그를 넣지 마세요.':'사용자 전용 설정입니다(화풍 수정 잠금 · 읽기 전용). stylePrompt·qualityPrompt·suffixPrompt·negativePrompt를 수정하거나 캐릭터 태그에 화풍을 덮어쓸 수는 없지만, 반드시 내용을 읽고 확인하여 활성 화풍 요소(예: pixel art, sketch, monochrome, watercolor 등)를 캐릭터/프리셋 네거티브에 잘못 넣지 않도록 하세요.'};
     case 'queue_generation':return studio.enqueueAgent(batchSchema.parse(args));
     case 'get_queue_status':z.object({}).strict().parse(args);return {paused:studio.store.paused,activeAccountId:studio.store.meta('activeAccountId'),jobs:studio.store.list<Job>('jobs').map(j=>({id:j.id,batchId:j.batchId,projectId:j.projectId,presetId:j.presetId,projectName:j.projectName,presetLabel:j.presetLabel,status:j.status,error:j.error,assetId:j.assetId})),accounts:studio.store.accounts().map(a=>({id:a.id,name:a.name,status:a.status,quota:a.quota}))};
     case 'pause_generation':z.object({}).strict().parse(args);return studio.pause();

@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Archive, ArrowUpToLine, ChevronLeft, ChevronRight, ChevronsUp, Download, FileText, FolderInput, FolderOpen, ImagePlus, Pause, Play, Plus, RotateCcw, Sparkles, Trash2, Upload, X } from 'lucide-react';
-import { DEFAULT_PIXEL_ART_OPTIONS, PIXEL_ART_PRESETS, WEBP_EXPORT_PRESETS, type ExportResult, type JobStatus, type PixelArtDitherMode, type PixelArtFormat, type PixelArtOptions, type PixelArtPaletteMode, type Project, type ProjectFolder, type StudioState } from '../shared/types';
+import { DEFAULT_PIXEL_ART_OPTIONS, PIXEL_ART_PRESETS, WEBP_EXPORT_PRESETS, type Asset, type ExportResult, type JobStatus, type PixelArtDitherMode, type PixelArtFormat, type PixelArtOptions, type PixelArtPaletteMode, type Project, type ProjectFolder, type StudioState } from '../shared/types';
 import { api, bytes, dateTime, errorMessage, uploadFormWithProgress } from './api';
 import { FolderBundleDownloadButton, FolderSelect } from './FolderDialogs';
 import { Button, Dialog, EmptyState, ErrorNotice, Field, IconButton, Toggle, useTask } from './components';
@@ -221,12 +221,16 @@ interface PixelPreviewResponse {
   format: PixelArtFormat;
 }
 
-export function ExportDialog({ state, project: initialProject, folderId, folderProjectIds: initialFolderProjectIds, folderName: initialFolderName, initialFolder = false, selectedAssetIds: initialSelectedAssetIds, onClose }: { state: StudioState; folderId: string | null; folderProjectIds: string[]; folderName: string; initialFolder?: boolean; project?: Project; selectedAssetIds: string[]; onClose: () => void }) {
+export function ExportDialog({ state, assetMap: providedAssetMap, project: initialProject, folderId, folderProjectIds: initialFolderProjectIds, folderName: initialFolderName, initialFolder = false, selectedAssetIds: initialSelectedAssetIds, onClose }: { state: StudioState; assetMap?: Map<string, Asset>; folderId: string | null; folderProjectIds: string[]; folderName: string; initialFolder?: boolean; project?: Project; selectedAssetIds: string[]; onClose: () => void }) {
   const [targets] = useState(() => ({ projectId: initialProject?.id, folderId, folderProjectIds: [...initialFolderProjectIds], folderName: initialFolderName, selectedAssetIds: [...initialSelectedAssetIds] }));
-  const project = state.projects.find(item => item.id === targets.projectId);
+  const project = useMemo(() => state.projects.find(item => item.id === targets.projectId), [state.projects, targets.projectId]);
   const folderName = targets.folderName;
   const folderExists = targets.folderId === null || (state.folders ?? []).some(folder => folder.id === targets.folderId);
-  const folderProjectIds = folderExists ? targets.folderProjectIds.filter(id => state.projects.some(item => item.id === id && (item.folderId ?? null) === targets.folderId)) : [];
+  const folderProjectIds = useMemo(() => {
+    if (!folderExists) return [];
+    const targetSet = new Set(targets.folderProjectIds);
+    return state.projects.filter(item => targetSet.has(item.id) && (item.folderId ?? null) === targets.folderId).map(item => item.id);
+  }, [folderExists, state.projects, targets.folderId, targets.folderProjectIds]);
   const selectedAssetIds = targets.selectedAssetIds;
   const [scope, setScope] = useState<'current' | 'folder' | 'all' | 'selected'>(initialFolder ? 'folder' : selectedAssetIds.length ? 'selected' : project ? 'current' : 'folder');
   const [quality, setQuality] = useState(state.settings.exportQuality);
@@ -242,26 +246,31 @@ export function ExportDialog({ state, project: initialProject, folderId, folderP
   const [bundleStatus, setBundleStatus] = useState('');
   const [bundleError, setBundleError] = useState('');
   const task = useTask(); const openFolderTask = useTask();
-  const assetById = new Map(state.assets.map(asset => [asset.id, asset]));
-  const scopedProjects = scope === 'current'
-    ? (project ? [project] : [])
-    : scope === 'folder'
-      ? state.projects.filter(p => folderProjectIds.includes(p.id))
-      : state.projects;
-  const scopedEntries: Array<{ assetId: string; url: string; label: string }> = [];
-  const seenAssetIds = new Set<string>();
-  const selectedSet = scope === 'selected' ? new Set(selectedAssetIds) : null;
-  for (const item of scopedProjects) {
-    for (const preset of item.presets) {
-      if (!preset.resultAssetId) continue;
-      if (selectedSet && !selectedSet.has(preset.resultAssetId)) continue;
-      if (seenAssetIds.has(preset.resultAssetId)) continue;
-      const found = assetById.get(preset.resultAssetId);
-      if (!found || found.kind === 'reference') continue;
-      seenAssetIds.add(found.id);
-      scopedEntries.push({ assetId: found.id, url: found.url, label: `${item.name} · ${preset.label || preset.key}` });
+  const fallbackAssetMap = useMemo(() => (providedAssetMap ? null : new Map(state.assets.map(asset => [asset.id, asset]))), [providedAssetMap, state.assets]);
+  const assetById = providedAssetMap ?? fallbackAssetMap!;
+  const scopedEntries = useMemo(() => {
+    const folderIdSet = scope === 'folder' ? new Set(folderProjectIds) : null;
+    const scopedProjects = scope === 'current'
+      ? (project ? [project] : [])
+      : scope === 'folder'
+        ? state.projects.filter(p => folderIdSet!.has(p.id))
+        : state.projects;
+    const entries: Array<{ assetId: string; url: string; label: string }> = [];
+    const seenAssetIds = new Set<string>();
+    const selectedSet = scope === 'selected' ? new Set(selectedAssetIds) : null;
+    for (const item of scopedProjects) {
+      for (const preset of item.presets) {
+        if (!preset.resultAssetId) continue;
+        if (selectedSet && !selectedSet.has(preset.resultAssetId)) continue;
+        if (seenAssetIds.has(preset.resultAssetId)) continue;
+        const found = assetById.get(preset.resultAssetId);
+        if (!found || found.kind === 'reference') continue;
+        seenAssetIds.add(found.id);
+        entries.push({ assetId: found.id, url: found.url, label: `${item.name} · ${preset.label || preset.key}` });
+      }
     }
-  }
+    return entries;
+  }, [scope, project, folderProjectIds, state.projects, selectedAssetIds, assetById]);
   const count = scopedEntries.length;
   const clampedIdx = count > 0 ? Math.min(previewIdx, count - 1) : 0;
   const previewEntry = scopedEntries[clampedIdx] ?? null;
@@ -546,45 +555,59 @@ export const jobLabels: Record<JobStatus, string> = { queued: '대기', running:
 
 export function QueueDialog({ state, currentProjectId, currentFolderId, onClose, refresh }: { state: StudioState; currentProjectId?: string; currentFolderId?: string | null; onClose: () => void; refresh: () => Promise<void> }) {
   const [filter, setFilter] = useState<'active' | 'all' | 'errors'>('active');
+  const [visibleLimit, setVisibleLimit] = useState(100);
+  useEffect(() => { setVisibleLimit(100); }, [filter]);
   const isActiveJob = (status: JobStatus) => status === 'queued' || status === 'running' || status === 'waiting';
-  const activeJobs = state.jobs
-    .filter(job => isActiveJob(job.status))
-    .sort((a, b) => {
-      if (a.status === 'running' && b.status !== 'running') return -1;
-      if (b.status === 'running' && a.status !== 'running') return 1;
-      return (b.priority ?? 0) - (a.priority ?? 0);
-    });
-  const activeCountByProject = new Map<string, number>();
-  for (const job of activeJobs) {
-    activeCountByProject.set(job.projectId, (activeCountByProject.get(job.projectId) ?? 0) + 1);
-  }
-  const activeProjects = state.projects.filter(p => (activeCountByProject.get(p.id) ?? 0) > 0);
+  const { activeJobs, errorJobs, allJobsOrdered, activeCountByProject, activeCountByFolder, firstQueuedId, queuedRankById } = useMemo(() => {
+    const projectFolderById = new Map<string, string>();
+    for (const p of state.projects) projectFolderById.set(p.id, p.folderId ?? 'unfiled');
+    const activeList = state.jobs
+      .filter(job => isActiveJob(job.status))
+      .sort((a, b) => {
+        if (a.status === 'running' && b.status !== 'running') return -1;
+        if (b.status === 'running' && a.status !== 'running') return 1;
+        return (b.priority ?? 0) - (a.priority ?? 0);
+      });
+    const byProject = new Map<string, number>();
+    const byFolder = new Map<string, number>();
+    const rankMap = new Map<string, number>();
+    let nextId: string | null = null;
+    let rank = 1;
+    for (const job of activeList) {
+      byProject.set(job.projectId, (byProject.get(job.projectId) ?? 0) + 1);
+      const fKey = projectFolderById.get(job.projectId) ?? 'unfiled';
+      byFolder.set(fKey, (byFolder.get(fKey) ?? 0) + 1);
+      if (job.status !== 'running') {
+        if (!nextId && (job.status === 'queued' || job.status === 'waiting')) nextId = job.id;
+        rankMap.set(job.id, rank++);
+      }
+    }
+    const errList = state.jobs.filter(job => job.status === 'failed' || job.status === 'uncertain').reverse();
+    const allOrdered = [...activeList, ...state.jobs.filter(job => !isActiveJob(job.status)).reverse()];
+    return { activeJobs: activeList, errorJobs: errList, allJobsOrdered: allOrdered, activeCountByProject: byProject, activeCountByFolder: byFolder, firstQueuedId: nextId, queuedRankById: rankMap };
+  }, [state.jobs, state.projects]);
+  const activeProjects = useMemo(() => state.projects.filter(p => (activeCountByProject.get(p.id) ?? 0) > 0), [state.projects, activeCountByProject]);
   const [targetProjectId, setTargetProjectId] = useState<string>(() => {
     if (currentProjectId && (activeCountByProject.get(currentProjectId) ?? 0) > 0) return currentProjectId;
     return activeProjects[0]?.id || currentProjectId || state.projects[0]?.id || '';
   });
   const [targetFolderKey, setTargetFolderKey] = useState<string>(() => currentFolderId === null || currentFolderId === undefined ? 'unfiled' : currentFolderId);
   const task = useTask(refresh);
-  const errorJobs = [...state.jobs].filter(job => job.status === 'failed' || job.status === 'uncertain').reverse();
-  const allJobsOrdered = [...activeJobs, ...state.jobs.filter(job => !isActiveJob(job.status)).reverse()];
   const jobs = filter === 'active' ? activeJobs : filter === 'errors' ? errorJobs : allJobsOrdered;
+  const visibleJobs = jobs.slice(0, visibleLimit);
   const active = activeJobs.length;
   const historyCount = state.jobs.length - active;
   const activeProjectJobCount = targetProjectId ? (activeCountByProject.get(targetProjectId) ?? 0) : 0;
-  const activeProjectPromotableCount = targetProjectId ? activeJobs.filter(j => j.projectId === targetProjectId && j.status !== 'running').length : 0;
+  const activeProjectPromotableCount = useMemo(
+    () => (targetProjectId ? activeJobs.filter(j => j.projectId === targetProjectId && j.status !== 'running').length : 0),
+    [activeJobs, targetProjectId],
+  );
   const resolvedFolderId = targetFolderKey === 'unfiled' ? null : targetFolderKey;
-  const folderProjectIds = new Set(state.projects.filter(p => (p.folderId ?? null) === resolvedFolderId).map(p => p.id));
-  const activeFolderJobCount = activeJobs.filter(j => folderProjectIds.has(j.projectId)).length;
-  const firstQueuedId = activeJobs.find(j => j.status === 'queued' || j.status === 'waiting')?.id ?? null;
-  const queuedRankById = new Map<string, number>();
-  let rank = 1;
-  for (const job of activeJobs) {
-    if (job.status !== 'running') queuedRankById.set(job.id, rank++);
-  }
-  const orderedProjectsForSelect = [
+  const activeFolderJobCount = activeCountByFolder.get(targetFolderKey) ?? 0;
+  const orderedProjectsForSelect = useMemo(() => [
     ...activeProjects,
     ...state.projects.filter(p => !activeCountByProject.has(p.id)),
-  ];
+  ], [activeProjects, state.projects, activeCountByProject]);
   return <Dialog className="queue-dialog" title="생성 대기열" subtitle={`${active}개 작업이 대기·진행 중이에요${historyCount > 0 ? ` (완료·이전 기록 ${historyCount}개 별도)` : ''}. 완료한 결과는 각 캐릭터에 저장돼요.`} onClose={onClose} footer={<><span className="muted">{state.paused ? '일시정지 상태' : '순서대로 작업 중'}</span>{historyCount > 0 && <Button busy={task.busy} onClick={() => void task.run(() => api('/api/queue/clear', 'POST', { scope: 'history' }))}><Trash2 size={15} />완료 기록 정리 ({historyCount})</Button>}{active > 0 && <Button variant="danger" busy={task.busy} onClick={() => void task.run(() => api('/api/queue/clear', 'POST', { scope: 'active' }))}><Trash2 size={15} />대기 작업 전체 삭제 ({active})</Button>}<Button busy={task.busy} variant="primary" onClick={() => void task.run(() => api(`/api/queue/${state.paused ? 'resume' : 'pause'}`, 'POST'))}>{state.paused ? <Play size={16} /> : <Pause size={16} />}{state.paused ? '계속 생성' : '일시정지'}</Button></>}>
     <div className="filter-tabs" role="tablist" aria-label="대기열 필터">{([['active', `진행·대기 (${active})`], ['errors', `확인 필요${errorJobs.length ? ` (${errorJobs.length})` : ''}`], ['all', `전체 기록 (${state.jobs.length})`]] as const).map(([value, label]) => <button key={value} role="tab" aria-selected={filter === value} className={filter === value ? 'active' : ''} onClick={() => setFilter(value)}>{label}</button>)}</div>
     {active > 0 && <div className="queue-clear-panel">
@@ -594,12 +617,12 @@ export function QueueDialog({ state, currentProjectId, currentFolderId, onClose,
         <Button variant="danger" busy={task.busy} disabled={!targetProjectId || activeProjectJobCount === 0} onClick={() => void task.run(() => api('/api/queue/clear', 'POST', { scope: 'project', projectId: targetProjectId, activeOnly: true }))}><Trash2 size={14} />캐릭터 대기 삭제 ({activeProjectJobCount})</Button>
       </div>
       <div className="queue-clear-row">
-        <select aria-label="삭제할 폴더 선택" value={targetFolderKey} onChange={e => setTargetFolderKey(e.target.value)}><option value="unfiled">미분류 (대기 {activeJobs.filter(j => state.projects.some(p => p.id === j.projectId && !p.folderId)).length}개)</option>{(state.folders ?? []).map(f => { const fIds = new Set(state.projects.filter(p => p.folderId === f.id).map(p => p.id)); return <option key={f.id} value={f.id}>{f.name} (대기 {activeJobs.filter(j => fIds.has(j.projectId)).length}개)</option>; })}</select>
+        <select aria-label="삭제할 폴더 선택" value={targetFolderKey} onChange={e => setTargetFolderKey(e.target.value)}><option value="unfiled">미분류 (대기 {activeCountByFolder.get('unfiled') ?? 0}개)</option>{(state.folders ?? []).map(f => <option key={f.id} value={f.id}>{f.name} (대기 {activeCountByFolder.get(f.id) ?? 0}개)</option>)}</select>
         <Button variant="danger" busy={task.busy} disabled={activeFolderJobCount === 0} onClick={() => void task.run(() => api('/api/queue/clear', 'POST', { scope: 'folder', folderId: resolvedFolderId, activeOnly: true }))}><Trash2 size={14} />폴더 대기 삭제 ({activeFolderJobCount})</Button>
       </div>
     </div>}
     <ErrorNotice message={task.error} />
-    {jobs.length === 0 ? <EmptyState icon={<ImagePlus size={28} />} title={filter === 'active' ? '기다리는 생성 작업이 없어요' : '해당 작업이 없어요'}>캐릭터나 프리셋의 생성 버튼으로 작업을 추가할 수 있어요.</EmptyState> : <div className="queue-list">{jobs.map(job => {
+    {jobs.length === 0 ? <EmptyState icon={<ImagePlus size={28} />} title={filter === 'active' ? '기다리는 생성 작업이 없어요' : '해당 작업이 없어요'}>캐릭터나 프리셋의 생성 버튼으로 작업을 추가할 수 있어요.</EmptyState> : <div className="queue-list">{visibleJobs.map(job => {
       const jobRank = queuedRankById.get(job.id);
       const canPromote = job.status === 'queued' || job.status === 'waiting';
       const isNextUp = job.id === firstQueuedId;
@@ -624,6 +647,6 @@ export function QueueDialog({ state, currentProjectId, currentFolderId, onClose,
           <IconButton label="대기열에서 삭제" disabled={task.busy} onClick={() => void task.run(() => api(`/api/queue/${job.id}`, 'DELETE'))}><Trash2 size={15} /></IconButton>
         </div>
       </div>;
-    })}</div>}
+    })}{jobs.length > visibleLimit && <div style={{ display: 'flex', justifyContent: 'center', padding: '12px 0' }}><Button variant="ghost" onClick={() => setVisibleLimit(n => n + 100)}>더 보기 ({jobs.length - visibleLimit}개 남음)</Button></div>}</div>}
   </Dialog>;
 }

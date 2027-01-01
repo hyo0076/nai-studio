@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUpToLine, Check, Download, ImagePlus, Images, Layers, Link2, LoaderCircle, LockKeyhole, Paintbrush, Play, RotateCcw, Sparkles, Trash2, Upload, UserPlus, Users, X } from 'lucide-react';
 import type { Asset, CharacterPosition, CompanionCharacter, Model, Preset, PresetCharacterSlot, Project, Reference, StudioState } from '../shared/types';
 import { api, bytes, dateTime } from './api';
@@ -7,11 +7,13 @@ import type { RollbackTab } from './RollbackDialog';
 import { Button, EmptyState, ErrorNotice, Field, IconButton, Toggle, useTask } from './components';
 import { CharacterDesignPanel, DesignRequestButton } from './DesignPanel';
 
-export function Inspector({ designFocus, project, preset, state, refresh, onResizeWidth, onResetWidth, onRequestGenerate, onOpenReferences, onOpenRollback, onOpenInpaint, onEdit, onPresetDeleted, onClose }: { designFocus?: number; project: Project; preset?: Preset; state: StudioState; refresh: () => Promise<void>; onResizeWidth?: (width: number) => void; onResetWidth?: () => void; onRequestGenerate: RequestGenerateFn; onOpenReferences: () => void; onOpenRollback: (tab: RollbackTab) => void; onOpenInpaint: (presetIds: string[]) => void; onEdit: (asset: Asset) => void; onPresetDeleted: () => void; onClose: () => void }) {
+export const Inspector = memo(function Inspector({ designFocus, project, preset, state, assetMap: providedAssetMap, refresh, onResizeWidth, onResetWidth, onRequestGenerate, onOpenReferences, onOpenRollback, onOpenInpaint, onEdit, onPresetDeleted, onClose }: { designFocus?: number; project: Project; preset?: Preset; state: StudioState; assetMap?: Map<string, Asset>; refresh: () => Promise<void>; onResizeWidth?: (width: number) => void; onResetWidth?: () => void; onRequestGenerate: RequestGenerateFn; onOpenReferences: () => void; onOpenRollback: (tab: RollbackTab) => void; onOpenInpaint: (presetIds: string[]) => void; onEdit: (asset: Asset) => void; onPresetDeleted: () => void; onClose: () => void }) {
   const [tab, setTab] = useState<'preset' | 'character' | 'design'>('preset');
   const [resizing, setResizing] = useState(false);
   useEffect(() => { if (preset) setTab('preset'); }, [preset?.id]);
   useEffect(() => { if (designFocus) setTab('design'); }, [designFocus]);
+  const fallbackAssetMap = useMemo(() => (providedAssetMap ? null : new Map(state.assets.map(item => [item.id, item]))), [providedAssetMap, state.assets]);
+  const assetMap = providedAssetMap ?? fallbackAssetMap!;
   const effectiveModel: Model = (project.stylePresetId ? state.styles.find(s => s.id === project.stylePresetId)?.generation?.model : undefined) ?? state.settings.model;
 
   const startResize = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -54,8 +56,8 @@ export function Inspector({ designFocus, project, preset, state, refresh, onResi
         onDoubleClick={() => onResetWidth?.()}
       />
     )}
-    <div className="inspector-tabs" role="tablist" aria-label="편집 대상"><button role="tab" aria-selected={tab === 'preset'} className={tab === 'preset' ? 'active' : ''} onClick={() => setTab('preset')}>감정 프리셋</button><button role="tab" aria-selected={tab === 'design'} className={tab === 'design' ? 'active' : ''} onClick={() => setTab('design')}>캐릭터 디자인</button><button role="tab" aria-selected={tab === 'character'} className={tab === 'character' ? 'active' : ''} onClick={() => setTab('character')}>캐릭터 시트</button><IconButton className="inspector-close-btn" label="편집 패널 닫기" onClick={onClose}><X size={16} /></IconButton></div><div className="inspector-body">{tab === 'preset' ? preset ? <PresetForm key={preset.id} project={project} preset={preset} state={state} effectiveModel={effectiveModel} refresh={refresh} onRequestGenerate={onRequestGenerate} onOpenRollback={onOpenRollback} onOpenInpaint={onOpenInpaint} onEdit={onEdit} onDeleted={onPresetDeleted} /> : <EmptyState icon={<ImagePlus size={25} />} title="프리셋을 선택하세요">에셋 타일을 누르면 감정 태그와 이미지를 편집할 수 있어요.</EmptyState> : tab === 'design' ? <CharacterDesignPanel key={project.id} project={project} model={effectiveModel} /> : <CharacterForm key={project.id} project={project} state={state} effectiveModel={effectiveModel} refresh={refresh} onOpenReferences={onOpenReferences} onOpenRollback={onOpenRollback} />}</div></aside>;
-}
+    <div className="inspector-tabs" role="tablist" aria-label="편집 대상"><button role="tab" aria-selected={tab === 'preset'} className={tab === 'preset' ? 'active' : ''} onClick={() => setTab('preset')}>감정 프리셋</button><button role="tab" aria-selected={tab === 'design'} className={tab === 'design' ? 'active' : ''} onClick={() => setTab('design')}>캐릭터 디자인</button><button role="tab" aria-selected={tab === 'character'} className={tab === 'character' ? 'active' : ''} onClick={() => setTab('character')}>캐릭터 시트</button><IconButton className="inspector-close-btn" label="편집 패널 닫기" onClick={onClose}><X size={16} /></IconButton></div><div className="inspector-body">{tab === 'preset' ? preset ? <PresetForm key={preset.id} project={project} preset={preset} state={state} assetMap={assetMap} effectiveModel={effectiveModel} refresh={refresh} onRequestGenerate={onRequestGenerate} onOpenRollback={onOpenRollback} onOpenInpaint={onOpenInpaint} onEdit={onEdit} onDeleted={onPresetDeleted} /> : <EmptyState icon={<ImagePlus size={25} />} title="프리셋을 선택하세요">에셋 타일을 누르면 감정 태그와 이미지를 편집할 수 있어요.</EmptyState> : tab === 'design' ? <CharacterDesignPanel key={project.id} project={project} model={effectiveModel} /> : <CharacterForm key={project.id} project={project} state={state} assetMap={assetMap} effectiveModel={effectiveModel} refresh={refresh} onOpenReferences={onOpenReferences} onOpenRollback={onOpenRollback} />}</div></aside>;
+});
 
 const QUICK_FRAMINGS = ['upper body', 'cowboy shot', 'full body', 'portrait', 'close-up', 'from above', 'pov'] as const;
 const NAI_GRID_COORDS = [0.1, 0.3, 0.5, 0.7, 0.9] as const;
@@ -163,7 +165,7 @@ function makeClientId() {
     : `char_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function PresetForm({ project, preset, state, effectiveModel, refresh, onRequestGenerate, onOpenRollback, onOpenInpaint, onEdit, onDeleted }: { project: Project; preset: Preset; state: StudioState; effectiveModel: Model; refresh: () => Promise<void>; onRequestGenerate: RequestGenerateFn; onOpenRollback: (tab: RollbackTab) => void; onOpenInpaint: (presetIds: string[]) => void; onEdit: (asset: Asset) => void; onDeleted: () => void }) {
+function PresetForm({ project, preset, state, assetMap, effectiveModel, refresh, onRequestGenerate, onOpenRollback, onOpenInpaint, onEdit, onDeleted }: { project: Project; preset: Preset; state: StudioState; assetMap: Map<string, Asset>; effectiveModel: Model; refresh: () => Promise<void>; onRequestGenerate: RequestGenerateFn; onOpenRollback: (tab: RollbackTab) => void; onOpenInpaint: (presetIds: string[]) => void; onEdit: (asset: Asset) => void; onDeleted: () => void }) {
   const pick = () => ({
     label: preset.label,
     key: preset.key,
@@ -193,7 +195,7 @@ function PresetForm({ project, preset, state, effectiveModel, refresh, onRequest
   const [loadingAssetDetails, setLoadingAssetDetails] = useState(false);
   useEffect(() => { setConfirmDeletePreset(false); }, [preset.id]);
   const task = useTask(refresh); const input = useRef<HTMLInputElement>(null);
-  const asset = state.assets.find(item => item.id === preset.resultAssetId);
+  const asset = preset.resultAssetId ? assetMap.get(preset.resultAssetId) : undefined;
   useEffect(() => { setLoadedAssetDetails(null); setLoadingAssetDetails(false); }, [asset?.id]);
   const assetSeed = asset?.generation?.seed ?? asset?.generationSummary?.seed;
   const detailedGeneration = asset?.generation ?? (loadedAssetDetails && loadedAssetDetails.id === asset?.id ? loadedAssetDetails.generation : undefined);
@@ -206,8 +208,14 @@ function PresetForm({ project, preset, state, effectiveModel, refresh, onRequest
       setLoadingAssetDetails(false);
     }
   };
-  const oldAssets = state.assets.filter(item => item.projectId === project.id && (item.presetId === preset.id || !item.presetId) && item.id !== asset?.id && item.kind !== 'reference');
-  const activeJob = state.jobs.find(job => job.projectId === project.id && job.presetId === preset.id && ['queued', 'running', 'waiting'].includes(job.status));
+  const oldAssets = useMemo(
+    () => state.assets.filter(item => item.projectId === project.id && (item.presetId === preset.id || !item.presetId) && item.id !== asset?.id && item.kind !== 'reference'),
+    [state.assets, project.id, preset.id, asset?.id],
+  );
+  const activeJob = useMemo(
+    () => state.jobs.find(job => job.projectId === project.id && job.presetId === preset.id && ['queued', 'running', 'waiting'].includes(job.status)),
+    [state.jobs, project.id, preset.id],
+  );
   const change = <K extends keyof typeof draft>(key: K, value: typeof draft[K], immediate = false) => auto.update(current => ({ ...current, [key]: value }), immediate);
   const blurSave = () => { void auto.flush(); };
 
@@ -220,8 +228,12 @@ function PresetForm({ project, preset, state, effectiveModel, refresh, onRequest
   const activeTotalChars = 1 + activeExtraCount;
   const hasMultiChar = activeExtraCount > 0;
   const showMultiCharSection = visibleCompanions.length > 0 || presetOnlyChars.length > 0;
-  const folderNameMap = new Map((state.folders ?? []).map(f => [f.id, f.name]));
-  const linkableProjects = draft.detachCharacterDesign ? state.projects : state.projects.filter(p => p.id !== project.id);
+  const folderNameMap = useMemo(() => new Map((state.folders ?? []).map(f => [f.id, f.name])), [state.folders]);
+  const projectMap = useMemo(() => new Map(state.projects.map(p => [p.id, p])), [state.projects]);
+  const linkableProjects = useMemo(
+    () => (draft.detachCharacterDesign ? state.projects : state.projects.filter(p => p.id !== project.id)),
+    [draft.detachCharacterDesign, state.projects, project.id],
+  );
 
   const upsertCompanionSlot = (comp: CompanionCharacter, patch: Partial<PresetCharacterSlot>, immediate = false) => {
     auto.update(current => {
@@ -549,7 +561,7 @@ function PresetForm({ project, preset, state, effectiveModel, refresh, onRequest
         {visibleCompanions.map((comp, idx) => {
           const ov = draft.characters.find(c => c.companionId === comp.id);
           const included = ov ? ov.enabled !== false : true;
-          const linkedProj = comp.linkedProjectId ? state.projects.find(p => p.id === comp.linkedProjectId) : null;
+          const linkedProj = comp.linkedProjectId ? projectMap.get(comp.linkedProjectId) ?? null : null;
           return (
             <div key={comp.id} className={`multi-char-card ${included ? '' : 'muted-card'}`}>
               <div className="multi-char-card-head">
@@ -580,7 +592,7 @@ function PresetForm({ project, preset, state, effectiveModel, refresh, onRequest
         })}
         {presetOnlyChars.map((slot, idx) => {
           const charNum = activeCompanionCount + idx + 2;
-          const linkedProj = slot.linkedProjectId ? state.projects.find(p => p.id === slot.linkedProjectId) : null;
+          const linkedProj = slot.linkedProjectId ? projectMap.get(slot.linkedProjectId) ?? null : null;
           return (
             <div key={slot.id} className="multi-char-card">
               <div className="multi-char-card-head">
@@ -596,7 +608,7 @@ function PresetForm({ project, preset, state, effectiveModel, refresh, onRequest
                     value={slot.linkedProjectId ?? ''}
                     onChange={e => {
                       const nextId = e.target.value || null;
-                      const picked = nextId ? state.projects.find(p => p.id === nextId) : null;
+                      const picked = nextId ? projectMap.get(nextId) ?? null : null;
                       updatePresetSlot(slot.id, { linkedProjectId: nextId, ...(picked && (!slot.name || /^캐릭터 \d+$/.test(slot.name)) ? { name: picked.name } : {}) }, true);
                     }}
                   >
@@ -634,7 +646,7 @@ function PresetForm({ project, preset, state, effectiveModel, refresh, onRequest
     {(() => {
       const inp = preset.inpaint;
       const activeMask = inp?.maskId ? (state.masks ?? []).find(m => m.id === inp.maskId) : null;
-      const baseAsset = inp?.sourceMode === 'asset' && inp.sourceAssetId ? state.assets.find(a => a.id === inp.sourceAssetId) : null;
+      const baseAsset = inp?.sourceMode === 'asset' && inp.sourceAssetId ? assetMap.get(inp.sourceAssetId) ?? null : null;
       const toggleInpaint = (enabled: boolean) => {
         void task.run(async () => {
           await api(`/api/projects/${project.id}/inpaint/batch`, 'POST', {
@@ -736,7 +748,7 @@ function PresetForm({ project, preset, state, effectiveModel, refresh, onRequest
   </div>;
 }
 
-function CharacterForm({ project, state, effectiveModel, refresh, onOpenReferences, onOpenRollback }: { project: Project; state: StudioState; effectiveModel: Model; refresh: () => Promise<void>; onOpenReferences: () => void; onOpenRollback: (tab: RollbackTab) => void }) {
+function CharacterForm({ project, state, assetMap, effectiveModel, refresh, onOpenReferences, onOpenRollback }: { project: Project; state: StudioState; assetMap: Map<string, Asset>; effectiveModel: Model; refresh: () => Promise<void>; onOpenReferences: () => void; onOpenRollback: (tab: RollbackTab) => void }) {
   const pick = () => ({
     name: project.name,
     exportName: project.exportName,
@@ -752,8 +764,9 @@ function CharacterForm({ project, state, effectiveModel, refresh, onOpenReferenc
   const change = <K extends keyof typeof draft>(key: K, value: typeof draft[K], immediate = false) => auto.update(current => ({ ...current, [key]: value }), immediate);
   const blurSave = () => { void auto.flush(); };
   const validStyleId = project.stylePresetId && state.styles.some(s => s.id === project.stylePresetId) ? project.stylePresetId : '';
-  const folderNameMap = new Map((state.folders ?? []).map(f => [f.id, f.name]));
-  const linkableProjects = state.projects.filter(p => p.id !== project.id);
+  const folderNameMap = useMemo(() => new Map((state.folders ?? []).map(f => [f.id, f.name])), [state.folders]);
+  const projectMap = useMemo(() => new Map(state.projects.map(p => [p.id, p])), [state.projects]);
+  const linkableProjects = useMemo(() => state.projects.filter(p => p.id !== project.id), [state.projects, project.id]);
   const addCompanion = () => {
     if (draft.companionCharacters.length >= 5) return;
     const nextNum = draft.companionCharacters.length + 2;
@@ -792,7 +805,7 @@ function CharacterForm({ project, state, effectiveModel, refresh, onOpenReferenc
       {draft.companionCharacters.length > 0 && (
         <div className="multi-char-list">
           {draft.companionCharacters.map((comp, idx) => {
-            const linkedProj = comp.linkedProjectId ? state.projects.find(p => p.id === comp.linkedProjectId) : null;
+            const linkedProj = comp.linkedProjectId ? projectMap.get(comp.linkedProjectId) ?? null : null;
             return (
               <div key={comp.id} className="multi-char-card">
                 <div className="multi-char-card-head">
@@ -808,7 +821,7 @@ function CharacterForm({ project, state, effectiveModel, refresh, onOpenReferenc
                       value={comp.linkedProjectId ?? ''}
                       onChange={e => {
                         const nextId = e.target.value || null;
-                        const picked = nextId ? state.projects.find(p => p.id === nextId) : null;
+                        const picked = nextId ? projectMap.get(nextId) ?? null : null;
                         updateCompanion(comp.id, { linkedProjectId: nextId, ...(picked && (!comp.name || /^캐릭터 \d+$/.test(comp.name)) ? { name: picked.name } : {}) }, true);
                       }}
                     >
@@ -844,7 +857,7 @@ function CharacterForm({ project, state, effectiveModel, refresh, onOpenReferenc
       )}
     </section>
     <section className="form-section"><div className="section-heading"><h3>참고 이미지 ({project.references.filter(r => r.enabled).length}장 활성)</h3><Button variant="ghost" onClick={onOpenReferences}><Images size={15} />레퍼런스 창 열기</Button></div><p className="field-hint">상단 ‘레퍼런스’ 버튼 또는 에셋 우클릭으로도 바로 추가·관리할 수 있어요(참고 1장당 5 Anlas).</p><input className="visually-hidden" ref={input} type="file" accept="image/png,image/jpeg,image/webp" onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; if (file) void task.run(async () => { const form = new FormData(); form.append('file', file); form.append('kind', 'reference'); const asset = await api<Asset>(`/api/projects/${project.id}/assets`, 'POST', form); await api(`/api/projects/${project.id}`, 'PATCH', { references: [...project.references, { assetId: asset.id, enabled: true, strength: 1, fidelity: 1, mode: 'character' }] }); }); }} />
-      {project.references.length === 0 ? <button className="reference-empty" onClick={() => input.current?.click()}><ImagePlus size={22} /><span>참고 그림 추가</span></button> : project.references.map(reference => <ReferenceEditor key={reference.assetId} reference={reference} project={project} model={effectiveModel} asset={state.assets.find(asset => asset.id === reference.assetId)} refresh={refresh} />)}
+      {project.references.length === 0 ? <button className="reference-empty" onClick={() => input.current?.click()}><ImagePlus size={22} /><span>참고 그림 추가</span></button> : project.references.map(reference => <ReferenceEditor key={reference.assetId} reference={reference} project={project} model={effectiveModel} asset={assetMap.get(reference.assetId)} refresh={refresh} />)}
     </section>{project.importWarnings && project.importWarnings.length > 0 && <details className="metadata-details"><summary>가져오기 알림</summary><ul>{project.importWarnings.map((warning, i) => <li key={i}>{warning}</li>)}</ul></details>}
   </div>;
 }

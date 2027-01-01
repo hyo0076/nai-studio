@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { Check, Layers, Paintbrush, Search, Trash2, Upload, X } from 'lucide-react';
 import type { Asset, InpaintMask, InpaintOutputMode, InpaintSourceMode, Project, StudioState } from '../shared/types';
 import { api } from './api';
@@ -40,13 +40,17 @@ export function InpaintBatchDialog({
   const selectedMask = masks.find(m => m.id === maskId) ?? null;
 
   // Candidate base images: current project images first, then other characters' adopted images
-  const projectImages = state.assets.filter(a => a.projectId === project.id && a.kind !== 'reference').reverse();
+  const assetMap = useMemo(() => new Map(state.assets.map(a => [a.id, a])), [state.assets]);
+  const projectImages = useMemo(
+    () => state.assets.filter(a => a.projectId === project.id && a.kind !== 'reference').reverse(),
+    [state.assets, project.id],
+  );
   const selectedSourceAsset: Asset | undefined = sourceAssetId
-    ? state.assets.find(a => a.id === sourceAssetId)
+    ? assetMap.get(sourceAssetId)
     : undefined;
   const previewBaseAsset: Asset | undefined =
     (sourceMode === 'asset' ? selectedSourceAsset : undefined)
-    ?? (firstPresetAsset ? state.assets.find(a => a.id === firstPresetAsset) : undefined)
+    ?? (firstPresetAsset ? assetMap.get(firstPresetAsset) : undefined)
     ?? projectImages[0];
 
   const activeMaskCount = targetPresets.filter(p => p.inpaint?.enabled).length;

@@ -307,6 +307,55 @@ function isAbnormalFinishReason(reason?: string): boolean {
   return !['stop', 'end_turn', 'tool_calls', 'tool_use'].includes(reason.toLowerCase());
 }
 
+export const MAX_SUBAGENT_STRIKE_RETRIES = 1;
+
+const SUBAGENT_READ_ONLY_TOOL_NAMES = new Set([
+  'inspect_studio',
+  'read_character',
+  'get_design_brief',
+  'list_characters',
+  'list_folders',
+  'list_modules',
+  'read_module',
+  'lookup_prompt_tags',
+  'preview_compiled_prompts',
+  'get_generation_settings',
+  'get_queue_status',
+]);
+
+export function isSubagentPolicyBlockError(message: string): boolean {
+  if (!message) return false;
+  return /prohibited_content|content_filter|blocked the request|blocklist|recitation|responsible_ai|moderation|policy violation|flagged as inappropriate|harm_category|\bsafety\b|응답을 중단했습니다\s*\(사유:\s*(?:safety|prohibited_content|blocklist|recitation|content_filter)/i.test(message);
+}
+
+export function isSubagentSoftRefusal(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return /(?:죄송하지만|죄송합니다[^.!?\n]{0,40}(?:수\s*없|어렵|불가|거절|거부|지원하지)|(?:처리|작성|생성|수행|진행|제공|도와드릴|도울|지원할)\s*수\s*없습니다|(?:정책상|가이드라인상|안전\s*정책|콘텐츠\s*정책)[^.!?\n]{0,40}(?:수\s*없|불가|제한|거부|거절|차단)|(?:부적절한|노골적인|성적인)\s*(?:콘텐츠|내용|표현)[^.!?\n]{0,30}(?:수\s*없|불가|어렵|거부))|\b(?:i\s+(?:cannot|can't|am unable to|will not|won't|must decline)\s+(?:assist|help|fulfill|comply|generate|create|write|process|proceed|complete)|sorry,\s*(?:but\s*)?i\s+(?:cannot|can't)|against\s+(?:my|our)\s+(?:safety|content|usage)?\s*(?:policy|policies|guidelines)|violates?\s+(?:my|our|the|safety|content)?\s*(?:policy|policies|guidelines))\b/i.test(trimmed);
+}
+
+export function isPassiveSubagentAbortReply(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 600) return false;
+  const mentionsSubagent = /보조\s*(?:모델|에이전트)|하위\s*에이전트|sub-?agent|delegate_subagent/i.test(trimmed);
+  if (!mentionsSubagent) return false;
+  const mentionsAbort = /거부|거절|차단|중단|파업|실패|진행할\s*수\s*없|완료하지\s*못|멈췄|refus|block|abort|halted|stopped|failed/i.test(trimmed);
+  const claimsDirectCompletion = /직접\s*(?:수정|처리|반영|저장|완료)|메인\s*모델에서\s*직접/i.test(trimmed);
+  return mentionsAbort && !claimsDirectCompletion;
+}
+
+function buildSubagentNextAction(strikeCount: number, writeToolCallsExecuted: number): { canRetrySubagent: boolean; retryExhausted: boolean; nextAction: string } {
+  const retryExhausted = strikeCount > MAX_SUBAGENT_STRIKE_RETRIES;
+  const canRetrySubagent = !retryExhausted;
+  const partialNote = writeToolCallsExecuted > 0
+    ? ` (참고: 중단 전 보조 모델이 이미 저장 도구 ${writeToolCallsExecuted}회를 실행했으니 중복 적용에 주의하세요.)`
+    : ' (중단 전 저장된 변경은 없습니다.)';
+  const nextAction = canRetrySubagent
+    ? `보조 모델이 작업을 거부하거나 차단했습니다.${partialNote} 전체 작업을 중단하지 마세요! (1) 지시 범위를 더 좁히거나 표현을 간결하고 중립적인 기술 지시로 정리해 delegate_subagent에 최대 1회만 다시 지시하거나, (2) 토큰 낭비를 막기 위해 메인 모델이 직접 스튜디오 도구(patch_presets / apply_character_plan / clone_presets_from_character 등)로 남은 작업을 완료하세요.`
+    : `보조 모델이 재시도에서도 작업을 거부하거나 차단했습니다(재시도 한도 ${MAX_SUBAGENT_STRIKE_RETRIES}회 초과).${partialNote} 토큰 낭비를 막기 위해 더 이상 delegate_subagent를 호출하지 말고, 메인 모델이 직접 스튜디오 도구로 남은 작업을 완료하세요.`;
+  return { canRetrySubagent, retryExhausted, nextAction };
+}
+
 export class LlmAgentManager {
   private readonly runs = new Map<string, { state: LlmRunState; abort: AbortController }>();
   private readonly retryDelaysMs: readonly number[];
@@ -439,9 +488,19 @@ export class LlmAgentManager {
     project?: { id: string; name: string },
   ): Promise<AgentToolExecutionResult> {
     let subApiKey = '';
+    const projMeta = project ? { projectId: project.id, projectName: project.name } : {};
+    const subUsage: LlmRunState['usage'] = { inputTokens: 0, outputTokens: 0, totalTokens: 0, cachedTokens: 0, cacheCreationTokens: 0 };
+    let subProfile: LlmProfile | null = null;
+    let readOnly = false;
+    let turns = 0;
+    let toolCallsExecuted = 0;
+    let writeToolCallsExecuted = 0;
+    let finalSummary = '';
+    let lastSubFinishReason: string | undefined;
+
     try {
       const spec = delegateSubagentSchema.extend({ folderId: mcpFolderId.optional() }).parse(rawArgs);
-      const subProfile = this.resolveSubagentProfile(studio);
+      subProfile = this.resolveSubagentProfile(studio);
       if (!subProfile) {
         return {
           ok: false,
@@ -451,8 +510,51 @@ export class LlmAgentManager {
       if ((subProfile.provider !== 'vertex' && subProfile.provider !== 'github-copilot') || subProfile.baseUrl.trim()) {
         assertSafeLlmBaseUrl(subProfile.baseUrl, this.selfPort);
       }
+      readOnly = spec.readOnly === true;
+
+      // Hard server-side cap: after initial strike + MAX_SUBAGENT_STRIKE_RETRIES (1) retry strike,
+      // short-circuit immediately at 0 sub-agent tokens so the main model handles the rest directly.
+      if (turnCtx.subagentStrikeCount > MAX_SUBAGENT_STRIKE_RETRIES) {
+        const errorText = `보조 에이전트(${subProfile.name})가 이미 재시도에서도 작업을 중단·거부해 추가 위임을 생략했습니다.`;
+        const { canRetrySubagent, retryExhausted, nextAction } = buildSubagentNextAction(turnCtx.subagentStrikeCount, 0);
+        turnCtx.lastSubagentBlocked = {
+          failureKind: 'retry_exhausted',
+          subagentProfile: subProfile.name,
+          subagentModel: subProfile.model,
+          retryExhausted: true,
+          error: errorText,
+        };
+        this.pushStep(mainState, {
+          kind: 'info',
+          ...projMeta,
+          tool: 'delegate_subagent',
+          summary: `보조 에이전트(${subProfile.name}) 재시도 한도 초과 — 토큰 절약을 위해 메인 모델 직접 처리로 전환`,
+        });
+        this.persist(studio, mainState);
+        return {
+          ok: false,
+          body: {
+            ok: false,
+            subagentBlocked: true,
+            failureKind: 'retry_exhausted',
+            subagentProfile: subProfile.name,
+            subagentModel: subProfile.model,
+            readOnly,
+            turns: 0,
+            toolCallsExecuted: 0,
+            writeToolCallsExecuted: 0,
+            subagentStrikeCount: turnCtx.subagentStrikeCount,
+            maxSubagentRetries: MAX_SUBAGENT_STRIKE_RETRIES,
+            canRetrySubagent,
+            retryExhausted,
+            usage: subUsage,
+            error: errorText,
+            nextAction,
+          },
+        };
+      }
+
       subApiKey = studio.store.llmApiKey(subProfile.id);
-      const readOnly = spec.readOnly === true;
       // Strict isolation: NEVER allow recursion (allowSubagent: false) or Anlas spending (allowQueueGeneration: false).
       const subTools = buildAgentTools(studio, false, 'chat', { allowSubagent: false, readOnly });
       const allowedSubToolNames = new Set(subTools.map(t => t.name));
@@ -472,21 +574,17 @@ export class LlmAgentManager {
         `\n${dynamicNote}`,
       ].join('\n');
 
-      const projMeta = project ? { projectId: project.id, projectName: project.name } : {};
       const modeLabel = readOnly ? '읽기 전용' : '편집 허용';
-      mainState.liveStatus = `보조 에이전트 실행 중: ${subProfile.name} (${subProfile.model})…`;
+      const retryTag = turnCtx.subagentStrikeCount > 0 ? ` · 재지시 ${turnCtx.subagentStrikeCount}/${MAX_SUBAGENT_STRIKE_RETRIES}` : '';
+      mainState.liveStatus = `보조 에이전트 실행 중: ${subProfile.name} (${subProfile.model})${retryTag}…`;
       this.pushStep(mainState, {
         kind: 'info',
         ...projMeta,
         tool: 'delegate_subagent',
-        summary: `보조 에이전트(${subProfile.name} · ${subProfile.model} · ${modeLabel}) 위임 시작`,
+        summary: `보조 에이전트(${subProfile.name} · ${subProfile.model} · ${modeLabel}${retryTag}) 위임 시작`,
       });
       this.persist(studio, mainState);
 
-      const subUsage: LlmRunState['usage'] = { inputTokens: 0, outputTokens: 0, totalTokens: 0, cachedTokens: 0, cacheCreationTokens: 0 };
-      let turns = 0;
-      let toolCallsExecuted = 0;
-      let finalSummary = '';
       const maxSubTurns = Math.min(Math.max(subProfile.maxTurns || 20, 1), 20);
 
       if (subProfile.provider === 'github-copilot') {
@@ -499,7 +597,9 @@ export class LlmAgentManager {
             if (!allowedSubToolNames.has(t.name)) {
               return { ok: false, body: { error: `보조 에이전트에서 허용되지 않는 도구입니다: ${t.name}` } };
             }
-            return executeAgentTool(studio, t.name, tArgs, false, turnCtx);
+            const res = await executeAgentTool(studio, t.name, tArgs, false, turnCtx);
+            if (res.ok && !SUBAGENT_READ_ONLY_TOOL_NAMES.has(t.name)) writeToolCallsExecuted++;
+            return res;
           },
         }));
         const res = await this.getCopilotRuntime(studio).runAgentTurn({
@@ -512,7 +612,7 @@ export class LlmAgentManager {
           reasoningEffort: subProfile.reasoningEffort,
           serviceTier: subProfile.serviceTier,
           signal,
-          onProgress: live => { mainState.liveStatus = `[보조:${subProfile.name}] ${live}`; },
+          onProgress: live => { mainState.liveStatus = `[보조:${subProfile!.name}] ${live}`; },
           onToolEnd: (tn, ok, errText) => {
             this.pushStep(mainState, {
               kind: ok ? 'tool_result' : 'error',
@@ -524,6 +624,7 @@ export class LlmAgentManager {
           },
         });
         turns = 1;
+        lastSubFinishReason = res.finishReason;
         addUsage(subUsage, res.usage);
         finalSummary = res.text.trim();
       } else {
@@ -545,6 +646,7 @@ export class LlmAgentManager {
             mainState,
             signal,
           );
+          lastSubFinishReason = res.finishReason;
           addUsage(subUsage, res.usage);
           subMessages.push(res.rawAssistantMessage);
           if (res.text.trim()) finalSummary = res.text.trim();
@@ -559,6 +661,7 @@ export class LlmAgentManager {
             const result = allowedSubToolNames.has(stc.name)
               ? await executeAgentTool(studio, stc.name, stc.args, false, turnCtx)
               : { ok: false, body: { error: `보조 에이전트에서 허용되지 않는 도구입니다: ${stc.name}` } };
+            if (result.ok && !SUBAGENT_READ_ONLY_TOOL_NAMES.has(stc.name)) writeToolCallsExecuted++;
             const resultJson = JSON.stringify(result.body);
             this.pushStep(mainState, {
               kind: result.ok ? 'tool_result' : 'error',
@@ -582,6 +685,65 @@ export class LlmAgentManager {
         }
       }
 
+      // Detect abnormal finish (SAFETY / PROHIBITED_CONTENT / content_filter / etc.), soft text refusal without edits, or empty 0-tool noop.
+      const noExpectedWork = readOnly ? toolCallsExecuted === 0 : writeToolCallsExecuted === 0;
+      let strikeKind: 'abnormal_finish' | 'soft_refusal' | 'empty_noop' | null = null;
+      if (isAbnormalFinishReason(lastSubFinishReason)) {
+        strikeKind = 'abnormal_finish';
+      } else if (noExpectedWork && isSubagentSoftRefusal(finalSummary)) {
+        strikeKind = 'soft_refusal';
+      } else if (toolCallsExecuted === 0 && !finalSummary) {
+        strikeKind = 'empty_noop';
+      }
+
+      if (strikeKind) {
+        turnCtx.subagentStrikeCount += 1;
+        const { canRetrySubagent, retryExhausted, nextAction } = buildSubagentNextAction(turnCtx.subagentStrikeCount, writeToolCallsExecuted);
+        const errorText = strikeKind === 'abnormal_finish'
+          ? `보조 에이전트(${subProfile.name})가 비정상 종료되었습니다 (finish_reason: ${lastSubFinishReason}).`
+          : strikeKind === 'soft_refusal'
+            ? `보조 에이전트(${subProfile.name})가 작업 수행을 거부했습니다.`
+            : `보조 에이전트(${subProfile.name})가 도구 호출과 응답 없이 빈 상태로 종료했습니다.`;
+        turnCtx.lastSubagentBlocked = {
+          failureKind: strikeKind,
+          subagentProfile: subProfile.name,
+          subagentModel: subProfile.model,
+          retryExhausted,
+          error: errorText,
+        };
+        this.pushStep(mainState, {
+          kind: 'error',
+          ...projMeta,
+          tool: 'delegate_subagent',
+          summary: `보조 에이전트(${subProfile.name}) 중단·거부 감지 (${strikeKind}${lastSubFinishReason ? `: ${lastSubFinishReason}` : ''} · 도구 ${toolCallsExecuted}회 / 저장 ${writeToolCallsExecuted}회 · 입력 ${subUsage.inputTokens.toLocaleString()} / 출력 ${subUsage.outputTokens.toLocaleString()} tok) → 메인 모델로 복귀`,
+        });
+        this.persist(studio, mainState);
+        return {
+          ok: false,
+          body: {
+            ok: false,
+            subagentBlocked: true,
+            failureKind: strikeKind,
+            ...(lastSubFinishReason ? { finishReason: lastSubFinishReason } : {}),
+            subagentProfile: subProfile.name,
+            subagentModel: subProfile.model,
+            readOnly,
+            turns,
+            toolCallsExecuted,
+            writeToolCallsExecuted,
+            subagentStrikeCount: turnCtx.subagentStrikeCount,
+            maxSubagentRetries: MAX_SUBAGENT_STRIKE_RETRIES,
+            canRetrySubagent,
+            retryExhausted,
+            usage: subUsage,
+            error: errorText,
+            ...(finalSummary ? { subagentReply: finalSummary.slice(0, 1200) } : {}),
+            nextAction,
+          },
+        };
+      }
+
+      turnCtx.lastSubagentBlocked = null;
       const rawSummary = finalSummary || '보조 에이전트가 추가 텍스트 요약 없이 작업을 마쳤습니다.';
       const truncated = rawSummary.length > 4000;
       const summary = truncated ? `${rawSummary.slice(0, 4000)}\n…(요약 길이 제한으로 생략됨)` : rawSummary;
@@ -603,6 +765,7 @@ export class LlmAgentManager {
           readOnly,
           turns,
           toolCallsExecuted,
+          writeToolCallsExecuted,
           truncated,
           usage: subUsage,
           summary,
@@ -610,9 +773,51 @@ export class LlmAgentManager {
       };
     } catch (error) {
       if (signal.aborted) throw error;
+      const errMsg = sanitizeMessage(error instanceof Error ? error.message : '보조 에이전트 실행 실패', subApiKey);
+      const isPolicyBlock = isSubagentPolicyBlockError(errMsg);
+      const failureKind = isPolicyBlock ? 'provider_block' : 'provider_error';
+      if (subProfile) {
+        turnCtx.subagentStrikeCount += 1;
+        const { canRetrySubagent, retryExhausted, nextAction } = buildSubagentNextAction(turnCtx.subagentStrikeCount, writeToolCallsExecuted);
+        turnCtx.lastSubagentBlocked = {
+          failureKind,
+          subagentProfile: subProfile.name,
+          subagentModel: subProfile.model,
+          retryExhausted,
+          error: errMsg,
+        };
+        this.pushStep(mainState, {
+          kind: 'error',
+          ...projMeta,
+          tool: 'delegate_subagent',
+          summary: `보조 에이전트(${subProfile.name}) ${isPolicyBlock ? '차단' : '오류'} 감지 (도구 ${toolCallsExecuted}회 / 저장 ${writeToolCallsExecuted}회 · 입력 ${subUsage.inputTokens.toLocaleString()} / 출력 ${subUsage.outputTokens.toLocaleString()} tok) → 메인 모델로 복귀: ${errMsg.slice(0, 140)}`,
+        });
+        this.persist(studio, mainState);
+        return {
+          ok: false,
+          body: {
+            ok: false,
+            subagentBlocked: isPolicyBlock,
+            failureKind,
+            subagentProfile: subProfile.name,
+            subagentModel: subProfile.model,
+            readOnly,
+            turns,
+            toolCallsExecuted,
+            writeToolCallsExecuted,
+            subagentStrikeCount: turnCtx.subagentStrikeCount,
+            maxSubagentRetries: MAX_SUBAGENT_STRIKE_RETRIES,
+            canRetrySubagent,
+            retryExhausted,
+            usage: subUsage,
+            error: errMsg,
+            nextAction,
+          },
+        };
+      }
       return {
         ok: false,
-        body: { error: sanitizeMessage(error instanceof Error ? error.message : '보조 에이전트 실행 실패', subApiKey) },
+        body: { ok: false, error: errMsg },
       };
     }
   }
@@ -1058,6 +1263,7 @@ export class LlmAgentManager {
       let finalReply = '';
       let lastFinishReason: string | undefined;
       let nudgedAfterEmpty = false;
+      let nudgedAfterSubagentStrike = false;
       let executedAnyTool = false;
 
       for (;;) {
@@ -1074,6 +1280,25 @@ export class LlmAgentManager {
             this.pushStep(state, { kind: 'error', summary: `모델 응답 중단 (finish_reason: ${res.finishReason})` });
             break;
           }
+          if (turnCtx.lastSubagentBlocked && !nudgedAfterSubagentStrike && (!res.text.trim() || isPassiveSubagentAbortReply(res.text))) {
+            nudgedAfterSubagentStrike = true;
+            finalReply = '';
+            const blockedInfo = turnCtx.lastSubagentBlocked;
+            turnCtx.lastSubagentBlocked = null;
+            this.pushStep(state, {
+              kind: 'info',
+              summary: blockedInfo.retryExhausted
+                ? '보조 모델 재시도 한도 초과 후 메인 모델이 멈춰 직접 처리하도록 1회 자동 이어서 진행해요…'
+                : '보조 모델 거부·차단 후 메인 모델이 멈춰 1회 자동 재지시/직접 처리를 이어서 진행해요…',
+            });
+            this.persist(studio, state);
+            const nudge = blockedInfo.retryExhausted
+              ? '보조 모델이 재시도에서도 작업을 중단·거부했습니다. 여기서 멈추지 말고, 더 이상 delegate_subagent를 호출하지 않은 채 메인 모델이 직접 스튜디오 도구(patch_presets / apply_character_plan 등)로 남은 작업을 완료해 주세요.'
+              : '보조 모델이 작업을 중단·거부했습니다. 여기서 전체 작업을 멈추지 말고, 지시 범위와 표현을 간결·중립적으로 정리해 delegate_subagent에 1회만 다시 지시하거나 메인 모델이 직접 스튜디오 도구로 남은 작업을 완료해 주세요.';
+            if (isGeminiFamily(profile.provider)) messages.push({ role: 'user', parts: [{ text: nudge }] });
+            else messages.push({ role: 'user', content: nudge });
+            continue;
+          }
           if (!res.text.trim() && executedAnyTool && !nudgedAfterEmpty) {
             nudgedAfterEmpty = true;
             this.pushStep(state, { kind: 'info', summary: '도구 조회 후 빈 응답이 와서 1회 자동 이어서 진행해요…' });
@@ -1085,6 +1310,7 @@ export class LlmAgentManager {
           break;
         }
         executedAnyTool = true;
+        turnCtx.lastSubagentBlocked = null;
 
         const geminiResponses: unknown[] = [];
         const anthropicResponses: unknown[] = [];
@@ -1331,6 +1557,9 @@ export class LlmAgentManager {
     );
 
     let finalReply = '';
+    let nudgedAfterEmpty = false;
+    let nudgedAfterSubagentStrike = false;
+    let executedAnyTool = false;
     for (;;) {
       if (signal.aborted) throw new Error('작업이 중단되었습니다.');
       const turnMessages = attachAfterChatForTurn(profile.provider, messages, afterChatMessages);
@@ -1344,9 +1573,40 @@ export class LlmAgentManager {
           this.pushStep(state, { kind: 'error', projectId: project.id, projectName: project.name, summary: `모델 응답 중단 (finish_reason: ${res.finishReason})` });
           return finalReply || `모델이 응답을 중단했습니다 (사유: ${res.finishReason}).`;
         }
+        if (turnCtx.lastSubagentBlocked && !nudgedAfterSubagentStrike && (!res.text.trim() || isPassiveSubagentAbortReply(res.text))) {
+          nudgedAfterSubagentStrike = true;
+          finalReply = '';
+          const blockedInfo = turnCtx.lastSubagentBlocked;
+          turnCtx.lastSubagentBlocked = null;
+          this.pushStep(state, {
+            kind: 'info',
+            projectId: project.id,
+            projectName: project.name,
+            summary: blockedInfo.retryExhausted
+              ? '보조 모델 재시도 한도 초과 후 메인 모델이 멈춰 직접 처리하도록 1회 자동 이어서 진행해요…'
+              : '보조 모델 거부·차단 후 메인 모델이 멈춰 1회 자동 재지시/직접 처리를 이어서 진행해요…',
+          });
+          this.persist(studio, state);
+          const nudge = blockedInfo.retryExhausted
+            ? '보조 모델이 재시도에서도 작업을 중단·거부했습니다. 여기서 멈추지 말고, 더 이상 delegate_subagent를 호출하지 않은 채 메인 모델이 직접 스튜디오 도구로 남은 작업을 완료해 주세요.'
+            : '보조 모델이 작업을 중단·거부했습니다. 여기서 전체 작업을 멈추지 말고, 지시 범위와 표현을 간결·중립적으로 정리해 delegate_subagent에 1회만 다시 지시하거나 메인 모델이 직접 스튜디오 도구로 남은 작업을 완료해 주세요.';
+          if (isGeminiFamily(profile.provider)) messages.push({ role: 'user', parts: [{ text: nudge }] });
+          else messages.push({ role: 'user', content: nudge });
+          continue;
+        }
+        if (!res.text.trim() && executedAnyTool && !nudgedAfterEmpty) {
+          nudgedAfterEmpty = true;
+          this.pushStep(state, { kind: 'info', projectId: project.id, projectName: project.name, summary: '도구 조회 후 빈 응답이 와서 1회 자동 이어서 진행해요…' });
+          const nudge = '도구 결과를 확인했습니다. 요청받은 다음 단계(예: apply_character_plan 저장 또는 결과 답변)를 이어서 진행해 주세요.';
+          if (isGeminiFamily(profile.provider)) messages.push({ role: 'user', parts: [{ text: nudge }] });
+          else messages.push({ role: 'user', content: nudge });
+          continue;
+        }
         this.pushStep(state, { kind: 'assistant', projectId: project.id, projectName: project.name, summary: finalReply || '응답을 마쳤어요.' });
         return finalReply;
       }
+      executedAnyTool = true;
+      turnCtx.lastSubagentBlocked = null;
 
       const geminiResponses: unknown[] = [];
       const anthropicResponses: unknown[] = [];
