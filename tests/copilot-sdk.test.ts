@@ -11,8 +11,8 @@ import { Store } from '../src/server/store.js';
 import { Studio } from '../src/server/studio.js';
 import { createApp } from '../src/server/index.js';
 import { LlmAgentManager } from '../src/server/llm-agent.js';
-import type { CopilotTurnOptions, CopilotTurnResult, CopilotRuntimeManager } from '../src/server/copilot-runtime.js';
-import { assertSupportedGitHubToken } from '../src/server/copilot-runtime.js';
+import { CopilotRuntimeManager, assertSupportedGitHubToken } from '../src/server/copilot-runtime.js';
+import type { CopilotTurnOptions, CopilotTurnResult } from '../src/server/copilot-runtime.js';
 import type { CopilotAuthFlowState, CopilotModelSummary, CopilotStatusSummary, LlmProfile, LlmRunState } from '../src/shared/types.js';
 
 async function listenServer(app: Express) {
@@ -58,6 +58,7 @@ class FakeCopilotRuntime {
     { id: 'claude-sonnet-4.5', name: 'Claude Sonnet 4.5', vendor: 'Anthropic', supportsReasoningEffort: true },
   ];
   listModelsCalls: Array<string | undefined> = [];
+  consentCalls: Array<{ flowId: string; allowPlaintext: boolean }> = [];
   runCalls: CopilotTurnOptions[] = [];
   onRun?: (opts: CopilotTurnOptions) => Promise<CopilotTurnResult>;
 
@@ -89,6 +90,16 @@ class FakeCopilotRuntime {
     const flow = this.flows.get(flowId);
     if (flow) flow.status = 'cancelled';
     return { ok: true };
+  }
+
+  async respondPlaintextConsent(flowId: string, allowPlaintext: boolean): Promise<CopilotAuthFlowState> {
+    this.consentCalls.push({ flowId, allowPlaintext });
+    const flow = this.flows.get(flowId);
+    if (!flow || flow.status !== 'consent-required') {
+      throw new Error('not awaiting plaintext consent');
+    }
+    flow.status = allowPlaintext ? 'pending' : 'cancelled';
+    return { ...flow };
   }
 
   async logout(): Promise<{ ok: true; loggedOut: boolean }> {
@@ -262,6 +273,182 @@ test('Copilot auth & model HTTP endpoints enforce CSRF and resolve tokens safely
     store.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('Copilot models endpoint rejects non-Copilot profiles instead of sending their stored API keys', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-copilot-profile-token-leak-'));
+  const store = new Store(dir, randomBytes(32));
+  const studio = new Studio(store, { startWorker: false });
+  const fakeRuntime = new FakeCopilotRuntime();
+  const llmAgent = new LlmAgentManager({ copilotRuntime: fakeRuntime as unknown as CopilotRuntimeManager });
+  const { server, baseUrl } = await listenServer(createApp(studio, { llmAgent }));
+  try {
+    const { csrfToken } = await (await fetch(`${baseUrl}/api/session`)).json() as { csrfToken: string };
+    const headers = { 'Content-Type': 'application/json', 'X-Studio-Csrf': csrfToken };
+    const openAiSecret = 'sk-openai-stored-secret-9999';
+    const nonCopilot = store.addLlmProfile({
+      name: 'OpenAI',
+      provider: 'openai-compatible',
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-4.1',
+      apiKey: openAiSecret,
+    });
+    const res = await fetch(`${baseUrl}/api/llm/copilot/models`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ profileId: nonCopilot.id }),
+    });
+    assert.equal(res.status, 400);
+    const bodyText = await res.text();
+    assert.equal(bodyText.includes(openAiSecret), false);
+    assert.match(bodyText, /GitHub Copilot 프로필/);
+    assert.deepEqual(fakeRuntime.listModelsCalls, [], 'Non-Copilot API key must never reach the Copilot runtime');
+  } finally {
+    await llmAgent.close();
+    await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); });
+    await studio.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Copilot plaintext consent endpoint enforces CSRF, explicit boolean input, and flow state', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-copilot-consent-http-'));
+  const store = new Store(dir, randomBytes(32));
+  const studio = new Studio(store, { startWorker: false });
+  const fakeRuntime = new FakeCopilotRuntime();
+  fakeRuntime.flows.set('flow-consent-1', { flowId: 'flow-consent-1', status: 'consent-required' });
+  fakeRuntime.flows.set('flow-consent-2', { flowId: 'flow-consent-2', status: 'consent-required' });
+  fakeRuntime.flows.set('flow-pending-1', { flowId: 'flow-pending-1', status: 'pending' });
+  const llmAgent = new LlmAgentManager({ copilotRuntime: fakeRuntime as unknown as CopilotRuntimeManager });
+  const { server, baseUrl } = await listenServer(createApp(studio, { llmAgent }));
+  try {
+    const noCsrf = await fetch(`${baseUrl}/api/llm/copilot/auth/flow-consent-1/consent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ allowPlaintext: true }),
+    });
+    assert.equal(noCsrf.status, 403);
+
+    const { csrfToken } = await (await fetch(`${baseUrl}/api/session`)).json() as { csrfToken: string };
+    const headers = { 'Content-Type': 'application/json', 'X-Studio-Csrf': csrfToken };
+
+    for (const badBody of [{}, { allowPlaintext: 'yes' }, { allowPlaintext: true, extra: 1 }]) {
+      const bad = await fetch(`${baseUrl}/api/llm/copilot/auth/flow-consent-1/consent`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(badBody),
+      });
+      assert.equal(bad.status, 400);
+    }
+
+    const missing = await fetch(`${baseUrl}/api/llm/copilot/auth/no-such-flow/consent`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ allowPlaintext: true }),
+    });
+    assert.equal(missing.status, 404);
+
+    const wrongState = await fetch(`${baseUrl}/api/llm/copilot/auth/flow-pending-1/consent`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ allowPlaintext: true }),
+    });
+    assert.equal(wrongState.status, 409);
+
+    const allowRes = await fetch(`${baseUrl}/api/llm/copilot/auth/flow-consent-1/consent`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ allowPlaintext: true }),
+    });
+    assert.equal(allowRes.status, 200);
+    assert.equal(((await allowRes.json()) as CopilotAuthFlowState).status, 'pending');
+
+    const declineRes = await fetch(`${baseUrl}/api/llm/copilot/auth/flow-consent-2/consent`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ allowPlaintext: false }),
+    });
+    assert.equal(declineRes.status, 200);
+    assert.equal(((await declineRes.json()) as CopilotAuthFlowState).status, 'cancelled');
+    assert.deepEqual(fakeRuntime.consentCalls, [
+      { flowId: 'flow-consent-1', allowPlaintext: true },
+      { flowId: 'flow-consent-2', allowPlaintext: false },
+    ]);
+  } finally {
+    await llmAgent.close();
+    await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); });
+    await studio.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Copilot runtime pauses for explicit plaintext consent instead of auto-approving storage', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'nai-copilot-consent-runtime-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const runtime = new CopilotRuntimeManager(dir);
+  const advanceCalls: Array<{ flowId: string; allowPlaintext?: boolean }> = [];
+  const cancelCalls: string[] = [];
+  const steps: Array<Record<string, unknown>> = [
+    { kind: 'plaintext-consent-required' },
+    {
+      kind: 'completed',
+      account: { accountId: 'acc-1', login: 'octocat', host: 'https://github.com' },
+    },
+  ];
+  let flowCounter = 0;
+  const fakeClient = {
+    async start() {},
+    async stop() {},
+    rpc: {
+      account: {
+        authenticate: {
+          async begin() {
+            flowCounter++;
+            return { flowId: `flow-${flowCounter}` };
+          },
+          async advance(params: { flowId: string; allowPlaintext?: boolean }) {
+            advanceCalls.push(params);
+            return steps.shift() ?? { kind: 'failed', reason: 'other', message: 'unexpected step' };
+          },
+          async cancel(params: { flowId: string }) {
+            cancelCalls.push(params.flowId);
+            return true;
+          },
+        },
+      },
+    },
+  };
+  (runtime as unknown as { ensureClient: () => Promise<unknown> }).ensureClient = async () => fakeClient;
+
+  const first = await runtime.startDeviceAuth();
+  assert.equal(first.status, 'consent-required');
+  assert.equal(advanceCalls.length, 1);
+  assert.deepEqual(advanceCalls[0], { flowId: 'flow-1' });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(advanceCalls.length, 1, 'plaintext consent must not be auto-approved in the background');
+
+  const pending = await runtime.respondPlaintextConsent('flow-1', true);
+  assert.equal(pending.status, 'pending');
+  for (let attempt = 0; attempt < 100 && runtime.getAuthFlow('flow-1')?.status !== 'completed'; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(runtime.getAuthFlow('flow-1')?.status, 'completed');
+  assert.equal(advanceCalls.length, 2);
+  assert.deepEqual(advanceCalls[1], { flowId: 'flow-1', allowPlaintext: true });
+
+  // A later plaintext-consent-required step (e.g. after open-url) also pauses, and declining cancels the flow.
+  steps.push({ kind: 'plaintext-consent-required' });
+  const second = await runtime.startDeviceAuth();
+  assert.equal(second.status, 'consent-required');
+  const declined = await runtime.respondPlaintextConsent('flow-2', false);
+  assert.equal(declined.status, 'cancelled');
+  assert.deepEqual(cancelCalls, ['flow-2']);
+  assert.equal(advanceCalls.filter(call => call.allowPlaintext === true).length, 1);
+
+  await assert.rejects(() => runtime.respondPlaintextConsent('flow-1', true), /평문/);
+  await runtime.close();
 });
 
 test('built-in AI agent executes test, chat tool calls, follow-up turns, and folder runs via github-copilot runtime', async () => {
