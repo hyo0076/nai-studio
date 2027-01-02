@@ -80,6 +80,8 @@ export function designSourceFingerprint(project: Project): string {
   return sourceSheetHash(JSON.stringify({
     id: project.id, name: project.name, exportName: project.exportName, revision: project.revision,
     ...(project.stylePresetId ? { stylePresetId: project.stylePresetId } : {}),
+    ...(project.backgroundOverride ? { backgroundOverride: project.backgroundOverride } : {}),
+    ...(project.backgroundOverride === 'custom' && project.backgroundPromptOverride ? { backgroundPromptOverride: project.backgroundPromptOverride } : {}),
     sheet: project.sheet, characterTags: project.characterTags, characterNaturalLanguage: project.characterNaturalLanguage ?? '', negativeTags: project.negativeTags,
     ...(project.companionCharacters?.length ? { companionCharacters: project.companionCharacters } : {}),
     references: project.references.map(ref => ({ assetId: ref.assetId, enabled: ref.enabled, strength: ref.strength, fidelity: ref.fidelity, mode: ref.mode, ...(ref.preferSameOutfit !== undefined ? { preferSameOutfit: ref.preferSameOutfit } : {}) })),

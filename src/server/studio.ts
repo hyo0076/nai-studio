@@ -5,10 +5,10 @@ import path from 'node:path';
 import { Writable } from 'node:stream';
 import sharp from 'sharp';
 import { Store, id, now } from './store.js';
-import { EMOTIONS, type CharacterDesign, type CharacterPosition, type CharacterPromptEntry, type CompanionCharacter, type InpaintMask, type JobInpaintConfig, type PresetCharacterSlot, type PresetInpaintConfig, type Project, type ProjectFolder, type ProjectSnapshot, type SnapshotSource, type Preset, type Settings, type Asset, type Job, type Reference, type ExportOptions, type Account, type StylePreset, type GuideModule, type TrashedProject, type TrashedProjectSummary } from '../shared/types.js';
+import { EMOTIONS, type BackgroundMode, type CharacterDesign, type CharacterPosition, type CharacterPromptEntry, type CompanionCharacter, type InpaintMask, type JobInpaintConfig, type PresetCharacterSlot, type PresetInpaintConfig, type Project, type ProjectFolder, type ProjectSnapshot, type SnapshotSource, type Preset, type Settings, type Asset, type Job, type Reference, type ExportOptions, type Account, type StylePreset, type GuideModule, type TrashedProject, type TrashedProjectSummary } from '../shared/types.js';
 import { BUILTIN_PRESET_CATALOG_MODULE_ID, getPresetPack } from './preset-catalog.js';
 import { addPresetPackSchema, batchInpaintSchema, companionCharacterSchema, maskSaveSchema, maskUpdateSchema, presetCharacterSlotSchema, referenceSchema } from './validation.js';
-import { settingsSchema, projectCreateSchema, projectPatchSchema, presetSchema, batchSchema, uiBatchSchema, addReferencesFromAssetsSchema, manageReferencesSchema, exportSchema, agentPlanSchema, patchPresetsSchema, clonePresetsSchema, deletePresetsSchema, renamePresetsSchema, setPresetSeedSchema, updateStylePromptsSchema, folderStyleSchema, readModuleSchema, readCharacterSchema, inspectStudioSchema, checkpointSchema, rollbackProjectSchema, rollbackFolderSchema, validateAgentTags, folderSchema, folderIdSchema, moveProjectsSchema } from './validation.js';
+import { settingsSchema, projectCreateSchema, projectPatchSchema, presetSchema, batchSchema, uiBatchSchema, addReferencesFromAssetsSchema, manageReferencesSchema, exportSchema, agentPlanSchema, patchPresetsSchema, clonePresetsSchema, deletePresetsSchema, renamePresetsSchema, setPresetSeedSchema, updateStylePromptsSchema, folderStyleSchema, readModuleSchema, readCharacterSchema, inspectStudioSchema, checkpointSchema, rollbackProjectSchema, rollbackFolderSchema, validateAgentTags, folderSchema, folderIdSchema, moveProjectsSchema, refreshQueueSchema } from './validation.js';
 import { BUILTIN_DANBOORU_OFFLINE_MODULE_ID, BUILTIN_E621_FURRY_MODULE_ID, BUILTIN_WORKFLOW_MODULE_ID, buildDesignBrief } from './design-workflow.js';
 import { mcpFolderId } from './mcp-schema.js';
 import { alignToInpaintSize, applyInpaintOutputMask, fetchSubscription, generateImage, NovelAIError, isFreeEligible, modelSupportsReferenceWithInpaint, modelSupportsTransparentInpaint, snapMaskToGrid } from './novelai.js';
@@ -18,6 +18,7 @@ import { compileCharacterTags, designSourceFingerprint, designStatus, IDENTITY_P
 import { validatePromptPlan } from './prompt-policy.js';
 import { ALLOWED_IMAGE_EXTENSIONS, UUID_PATTERN, readBoundedLocalFile, resolveInsideDir } from './path-safety.js';
 import { findSiblingPoseConflicts, resolveFolderPoseGuardMode } from './pose-policy.js';
+import { BACKGROUND_MODE_LABELS, computeQueueVariantKey, resolveStyleSummary } from '../shared/style-signature.js';
 import { openZip64Reader, planZip64Store, streamZip64Store, type Zip64Entry, type Zip64Plan, type Zip64ReadEntry } from './zip64-stream.js';
 
 export class StudioError extends Error { constructor(message: string, readonly status = 400) { super(message); } }
@@ -231,21 +232,31 @@ export class Studio {
   resolveProjectSettings(project: Project): Settings {
     const base = this.store.settings;
     const style = this.resolveProjectStyle(project);
-    if (!style) return base;
+    const merged: Settings = style
+      ? {
+          ...base,
+          ...(style.generation ?? {}),
+          allowAiStyleEdit: base.allowAiStyleEdit,
+          allowAiCharacterPosition: base.allowAiCharacterPosition,
+          preventDuplicateFolderPresetPoses: base.preventDuplicateFolderPresetPoses,
+          folderPoseGuardMode: base.folderPoseGuardMode,
+          allowMcpAgentCall: base.allowMcpAgentCall,
+          agentSystemPrompt: base.agentSystemPrompt,
+          subagentProfileId: base.subagentProfileId ?? null,
+          lockQueueSettingsOnEnqueue: base.lockQueueSettingsOnEnqueue !== false,
+          stylePrompt: style.stylePrompt,
+          qualityPrompt: style.qualityPrompt,
+          suffixPrompt: style.suffixPrompt,
+          negativePrompt: style.negativePrompt,
+        }
+      : base;
+    if (!project.backgroundOverride) return merged;
     return {
-      ...base,
-      ...(style.generation ?? {}),
-      allowAiStyleEdit: base.allowAiStyleEdit,
-      allowAiCharacterPosition: base.allowAiCharacterPosition,
-      preventDuplicateFolderPresetPoses: base.preventDuplicateFolderPresetPoses,
-      folderPoseGuardMode: base.folderPoseGuardMode,
-      allowMcpAgentCall: base.allowMcpAgentCall,
-      agentSystemPrompt: base.agentSystemPrompt,
-      subagentProfileId: base.subagentProfileId ?? null,
-      stylePrompt: style.stylePrompt,
-      qualityPrompt: style.qualityPrompt,
-      suffixPrompt: style.suffixPrompt,
-      negativePrompt: style.negativePrompt,
+      ...merged,
+      background: project.backgroundOverride,
+      ...(project.backgroundOverride === 'custom'
+        ? { backgroundPrompt: project.backgroundPromptOverride ?? '' }
+        : {}),
     };
   }
   isModuleEnabled(moduleId: string) {
@@ -333,22 +344,26 @@ export class Studio {
       ? options.presetQuery.trim().toLocaleLowerCase('en-US').split(/\s+/).filter(Boolean)
       : [];
 
-    const references = options.includeAssetReferenceMeta
-      ? p.references.map(r => {
-          const asset = this.store.get<Asset>('assets', r.assetId);
-          return {
-            assetId: r.assetId,
-            enabled: r.enabled,
-            mode: r.mode,
-            strength: r.strength,
-            fidelity: r.fidelity,
-            preferSameOutfit: Boolean(r.preferSameOutfit),
-            filename: asset?.filename ?? null,
-            width: asset?.width ?? null,
-            height: asset?.height ?? null,
-          };
-        })
-      : p.references;
+    const isV5 = settings.model.startsWith('v5');
+    const references = p.references.map(r => {
+      const asset = options.includeAssetReferenceMeta ? this.store.get<Asset>('assets', r.assetId) : undefined;
+      return {
+        assetId: r.assetId,
+        enabled: r.enabled,
+        mode: r.mode,
+        strength: r.strength,
+        ...(isV5
+          ? { preferSameOutfit: r.preferSameOutfit ?? (r.mode === 'character&style') }
+          : { fidelity: r.fidelity }),
+        ...(options.includeAssetReferenceMeta
+          ? {
+              filename: asset?.filename ?? null,
+              width: asset?.width ?? null,
+              height: asset?.height ?? null,
+            }
+          : {}),
+      };
+    });
 
     const resolvedStyle = this.resolveProjectStyle(p);
     const activeStylePrompts = {
@@ -395,6 +410,9 @@ export class Studio {
       sourceRevision: p.revision,
       sourceFingerprint: fp,
       targetModel: settings.model,
+      background: settings.background,
+      ...(p.backgroundOverride ? { backgroundOverride: p.backgroundOverride } : {}),
+      ...(settings.background === 'custom' && settings.backgroundPrompt ? { backgroundPrompt: settings.backgroundPrompt } : {}),
       promptContextFingerprint: promptContextFingerprint(settings),
       ...(options.fields !== 'identity_only' && !options.includeBrief ? { activeStylePrompts } : {}),
       presetCount: p.presets.length,
@@ -551,7 +569,13 @@ export class Studio {
 
     if (parsed.includeFolders || !explicitAny) {
       const unfiledCount = allProjects.filter(p => !p.folderId).length;
-      out.folders = allFolders.map(f => ({ id: f.id, name: f.name, projectCount: f.projectCount, ...(f.stylePresetId ? { stylePresetId: f.stylePresetId } : {}) }));
+      out.folders = allFolders.map(f => ({
+        id: f.id,
+        name: f.name,
+        projectCount: f.projectCount,
+        ...(f.stylePresetId ? { stylePresetId: f.stylePresetId } : {}),
+        ...(f.backgroundOverride ? { backgroundOverride: f.backgroundOverride } : {}),
+      }));
       out.unfiledProjectCount = unfiledCount;
     }
 
@@ -571,6 +595,7 @@ export class Studio {
         styleReadOnly: !s.allowAiStyleEdit,
         allowAiCharacterPosition: Boolean(s.allowAiCharacterPosition),
         folderPoseGuardMode: resolveFolderPoseGuardMode(s),
+        lockQueueSettingsOnEnqueue: s.lockQueueSettingsOnEnqueue !== false,
         stylePrompt: s.stylePrompt,
         qualityPrompt: s.qualityPrompt,
         suffixPrompt: s.suffixPrompt,
@@ -581,16 +606,119 @@ export class Studio {
 
     if (parsed.includeQueue) {
       const jobs = this.store.list<Job>('jobs');
+      const projectById = new Map(allProjects.map(p => [p.id, p]));
+      const presetMapByProject = new Map<string, Map<string, Preset>>();
+      const resolvedSettingsByProject = new Map<string, Settings>();
+      const getProjectPreset = (pid: string, presetId: string) => {
+        let map = presetMapByProject.get(pid);
+        if (!map) {
+          const p = projectById.get(pid);
+          map = new Map((p?.presets ?? []).map(pr => [pr.id, pr]));
+          presetMapByProject.set(pid, map);
+        }
+        return map.get(presetId);
+      };
+      const getResolvedSettings = (p: Project) => {
+        let s = resolvedSettingsByProject.get(p.id);
+        if (!s) {
+          s = this.resolveProjectSettings(p);
+          resolvedSettingsByProject.set(p.id, s);
+        }
+        return s;
+      };
+      const lockQueueSettings = this.store.settings.lockQueueSettingsOnEnqueue !== false;
+      const isPendingOutdated = (j: Job) => {
+        if (j.status !== 'queued' && j.status !== 'waiting') return false;
+        const p = projectById.get(j.projectId);
+        const pr = p ? getProjectPreset(p.id, j.presetId) : undefined;
+        if (!p || !pr || !pr.enabled || pr.suppressed) return true;
+        if (p.revision !== j.projectRevision || pr.revision !== j.presetRevision) return true;
+        if (lockQueueSettings) return false;
+        const cur = getResolvedSettings(p);
+        return (
+          cur.model !== j.settings.model
+          || cur.stylePrompt !== j.settings.stylePrompt
+          || cur.qualityPrompt !== j.settings.qualityPrompt
+          || cur.suffixPrompt !== j.settings.suffixPrompt
+          || cur.negativePrompt !== j.settings.negativePrompt
+          || cur.addQualityTags !== j.settings.addQualityTags
+          || cur.background !== j.settings.background
+          || (cur.background === 'custom' && (cur.backgroundPrompt ?? '') !== (j.settings.backgroundPrompt ?? ''))
+          || cur.steps !== j.settings.steps
+          || cur.guidance !== j.settings.guidance
+          || cur.sampler !== j.settings.sampler
+        );
+      };
       const counts = { queued: 0, running: 0, waiting: 0, failed: 0, uncertain: 0, completed: 0, cancelled: 0 };
+      let outdatedCount = 0;
+      const activeGrouped = new Map<string, { projectId: string; projectName: string; count: number; outdatedCount: number; presetKeys: string[] }>();
+      const activeList: Job[] = [];
+      const failedList: Job[] = [];
       for (const j of jobs) {
         if (j.status in counts) counts[j.status as keyof typeof counts]++;
+        if (j.status === 'queued' || j.status === 'running' || j.status === 'waiting') {
+          activeList.push(j);
+          const outdated = isPendingOutdated(j);
+          if (outdated) outdatedCount++;
+          const pr = getProjectPreset(j.projectId, j.presetId);
+          let grp = activeGrouped.get(j.projectId);
+          if (!grp) {
+            grp = { projectId: j.projectId, projectName: projectById.get(j.projectId)?.name ?? j.projectName, count: 0, outdatedCount: 0, presetKeys: [] };
+            activeGrouped.set(j.projectId, grp);
+          }
+          grp.count++;
+          if (outdated) grp.outdatedCount++;
+          if (pr?.key && grp.presetKeys.length < 100) grp.presetKeys.push(pr.key);
+        } else if (j.status === 'failed' || j.status === 'uncertain') {
+          failedList.push(j);
+        }
       }
+      activeList.sort((a, b) => {
+        if (a.status === 'running' && b.status !== 'running') return -1;
+        if (b.status === 'running' && a.status !== 'running') return 1;
+        return (b.priority ?? 0) - (a.priority ?? 0);
+      });
       out.queue = {
         paused: this.store.paused,
+        lockQueueSettingsOnEnqueue: lockQueueSettings,
         counts,
-        activeJobs: jobs.filter(j => ['queued', 'running', 'waiting'].includes(j.status)).slice(0, 20).map(j => ({
-          id: j.id, projectId: j.projectId, projectName: j.projectName, presetLabel: j.presetLabel, status: j.status, ...(j.error ? { error: j.error } : {}),
-        })),
+        outdatedCount,
+        ...(outdatedCount > 0 ? { outdatedNote: `수정되어 갱신이 필요한 대기 작업이 ${outdatedCount}개 있습니다. 프리셋 수정 완료 후 refresh_queue로 최신 프롬프트·설정을 대기열에 반영할 수 있습니다.` } : {}),
+        activeByProject: [...activeGrouped.values()],
+        activeJobs: activeList.slice(0, 30).map(j => {
+          const pr = getProjectPreset(j.projectId, j.presetId);
+          const outdated = isPendingOutdated(j);
+          return {
+            id: j.id,
+            projectId: j.projectId,
+            presetId: j.presetId,
+            ...(pr?.key ? { presetKey: pr.key } : {}),
+            projectName: j.projectName,
+            presetLabel: j.presetLabel,
+            status: j.status,
+            model: j.settings.model,
+            background: j.settings.background,
+            ...(j.styleName ? { styleName: j.styleName } : {}),
+            ...((j.priority ?? 0) > 0 ? { priority: j.priority } : {}),
+            ...(outdated ? { outdated: true } : {}),
+            ...(j.error ? { error: j.error } : {}),
+          };
+        }),
+        ...(failedList.length > 0 ? {
+          recentFailedJobs: failedList.slice(-10).reverse().map(j => {
+            const pr = getProjectPreset(j.projectId, j.presetId);
+            return {
+              id: j.id,
+              projectId: j.projectId,
+              presetId: j.presetId,
+              ...(pr?.key ? { presetKey: pr.key } : {}),
+              projectName: j.projectName,
+              presetLabel: j.presetLabel,
+              status: j.status,
+              ...(j.error ? { error: j.error } : {}),
+            };
+          }),
+        } : {}),
         accounts: this.store.accounts().map(a => ({ id: a.id, name: a.name, enabled: a.enabled, status: a.status, quota: a.quota })),
       };
     }
@@ -638,6 +766,8 @@ export class Studio {
           exportName: p.exportName,
           folderId: p.folderId ?? null,
           folderName: p.folderId ? (folderNames.get(p.folderId) ?? null) : null,
+          ...(p.stylePresetId ? { stylePresetId: p.stylePresetId } : {}),
+          ...(p.backgroundOverride ? { backgroundOverride: p.backgroundOverride } : {}),
           presetCount: p.presets.length,
           completedPresetCount: summary.completed,
           uncreatedPresetCount: summary.uncreated,
@@ -751,25 +881,86 @@ export class Studio {
   applyFolderStyle(folderId: string | null, input: unknown) {
     const data = folderStyleSchema.parse(input);
     const folder = folderId ? this.folder(folderId) : null;
+    const hasStyleInput = data.stylePresetId !== undefined;
+    const hasBgInput = data.backgroundOverride !== undefined;
     const style = data.stylePresetId ? this.store.get<StylePreset>('styles', data.stylePresetId) : null;
     if (data.stylePresetId && !style) throw new StudioError('그림체 프리셋을 찾을 수 없습니다.', 404);
     const overwriteExisting = data.overwriteExisting === true;
-    const label = style ? `폴더 화풍 ‘${style.name}’ 일괄 적용 전` : '폴더 화풍 기본값 초기화 전';
+    const nextBgPromptInput = data.backgroundOverride === 'custom' ? (data.backgroundPromptOverride ?? '') : '';
+    const labelParts: string[] = [];
+    if (hasStyleInput) labelParts.push(style ? `화풍 ‘${style.name}’` : '화풍 기본값 초기화');
+    if (hasBgInput) labelParts.push(data.backgroundOverride ? `배경 ‘${BACKGROUND_MODE_LABELS[data.backgroundOverride]}’` : '배경 기본값 초기화');
+    const label = `폴더 ${labelParts.join(' · ')} 일괄 적용 전`;
     return this.store.transaction(() => {
       const timestamp = now();
-      if (folder) this.store.put<ProjectFolder>('folders', { ...folder, stylePresetId: data.stylePresetId, updatedAt: timestamp });
+      if (folder) {
+        this.store.put<ProjectFolder>('folders', {
+          ...folder,
+          ...(hasStyleInput ? { stylePresetId: data.stylePresetId ?? null } : {}),
+          ...(hasBgInput ? { backgroundOverride: data.backgroundOverride ?? null, backgroundPromptOverride: nextBgPromptInput } : {}),
+          updatedAt: timestamp,
+        });
+      }
       const scoped = this.store.list<Project>('projects').filter(p => (p.folderId ?? null) === folderId);
       const batchId = id();
       let updated = 0, skipped = 0;
+      const updatedProjectIds: string[] = [];
       for (const p of scoped) {
-        const hasValidStyle = !!p.stylePresetId && !!this.store.get<StylePreset>('styles', p.stylePresetId);
-        if (!overwriteExisting && hasValidStyle) { skipped++; continue; }
-        if ((p.stylePresetId ?? null) === data.stylePresetId) { skipped++; continue; }
+        let nextStyleId = p.stylePresetId ?? null;
+        let nextBg = p.backgroundOverride ?? null;
+        let nextBgPrompt = p.backgroundPromptOverride ?? '';
+        let changed = false;
+
+        if (hasStyleInput) {
+          const hasValidStyle = !!p.stylePresetId && !!this.store.get<StylePreset>('styles', p.stylePresetId);
+          if (overwriteExisting || !hasValidStyle) {
+            const desiredStyle = data.stylePresetId ?? null;
+            if (nextStyleId !== desiredStyle) {
+              nextStyleId = desiredStyle;
+              changed = true;
+            }
+          }
+        }
+        if (hasBgInput) {
+          const hasExistingBg = Boolean(p.backgroundOverride);
+          if (overwriteExisting || !hasExistingBg) {
+            const desiredBg = data.backgroundOverride ?? null;
+            if (nextBg !== desiredBg || nextBgPrompt !== nextBgPromptInput) {
+              nextBg = desiredBg;
+              nextBgPrompt = nextBgPromptInput;
+              changed = true;
+            }
+          }
+        }
+
+        if (!changed) { skipped++; continue; }
         this.recordSnapshot(p, 'folder-style', label, batchId);
-        this.store.put<Project>('projects', { ...p, stylePresetId: data.stylePresetId, revision: p.revision + 1, updatedAt: timestamp });
+        const savedProj = this.store.put<Project>('projects', {
+          ...p,
+          stylePresetId: nextStyleId,
+          backgroundOverride: nextBg,
+          backgroundPromptOverride: nextBgPrompt,
+          revision: p.revision + 1,
+          updatedAt: timestamp,
+        });
+        updatedProjectIds.push(savedProj.id);
+        if (this.store.settings.lockQueueSettingsOnEnqueue !== false) {
+          this.syncLockedPendingJobsProjectRevision(savedProj.id, p.revision, savedProj.revision);
+        }
         updated++;
       }
-      return { ok: true as const, folderId, stylePresetId: data.stylePresetId, updated, skipped, batchId: updated > 0 ? batchId : null };
+      if (updatedProjectIds.length > 0 && this.store.settings.lockQueueSettingsOnEnqueue === false) {
+        this.refreshQueue({ scope: 'project', projectIds: updatedProjectIds });
+      }
+      return {
+        ok: true as const,
+        folderId,
+        ...(hasStyleInput ? { stylePresetId: data.stylePresetId ?? null } : {}),
+        ...(hasBgInput ? { backgroundOverride: data.backgroundOverride ?? null, backgroundPromptOverride: nextBgPromptInput } : {}),
+        updated,
+        skipped,
+        batchId: updated > 0 ? batchId : null,
+      };
     });
   }
   listProjectSnapshots(projectId: string) {
@@ -849,6 +1040,8 @@ export class Studio {
       design: snap.project.design ? structuredClone(snap.project.design) : undefined,
       companionCharacters: snap.project.companionCharacters ? structuredClone(snap.project.companionCharacters) : undefined,
       stylePresetId,
+      backgroundOverride: snap.project.backgroundOverride ?? null,
+      backgroundPromptOverride: snap.project.backgroundOverride === 'custom' ? (snap.project.backgroundPromptOverride ?? '') : '',
       references,
       presets: restoredPresets,
       revision: current.revision + 1,
@@ -954,6 +1147,8 @@ export class Studio {
     const data = projectCreateSchema.parse(input);
     const folder = data.folderId ? this.folder(data.folderId) : null;
     const inheritedStyle = folder?.stylePresetId && this.store.get<StylePreset>('styles', folder.stylePresetId) ? folder.stylePresetId : null;
+    const inheritedBg = folder?.backgroundOverride ?? null;
+    const inheritedBgPrompt = inheritedBg === 'custom' ? (folder?.backgroundPromptOverride ?? '') : '';
     const companions = this.normalizeCompanions(data.companionCharacters);
     const includeDefaults = data.includeDefaultPresets !== false;
     const p: Project = {
@@ -962,6 +1157,8 @@ export class Studio {
       exportName: data.exportName ?? data.name,
       folderId: data.folderId ?? null,
       stylePresetId: inheritedStyle,
+      ...(inheritedBg ? { backgroundOverride: inheritedBg } : {}),
+      ...(inheritedBgPrompt ? { backgroundPromptOverride: inheritedBgPrompt } : {}),
       sheet: data.sheet ?? '',
       characterTags: data.characterTags ?? '',
       characterNaturalLanguage: data.characterNaturalLanguage ?? '',
@@ -975,6 +1172,13 @@ export class Studio {
     };
     return this.store.put('projects', p);
   }
+  private syncLockedPendingJobsProjectRevision(projectId: string, prevRevision: number, nextRevision: number) {
+    for (const j of this.store.list<Job>('jobs')) {
+      if (j.projectId === projectId && (j.status === 'queued' || j.status === 'waiting' || j.status === 'running') && j.projectRevision === prevRevision) {
+        this.store.put<Job>('jobs', { ...j, projectRevision: nextRevision });
+      }
+    }
+  }
   updateProject(projectId: string, input: unknown) {
     const data = projectPatchSchema.parse(input), p = this.project(projectId);
     if (data.stylePresetId) {
@@ -983,8 +1187,23 @@ export class Studio {
     }
     if (data.references) for (const ref of data.references) { const a = this.store.get<Asset>('assets', ref.assetId); if (!a || a.projectId !== projectId) throw new StudioError('이 캐릭터에 등록한 이미지로 레퍼런스를 선택하세요.'); }
     const companionCharacters = data.companionCharacters !== undefined ? this.normalizeCompanions(data.companionCharacters) : undefined;
+    const patchKeys = Object.keys(data);
+    const isStyleOrBgOnlyChange = patchKeys.length > 0 && patchKeys.every(
+      k => k === 'stylePresetId' || k === 'backgroundOverride' || k === 'backgroundPromptOverride',
+    );
+    const normalizedBgPatch = data.backgroundOverride !== undefined && data.backgroundOverride !== 'custom' && data.backgroundPromptOverride === undefined
+      ? { backgroundPromptOverride: '' }
+      : {};
     this.recordSnapshot(p, 'manual', '캐릭터 수정 전');
-    return this.store.put('projects', { ...p, ...data, ...(companionCharacters !== undefined ? { companionCharacters } : {}), revision: p.revision + 1, updatedAt: now() });
+    const saved = this.store.put('projects', { ...p, ...data, ...normalizedBgPatch, ...(companionCharacters !== undefined ? { companionCharacters } : {}), revision: p.revision + 1, updatedAt: now() });
+    if (isStyleOrBgOnlyChange) {
+      if (this.store.settings.lockQueueSettingsOnEnqueue !== false) {
+        this.syncLockedPendingJobsProjectRevision(saved.id, p.revision, saved.revision);
+      } else {
+        this.refreshQueue({ scope: 'project', projectId: saved.id });
+      }
+    }
+    return saved;
   }
   async addReferencesFromAssets(projectId: string, input: unknown) {
     const data = addReferencesFromAssetsSchema.parse(input);
@@ -1150,7 +1369,14 @@ export class Studio {
           await applyNewRefs(freshTarget, loadedSources, data.replace === true, `‘${source.name}’ 1:1 레퍼런스 복사 전`);
         }
       }
-      return { ok: true as const, action: data.action, updated: summary.filter(s => !s.skipped).length, targets: summary };
+      const hasV5Target = targets.some(t => this.resolveProjectSettings(t).model.startsWith('v5'));
+      return {
+        ok: true as const,
+        action: data.action,
+        updated: summary.filter(s => !s.skipped).length,
+        targets: summary,
+        ...(data.fidelity !== undefined && hasV5Target ? { note: 'V5 모델은 fidelity(충실도)를 사용하지 않으며 강도(strength, 0~5)와 preferSameOutfit만 적용됩니다.' } : {}),
+      };
     }
 
     if (data.action === 'copy_from_character') {
@@ -1179,7 +1405,14 @@ export class Studio {
         }
         await applyNewRefs(target, loadedSources, data.replace === true, `‘${source.name}’ 레퍼런스 복사 전`);
       }
-      return { ok: true as const, action: data.action, updated: summary.filter(s => !s.skipped).length, targets: summary };
+      const hasV5Target = targets.some(t => this.resolveProjectSettings(t).model.startsWith('v5'));
+      return {
+        ok: true as const,
+        action: data.action,
+        updated: summary.filter(s => !s.skipped).length,
+        targets: summary,
+        ...(data.fidelity !== undefined && hasV5Target ? { note: 'V5 모델은 fidelity(충실도)를 사용하지 않으며 강도(strength, 0~5)와 preferSameOutfit만 적용됩니다.' } : {}),
+      };
     }
 
     if (data.action === 'add_from_assets') {
@@ -1244,7 +1477,14 @@ export class Studio {
           }], data.replace === true, `‘${presetKey}’ 레퍼런스 등록 전`);
         }
       }
-      return { ok: true as const, action: data.action, updated: summary.filter(s => !s.skipped).length, targets: summary };
+      const hasV5Target = targets.some(t => this.resolveProjectSettings(t).model.startsWith('v5'));
+      return {
+        ok: true as const,
+        action: data.action,
+        updated: summary.filter(s => !s.skipped).length,
+        targets: summary,
+        ...(data.fidelity !== undefined && hasV5Target ? { note: 'V5 모델은 fidelity(충실도)를 사용하지 않으며 강도(strength, 0~5)와 preferSameOutfit만 적용됩니다.' } : {}),
+      };
     }
 
     if (data.action === 'add_from_files') {
@@ -1300,7 +1540,14 @@ export class Studio {
           summary.push({ projectId: saved.id, projectName: saved.name, referenceCount: saved.references.length, activeCount: saved.references.filter(r => r.enabled).length });
         }
       });
-      return { ok: true as const, action: data.action, updated: summary.filter(s => !s.skipped).length, targets: summary };
+      const hasV5Target = targets.some(t => this.resolveProjectSettings(t).model.startsWith('v5'));
+      return {
+        ok: true as const,
+        action: data.action,
+        updated: summary.filter(s => !s.skipped).length,
+        targets: summary,
+        ...(data.fidelity !== undefined && hasV5Target ? { note: 'V5 모델은 fidelity(충실도)를 사용하지 않으며 강도(strength, 0~5)와 preferSameOutfit만 적용됩니다.' } : {}),
+      };
     }
 
     // action === 'remove'
@@ -1569,8 +1816,9 @@ export class Studio {
     });
   }
   saveSettings(input: unknown) {
+    const prev = this.store.settings;
     const patch = settingsSchema.partial().parse(input);
-    const merged = { ...this.store.settings, ...patch };
+    const merged = { ...prev, ...patch };
     if (patch.folderPoseGuardMode !== undefined) {
       merged.folderPoseGuardMode = patch.folderPoseGuardMode === 'off' ? 'off' : 'moderate';
       merged.preventDuplicateFolderPresetPoses = merged.folderPoseGuardMode !== 'off';
@@ -1583,9 +1831,28 @@ export class Studio {
     const settings = settingsSchema.parse(merged);
     if (settings.width * settings.height > 4194304) throw new StudioError('이미지 크기는 최대 4 메가픽셀입니다.');
     this.store.setMeta('settings', settings);
+    const naiSettingsChanged =
+      prev.stylePrompt !== settings.stylePrompt
+      || prev.qualityPrompt !== settings.qualityPrompt
+      || prev.suffixPrompt !== settings.suffixPrompt
+      || prev.negativePrompt !== settings.negativePrompt
+      || prev.addQualityTags !== settings.addQualityTags
+      || prev.model !== settings.model
+      || prev.background !== settings.background
+      || (prev.backgroundPrompt ?? '') !== (settings.backgroundPrompt ?? '')
+      || prev.width !== settings.width
+      || prev.height !== settings.height
+      || prev.steps !== settings.steps
+      || prev.guidance !== settings.guidance
+      || prev.cfgRescale !== settings.cfgRescale
+      || prev.sampler !== settings.sampler
+      || prev.seed !== settings.seed;
+    if (naiSettingsChanged && settings.lockQueueSettingsOnEnqueue === false) {
+      this.refreshQueue({ scope: 'all' });
+    }
     return settings;
   }
-  applyStyle(styleId: string) { const s = this.store.get<StylePreset>('styles',styleId); if (!s) throw new StudioError('그림체 프리셋을 찾을 수 없습니다.',404); const cur = this.store.settings; return this.saveSettings({ ...(s.generation ?? {}), allowAiStyleEdit: cur.allowAiStyleEdit, allowAiCharacterPosition: cur.allowAiCharacterPosition, preventDuplicateFolderPresetPoses: cur.preventDuplicateFolderPresetPoses, folderPoseGuardMode: resolveFolderPoseGuardMode(cur), allowMcpAgentCall: cur.allowMcpAgentCall, agentSystemPrompt: cur.agentSystemPrompt, subagentProfileId: cur.subagentProfileId ?? null, stylePrompt: s.stylePrompt, qualityPrompt: s.qualityPrompt, suffixPrompt: s.suffixPrompt, negativePrompt: s.negativePrompt }); }
+  applyStyle(styleId: string) { const s = this.store.get<StylePreset>('styles',styleId); if (!s) throw new StudioError('그림체 프리셋을 찾을 수 없습니다.',404); const cur = this.store.settings; return this.saveSettings({ ...(s.generation ?? {}), allowAiStyleEdit: cur.allowAiStyleEdit, allowAiCharacterPosition: cur.allowAiCharacterPosition, preventDuplicateFolderPresetPoses: cur.preventDuplicateFolderPresetPoses, folderPoseGuardMode: resolveFolderPoseGuardMode(cur), allowMcpAgentCall: cur.allowMcpAgentCall, agentSystemPrompt: cur.agentSystemPrompt, subagentProfileId: cur.subagentProfileId ?? null, lockQueueSettingsOnEnqueue: cur.lockQueueSettingsOnEnqueue !== false, stylePrompt: s.stylePrompt, qualityPrompt: s.qualityPrompt, suffixPrompt: s.suffixPrompt, negativePrompt: s.negativePrompt }); }
   saveAgentPlan(input: unknown) {
     const rawPlan = agentPlanSchema.parse(input);
     const defaults = rawPlan.presetDefaults;
@@ -2579,10 +2846,13 @@ export class Studio {
         if (refs.some(r => r.mode === 'outfit')) throw new StudioError(`${p.name}: 의상(Outfit) 레퍼런스는 V5에서만 지원됩니다. 모델을 V5로 바꾸거나 참조 유형을 변경하세요.`);
         if (refs.some(r => r.strength > 1)) throw new StudioError(`${p.name}: V4.5에서 참조 강도는 최대 1까지 사용할 수 있습니다. 모델을 V5로 바꾸거나 강도를 1 이하로 낮추세요.`);
       }
+      const allowMultiVariantQueue = Boolean(data.force && this.store.settings.lockQueueSettingsOnEnqueue !== false);
       for (const preset of p.presets) {
         if (!preset.enabled || (data.presetIds && !data.presetIds.includes(preset.id))) continue;
         if (!data.force && (preset.resultAssetId || preset.suppressed)) continue;
-        if (active.some(j => j.projectId === p.id && j.presetId === preset.id)) continue;
+        if (!allowMultiVariantQueue) {
+          if (active.some(j => j.projectId === p.id && j.presetId === preset.id)) continue;
+        }
         if (!preset.detachCharacterDesign && !p.characterTags.trim()) throw new StudioError(`${p.name}: 캐릭터 외형 태그가 비어 있습니다. 시트로 디자인을 설계하거나 외형 태그를 직접 작성하세요.`);
         if (!preset.prompt.trim()) throw new StudioError(`${p.name} · ${preset.label}: 감정 프리셋이 아직 비어 있습니다. 캐릭터에 맞는 표정·행동을 설계하거나 직접 작성하세요.`);
 
@@ -2614,6 +2884,14 @@ export class Studio {
             effectiveRefs = [];
           }
         }
+        if (allowMultiVariantQueue) {
+          const nextW = inpaintSize ? inpaintSize.width : (preset.width ?? projectSettings.width);
+          const nextH = inpaintSize ? inpaintSize.height : (preset.height ?? projectSettings.height);
+          const nextVariant = computeQueueVariantKey(projectSettings, nextW, nextH);
+          if (active.some(j => j.projectId === p.id && j.presetId === preset.id && computeQueueVariantKey(j.settings) === nextVariant)) {
+            continue;
+          }
+        }
         candidates.push({ p, preset, refs: effectiveRefs, projectSettings, inpaint: jobInpaint, inpaintSize });
       }
     }
@@ -2627,10 +2905,13 @@ export class Studio {
     if (candidates.some(x => !isFreeEligible(resolveSettings(x.projectSettings, x.preset, x.inpaintSize), false) && !x.projectSettings.allowAnlas)) throw new StudioError('현재 해상도·스텝 설정은 Anlas를 사용할 수 있습니다. 무료 조건으로 바꾸거나 설정에서 Anlas 사용을 켜 주세요.');
     if (candidates.some(x => x.refs.length > 0 && !x.projectSettings.allowAnlas) && !data.confirmReferenceAnlas) throw new StudioError('레퍼런스 생성에는 Anlas가 사용됩니다. 확인 후 진행하거나 설정에서 Anlas 사용을 켜 주세요.');
     const batchId = id();
+    const allStyles = this.store.list<StylePreset>('styles');
     this.store.transaction(() => { for (const { p, preset, refs, projectSettings, inpaint, inpaintSize } of candidates) {
       if (data.force && preset.suppressed) { preset.suppressed = false; this.store.put('projects',p); }
       const jobSettings: Settings = { ...resolveSettings(projectSettings, preset, inpaintSize), ...(refs.length > 0 && data.confirmReferenceAnlas ? { allowAnlas: true } : {}) };
-      this.store.put<Job>('jobs',{ id: id(), batchId, projectId:p.id,presetId:preset.id,projectName:p.name,presetLabel:preset.label,status:'queued',createdAt:now(),projectRevision:p.revision,presetRevision:preset.revision,settings:jobSettings,...composePrompt(jobSettings,p,preset,pid=>this.store.get<Project>('projects',pid)),references:refs.map(r=>({...r})),...(inpaint ? { inpaint } : {}),seed:preset.seed ?? projectSettings.seed ?? randomInt(0,4294967296) });
+      const projectStyle = this.resolveProjectStyle(p);
+      const styleMeta = resolveStyleSummary(jobSettings, allStyles, { preferredStyleId: projectStyle?.id ?? null, preferredStyleName: projectStyle?.name ?? null });
+      this.store.put<Job>('jobs',{ id: id(), batchId, projectId:p.id,presetId:preset.id,projectName:p.name,presetLabel:preset.label,status:'queued',createdAt:now(),projectRevision:p.revision,presetRevision:preset.revision,settings:jobSettings,...composePrompt(jobSettings,p,preset,pid=>this.store.get<Project>('projects',pid)),references:refs.map(r=>({...r})),...(inpaint ? { inpaint } : {}),seed:preset.seed ?? projectSettings.seed ?? randomInt(0,4294967296),stylePresetId:styleMeta.matchedStyleId,styleName:styleMeta.styleName });
     } this.store.paused = false; });
     return { batchId, queued: candidates.length };
   }
@@ -2671,6 +2952,260 @@ export class Studio {
       }
       if (abortRunning) this.abort?.abort();
       return { ok: true as const, deleted: targets.length };
+    });
+  }
+  private buildJobSnapshot(
+    p: Project,
+    preset: Preset,
+    options: { confirmReferenceAnlas?: boolean; fallbackSeed?: number } = {},
+  ) {
+    const projectSettings = this.resolveProjectSettings(p);
+    if (projectSettings.background === 'transparent' && !projectSettings.model.startsWith('v5')) {
+      throw new StudioError(`${p.name}: 투명 생성은 V5에서 지원됩니다. 모델 또는 배경 설정을 바꿔 주세요.`);
+    }
+    if (projectSettings.model.startsWith('v5') && (projectSettings.guidance > 10 || projectSettings.sampler === 'ddim_v3')) {
+      throw new StudioError(`${p.name}: V5는 Guidance 0~10을 사용하며 ddim_v3 샘플러는 지원하지 않습니다. 생성 설정을 수정해 주세요.`);
+    }
+    const refs = p.references.filter(x => x.enabled);
+    if (refs.length > 8) throw new StudioError(`${p.name}: 동시에 사용할 수 있는 참고 이미지는 최대 8개입니다.`);
+    if (!projectSettings.model.startsWith('v5')) {
+      if (refs.some(r => r.mode === 'outfit')) throw new StudioError(`${p.name}: 의상(Outfit) 레퍼런스는 V5에서만 지원됩니다. 모델을 V5로 바꾸거나 참조 유형을 변경하세요.`);
+      if (refs.some(r => r.strength > 1)) throw new StudioError(`${p.name}: V4.5에서 참조 강도는 최대 1까지 사용할 수 있습니다. 모델을 V5로 바꾸거나 강도를 1 이하로 낮추세요.`);
+    }
+    if (!preset.detachCharacterDesign && !p.characterTags.trim()) {
+      throw new StudioError(`${p.name}: 캐릭터 외형 태그가 비어 있습니다. 시트로 디자인을 설계하거나 외형 태그를 직접 작성하세요.`);
+    }
+    if (!preset.prompt.trim()) {
+      throw new StudioError(`${p.name} · ${preset.label}: 감정 프리셋이 아직 비어 있습니다. 캐릭터에 맞는 표정·행동을 설계하거나 직접 작성하세요.`);
+    }
+
+    let jobInpaint: JobInpaintConfig | undefined;
+    let inpaintSize: { width: number; height: number } | undefined;
+    let effectiveRefs = refs;
+    if (preset.inpaint?.enabled) {
+      if (projectSettings.background === 'transparent' && !modelSupportsTransparentInpaint(projectSettings.model)) {
+        throw new StudioError(`${p.name} · ${preset.label}: 투명 배경 인페인팅은 V5 Full 모델에서만 지원합니다.`);
+      }
+      if (!preset.inpaint.maskId || !this.store.get<InpaintMask>('masks', preset.inpaint.maskId)) {
+        throw new StudioError(`${p.name} · ${preset.label}: 인페인트 마스크가 지정되지 않았거나 삭제되었습니다. 마스크를 선택하거나 끄기 버튼을 눌러 주세요.`);
+      }
+      const sourceAssetId = preset.inpaint.sourceMode === 'asset' ? preset.inpaint.sourceAssetId : preset.resultAssetId;
+      const sourceAsset = sourceAssetId ? this.store.get<Asset>('assets', sourceAssetId) : undefined;
+      if (!sourceAsset) {
+        throw new StudioError(`${p.name} · ${preset.label}: 인페인트 기준 이미지가 없습니다. 먼저 이미지를 생성하거나 ‘공통 원본 이미지’를 지정해 주세요.`);
+      }
+      jobInpaint = {
+        sourceAssetId: sourceAsset.id,
+        maskId: preset.inpaint.maskId,
+        strength: preset.inpaint.strength,
+        preserveOutside: preset.inpaint.preserveOutside,
+        outputMode: preset.inpaint.outputMode ?? 'full',
+        keepFullInHistory: preset.inpaint.keepFullInHistory ?? true,
+      };
+      inpaintSize = alignToInpaintSize(sourceAsset.width, sourceAsset.height);
+      if (!modelSupportsReferenceWithInpaint(projectSettings.model)) {
+        effectiveRefs = [];
+      }
+    }
+
+    const baseJobSettings: Settings = {
+      ...projectSettings,
+      width: inpaintSize ? inpaintSize.width : (preset.width ?? projectSettings.width),
+      height: inpaintSize ? inpaintSize.height : (preset.height ?? projectSettings.height),
+    };
+    if (baseJobSettings.width * baseJobSettings.height > 4194304) {
+      throw new StudioError(`${preset.label}: 이미지 크기는 최대 4 메가픽셀입니다.`);
+    }
+    if (!isFreeEligible(baseJobSettings, false) && !baseJobSettings.allowAnlas) {
+      throw new StudioError('현재 해상도·스텝 설정은 Anlas를 사용할 수 있습니다. 무료 조건으로 바꾸거나 설정에서 Anlas 사용을 켜 주세요.');
+    }
+    if (effectiveRefs.length > 0 && !projectSettings.allowAnlas && !options.confirmReferenceAnlas) {
+      throw new StudioError('레퍼런스 생성에는 Anlas가 사용됩니다. 확인 후 진행하거나 설정에서 Anlas 사용을 켜 주세요.');
+    }
+
+    const jobSettings: Settings = {
+      ...baseJobSettings,
+      ...(effectiveRefs.length > 0 && options.confirmReferenceAnlas ? { allowAnlas: true } : {}),
+    };
+    const composed = composePrompt(jobSettings, p, preset, pid => this.store.get<Project>('projects', pid));
+    const seed = preset.seed ?? projectSettings.seed ?? options.fallbackSeed ?? randomInt(0, 4294967296);
+    const projectStyle = this.resolveProjectStyle(p);
+    const styleMeta = resolveStyleSummary(jobSettings, this.store.list<StylePreset>('styles'), {
+      preferredStyleId: projectStyle?.id ?? null,
+      preferredStyleName: projectStyle?.name ?? null,
+    });
+    return {
+      projectName: p.name,
+      presetLabel: preset.label,
+      projectRevision: p.revision,
+      presetRevision: preset.revision,
+      settings: jobSettings,
+      prompt: composed.prompt,
+      negativePrompt: composed.negativePrompt,
+      basePrompt: composed.basePrompt,
+      baseNegativePrompt: composed.baseNegativePrompt,
+      characterPrompts: composed.characterPrompts,
+      useCoords: composed.useCoords,
+      references: effectiveRefs.map(r => ({ ...r })),
+      inpaint: jobInpaint,
+      seed,
+      stylePresetId: styleMeta.matchedStyleId,
+      styleName: styleMeta.styleName,
+    };
+  }
+  refreshQueue(input?: unknown) {
+    const parsed = refreshQueueSchema.parse(input ?? {});
+    const scope = parsed.scope
+      ?? (parsed.jobId ? 'job'
+        : (parsed.projectId || parsed.projectIds?.length) ? 'project'
+        : parsed.folderId !== undefined ? 'folder'
+        : 'all');
+
+    return this.store.transaction(() => {
+      const allJobs = this.store.list<Job>('jobs');
+      const isPending = (j: Job) => j.status === 'queued' || j.status === 'waiting';
+      let targets: Job[] = [];
+
+      if (scope === 'job') {
+        if (!parsed.jobId) throw new StudioError('갱신할 작업 ID를 지정하세요.');
+        const found = allJobs.find(j => j.id === parsed.jobId);
+        if (!found) throw new StudioError('작업을 찾을 수 없습니다.', 404);
+        if (found.status === 'running') {
+          return {
+            ok: true as const,
+            scope,
+            totalChecked: 1,
+            updated: 0,
+            unchanged: 1,
+            cancelled: 0,
+            skipped: [{ jobId: found.id, projectId: found.projectId, projectName: found.projectName, presetLabel: found.presetLabel, reason: '현재 생성 중인 작업은 갱신할 수 없습니다.' }],
+            paused: this.store.paused,
+            refreshedJobIds: [] as string[],
+          };
+        }
+        if (!isPending(found)) throw new StudioError('대기 중(queued/waiting)인 작업만 갱신할 수 있습니다.');
+        targets = [found];
+      } else if (scope === 'project') {
+        const pidSet = new Set<string>([...(parsed.projectIds ?? []), ...(parsed.projectId ? [parsed.projectId] : [])]);
+        if (!pidSet.size) throw new StudioError('갱신할 캐릭터 ID를 지정하세요.');
+        for (const pid of pidSet) this.project(pid);
+        targets = allJobs.filter(j => isPending(j) && pidSet.has(j.projectId));
+      } else if (scope === 'folder') {
+        const targetFolder = parsed.folderId ?? null;
+        if (targetFolder !== null) this.folder(targetFolder);
+        const folderProjectIds = new Set(
+          this.store.list<Project>('projects')
+            .filter(p => (p.folderId ?? null) === targetFolder)
+            .map(p => p.id),
+        );
+        targets = allJobs.filter(j => isPending(j) && folderProjectIds.has(j.projectId));
+      } else {
+        targets = allJobs.filter(isPending);
+      }
+
+      let updated = 0;
+      let unchanged = 0;
+      let cancelled = 0;
+      const skipped: Array<{ jobId: string; projectId: string; projectName: string; presetLabel: string; reason: string }> = [];
+      const refreshedJobIds: string[] = [];
+
+      const jobCompareKey = (j: Job) => JSON.stringify({
+        projectName: j.projectName,
+        presetLabel: j.presetLabel,
+        projectRevision: j.projectRevision,
+        presetRevision: j.presetRevision,
+        settings: j.settings,
+        prompt: j.prompt,
+        negativePrompt: j.negativePrompt,
+        basePrompt: j.basePrompt ?? null,
+        baseNegativePrompt: j.baseNegativePrompt ?? null,
+        characterPrompts: j.characterPrompts ?? null,
+        useCoords: j.useCoords ?? null,
+        references: j.references,
+        inpaint: j.inpaint ?? null,
+        seed: j.seed,
+      });
+
+      for (const job of targets) {
+        const project = this.store.get<Project>('projects', job.projectId);
+        const preset = project?.presets.find(pr => pr.id === job.presetId);
+        if (!project || !preset || !preset.enabled || preset.suppressed) {
+          this.store.put<Job>('jobs', {
+            ...job,
+            status: 'cancelled',
+            completedAt: now(),
+            error: '대기열 갱신 시 삭제되었거나 비활성화된 프리셋이어서 취소되었습니다.',
+          });
+          cancelled++;
+          continue;
+        }
+
+        let snapshot: ReturnType<Studio['buildJobSnapshot']>;
+        try {
+          snapshot = this.buildJobSnapshot(project, preset, {
+            confirmReferenceAnlas: job.references.length > 0 && job.settings.allowAnlas,
+            fallbackSeed: job.seed,
+          });
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : '갱신 조건 검증 실패';
+          if (scope === 'job') throw err;
+          skipped.push({
+            jobId: job.id,
+            projectId: job.projectId,
+            projectName: project.name,
+            presetLabel: preset.label,
+            reason,
+          });
+          continue;
+        }
+
+        const nextJob: Job = {
+          id: job.id,
+          batchId: job.batchId,
+          projectId: job.projectId,
+          presetId: job.presetId,
+          projectName: snapshot.projectName,
+          presetLabel: snapshot.presetLabel,
+          status: job.status,
+          ...(job.priority !== undefined ? { priority: job.priority } : {}),
+          ...(job.status === 'waiting' && job.error ? { error: job.error } : {}),
+          createdAt: job.createdAt,
+          projectRevision: snapshot.projectRevision,
+          presetRevision: snapshot.presetRevision,
+          settings: snapshot.settings,
+          prompt: snapshot.prompt,
+          negativePrompt: snapshot.negativePrompt,
+          ...(snapshot.basePrompt !== undefined ? { basePrompt: snapshot.basePrompt } : {}),
+          ...(snapshot.baseNegativePrompt !== undefined ? { baseNegativePrompt: snapshot.baseNegativePrompt } : {}),
+          ...(snapshot.characterPrompts !== undefined ? { characterPrompts: snapshot.characterPrompts } : {}),
+          ...(snapshot.useCoords !== undefined ? { useCoords: snapshot.useCoords } : {}),
+          references: snapshot.references,
+          ...(snapshot.inpaint !== undefined ? { inpaint: snapshot.inpaint } : {}),
+          seed: snapshot.seed,
+          stylePresetId: snapshot.stylePresetId,
+          styleName: snapshot.styleName,
+        };
+
+        if (jobCompareKey(job) !== jobCompareKey(nextJob)) {
+          this.store.put<Job>('jobs', nextJob);
+          updated++;
+          refreshedJobIds.push(job.id);
+        } else {
+          unchanged++;
+        }
+      }
+
+      return {
+        ok: true as const,
+        scope,
+        totalChecked: targets.length,
+        updated,
+        unchanged,
+        cancelled,
+        skipped,
+        paused: this.store.paused,
+        refreshedJobIds: refreshedJobIds.slice(0, 100),
+      };
     });
   }
   prioritizeJobs(options: { scope: 'job' | 'project'; jobId?: string; projectId?: string }) {
@@ -2760,9 +3295,18 @@ export class Studio {
       if (this.closed || !afterGen || afterGen.status==='cancelled') return;
       const latest = this.store.get<Project>('projects',job.projectId), latestPreset=latest?.presets.find(x=>x.id===job.presetId);
       if (!latest || !latestPreset) return;
-      const stale=latest.revision!==job.projectRevision || latestPreset.revision!==job.presetRevision || latestPreset.suppressed;
-      const genMeta = { prompt: job.prompt, negativePrompt: job.negativePrompt, seed: job.seed, settings: job.settings, accountId: account.id };
-      const guard = { projectRevision: job.projectRevision, presetRevision: job.presetRevision, jobId: job.id };
+      const effectiveProjectRev = afterGen.projectRevision;
+      const stale=latest.revision!==effectiveProjectRev || latestPreset.revision!==job.presetRevision || latestPreset.suppressed;
+      const genMeta = {
+        prompt: job.prompt,
+        negativePrompt: job.negativePrompt,
+        seed: job.seed,
+        settings: job.settings,
+        accountId: account.id,
+        ...(job.stylePresetId !== undefined ? { stylePresetId: job.stylePresetId } : {}),
+        ...(job.styleName !== undefined ? { styleName: job.styleName } : {}),
+      };
+      const guard = { projectRevision: effectiveProjectRev, presetRevision: job.presetRevision, jobId: job.id };
       const outputMode = job.inpaint?.outputMode ?? 'full';
       let primaryBuffer = result.buffer;
       if (job.inpaint && inpaintPayload && outputMode !== 'full') {
@@ -3102,6 +3646,10 @@ export class Studio {
           p.presets = (presets as Preset[] | undefined) ?? [];
           if (design) p.design = design;
           if (companions?.length) p.companionCharacters = companions;
+          if (spec.backgroundOverride) {
+            p.backgroundOverride = spec.backgroundOverride;
+            p.backgroundPromptOverride = spec.backgroundOverride === 'custom' ? (spec.backgroundPromptOverride ?? '') : '';
+          }
         } else if(presets?.length) {
           p.presets=(presets as ReturnType<typeof presetSchema.parse>[]).map(({characters:rawChars,...item})=>({...makePreset(item.key,item.label,item.prompt),...item,...(rawChars!==undefined?{characters:this.normalizePresetCharacters(rawChars)}:{})}));
         }
@@ -3336,6 +3884,8 @@ export class Studio {
       const folderJsonEntry = reader.entries.find(e => !e.directory && /(?:^|\/)folder\.json$/iu.test(e.name));
       let backupFolderName = '';
       let backupHadFolderStyle = false;
+      let backupFolderBgOverride: BackgroundMode | null = null;
+      let backupFolderBgPrompt = '';
       let backupStyleCandidate: Omit<StylePreset, 'id'> | null = null;
       if (folderJsonEntry) {
         try {
@@ -3345,6 +3895,12 @@ export class Studio {
             : null;
           if (fObj && typeof fObj.name === 'string') backupFolderName = fObj.name.trim();
           if (fObj && typeof fObj.stylePresetId === 'string' && fObj.stylePresetId.trim()) backupHadFolderStyle = true;
+          if (fObj && typeof fObj.backgroundOverride === 'string' && ['white', 'transparent', 'custom', 'ai'].includes(fObj.backgroundOverride)) {
+            backupFolderBgOverride = fObj.backgroundOverride as BackgroundMode;
+            if (backupFolderBgOverride === 'custom' && typeof fObj.backgroundPromptOverride === 'string') {
+              backupFolderBgPrompt = fObj.backgroundPromptOverride.slice(0, 20000);
+            }
+          }
           if (parsed.stylePreset) {
             backupStyleCandidate = this.sanitizeBackupStylePreset(parsed.stylePreset, options.originalFilename || path.basename(zipPath));
           }
@@ -3363,6 +3919,8 @@ export class Studio {
         prefix: string;
         originalId?: string;
         data: ReturnType<typeof projectCreateSchema.parse>;
+        backgroundOverride?: BackgroundMode | null;
+        backgroundPromptOverride?: string;
         presets: Preset[];
         stemToPresetId: Map<string, string>;
         companions?: CompanionCharacter[];
@@ -3478,10 +4036,17 @@ export class Studio {
         }
         refEntries.sort((a, b) => a.index - b.index);
 
+        const charBgOverride = typeof rawObj.backgroundOverride === 'string' && ['white', 'transparent', 'custom', 'ai'].includes(rawObj.backgroundOverride)
+          ? (rawObj.backgroundOverride as BackgroundMode)
+          : null;
+        const charBgPrompt = charBgOverride === 'custom' && typeof rawObj.backgroundPromptOverride === 'string'
+          ? rawObj.backgroundPromptOverride.slice(0, 20000)
+          : '';
         parsedChars.push({
           prefix,
           originalId: typeof rawObj.id === 'string' && rawObj.id.trim() ? rawObj.id.trim() : undefined,
           data,
+          ...(charBgOverride ? { backgroundOverride: charBgOverride, backgroundPromptOverride: charBgPrompt } : {}),
           presets,
           stemToPresetId,
           companions,
@@ -3534,6 +4099,15 @@ export class Studio {
           }
         }
 
+        if (restoredFolder && backupFolderBgOverride) {
+          restoredFolder = this.store.put<ProjectFolder>('folders', {
+            ...restoredFolder,
+            backgroundOverride: backupFolderBgOverride,
+            backgroundPromptOverride: backupFolderBgPrompt,
+            updatedAt: now(),
+          });
+        }
+
         const oldToNewId = new Map<string, string>();
         const rows = parsedChars.map(item => {
           const p = this.createProject({ ...item.data, folderId: targetFolderId, includeDefaultPresets: false });
@@ -3542,6 +4116,10 @@ export class Studio {
           if (item.design) p.design = item.design;
           if (item.companions?.length) p.companionCharacters = item.companions;
           if (restoredFolder && restoredStyleId && backupHadFolderStyle) p.stylePresetId = restoredStyleId;
+          if (item.backgroundOverride) {
+            p.backgroundOverride = item.backgroundOverride;
+            p.backgroundPromptOverride = item.backgroundPromptOverride ?? '';
+          }
           p.source = options.originalFilename || path.basename(zipPath);
           this.store.put('projects', p);
           return { p, item };

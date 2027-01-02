@@ -20,6 +20,7 @@ type Props = {
   activeJobByPresetId: Map<string, Job>;
   paused: boolean;
   inspectedId: string;
+  inspectorOpen: boolean;
   tileSize?: 'sm' | 'md' | 'lg';
   unseenAssetIds?: Set<string>;
   onMarkAssetSeen?: (assetId: string) => void;
@@ -58,10 +59,12 @@ const AssetTile = memo(function AssetTile({
   preset, slotIndex, projectName, hasCharacterTags, defaultCharCount, presetCharCount, asset, isInspected, isMultiSelected, isNewImage, isOutdated, jobStatus, paused, onTileInspect, onTileHistory, onTileZoom, onTileToggleSelect,
 }: AssetTileProps) {
   const hasMask = Boolean(preset.inpaint?.enabled);
+  const usedStyleName = asset?.generationSummary?.styleName || asset?.generation?.styleName || '';
   return <article data-preset-id={preset.id} className={`asset-tile ${isInspected ? 'selected' : ''} ${isMultiSelected ? 'multi-selected' : ''} ${!preset.enabled ? 'disabled-preset' : ''}`}>
     <button
       className={`asset-image ${asset ? 'has-image' : ''}`}
       aria-label={`${preset.label} 프리셋 편집 (더블클릭: 이전 이미지 보기)`}
+      title={usedStyleName ? `사용 화풍: ${usedStyleName} (더블클릭: 이전 이미지 보기)` : undefined}
       onClick={event => onTileInspect(event, preset)}
       onDoubleClick={event => { event.preventDefault(); event.stopPropagation(); onTileHistory(preset); }}
     >
@@ -94,9 +97,13 @@ const AssetTile = memo(function AssetTile({
   </article>;
 });
 
-export const AssetBoard = memo(function AssetBoard({ project, presets, allAssets, assetMap, activeJobByPresetId, paused, inspectedId, tileSize = 'md', unseenAssetIds, onMarkAssetSeen, syncedPresetIds, onPresetSelectionChange, onRequestGenerate, onOpenInpaint, onInspect, onEdit, onExport, onAssetSelectionChange, refresh }: Props) {
+export const AssetBoard = memo(function AssetBoard({ project, presets, allAssets, assetMap, activeJobByPresetId, paused, inspectedId, inspectorOpen, tileSize = 'md', unseenAssetIds, onMarkAssetSeen, syncedPresetIds, onPresetSelectionChange, onRequestGenerate, onOpenInpaint, onInspect, onEdit, onExport, onAssetSelectionChange, refresh }: Props) {
   const grid = useRef<HTMLDivElement>(null), selection = useRef(new Set<string>()), anchor = useRef<string | null>(null);
   const drag = useRef<Drag | null>(null), suppressClickUntil = useRef(0);
+  const inspectTimerRef = useRef<number | null>(null);
+  const inspectorOpenRef = useRef(inspectorOpen);
+  inspectorOpenRef.current = inspectorOpen;
+  useEffect(() => () => { if (inspectTimerRef.current !== null) window.clearTimeout(inspectTimerRef.current); }, []);
   const [selected, setSelected] = useState<Set<string>>(new Set()), [marquee, setMarquee] = useState<SelectionRect | null>(null), [menu, setMenu] = useState<QuickMenu | null>(null);
   const [historyPresetId, setHistoryPresetId] = useState<string | null>(null);
   const [lightboxPresetId, setLightboxPresetId] = useState<string | null>(null);
@@ -202,10 +209,29 @@ export const AssetBoard = memo(function AssetBoard({ project, presets, allAssets
     const toggle = event.ctrlKey || event.metaKey;
     updateSelection(clickSelection(displayedIdsRef.current, selection.current, preset.id, anchor.current, toggle, event.shiftKey));
     if (!event.shiftKey) anchor.current = preset.id;
-    if (!toggle && !event.shiftKey) onInspectRef.current(preset.id);
+    if (!toggle && !event.shiftKey) {
+      if (inspectTimerRef.current !== null) {
+        window.clearTimeout(inspectTimerRef.current);
+        inspectTimerRef.current = null;
+      }
+      const isDockedAlready = inspectorOpenRef.current && window.innerWidth >= 768;
+      if (isDockedAlready) {
+        onInspectRef.current(preset.id);
+      } else {
+        const targetId = preset.id;
+        inspectTimerRef.current = window.setTimeout(() => {
+          inspectTimerRef.current = null;
+          onInspectRef.current(targetId);
+        }, 210);
+      }
+    }
   }, [updateSelection]);
 
   const handleTileHistory = useCallback((preset: Preset) => {
+    if (inspectTimerRef.current !== null) {
+      window.clearTimeout(inspectTimerRef.current);
+      inspectTimerRef.current = null;
+    }
     if (preset.resultAssetId) onMarkSeenRef.current?.(preset.resultAssetId);
     setHistoryPresetId(preset.id);
   }, []);

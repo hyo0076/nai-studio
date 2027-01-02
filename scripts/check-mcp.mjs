@@ -71,7 +71,7 @@ try {
     'list_characters', 'read_character', 'create_character', 'apply_character_plan', 'patch_presets', 'clone_presets_from_character', 'preview_compiled_prompts', 'rename_presets', 'manage_references', 'delete_presets', 'set_preset_seed', 'update_style_prompts',
     'list_modules', 'read_module', 'run_studio_agent', 'add_preset_pack',
     'get_generation_settings', 'queue_generation', 'get_queue_status', 'pause_generation',
-    'resume_generation', 'export_assets', 'import_character_files', 'get_design_brief', 'lookup_prompt_tags',
+    'resume_generation', 'refresh_queue', 'export_assets', 'import_character_files', 'get_design_brief', 'lookup_prompt_tags',
     'import_preset_image',
     'list_folders', 'create_folder', 'move_characters',
   ];
@@ -196,6 +196,12 @@ try {
   assert.equal(status.jobs[0].status, 'queued');
   assert.deepEqual(store.list('jobs')[0].settings, locked);
   await success('pause_generation');
+  // Patch queued preset while paused and refresh_queue to sync the pending job in-place
+  await success('patch_presets', { projectId: project.id, patches: [{ key: 'happy', addTags: 'sparkles' }] });
+  const refreshed = await success('refresh_queue', { projectId: project.id });
+  assert.equal(refreshed.updated, 1);
+  assert.equal(refreshed.paused, true);
+  assert.ok(store.list('jobs')[0].prompt.includes('sparkles'));
   assert.equal(generationCalls, 0);
   assert.equal(subscriptionCalls, 0);
 

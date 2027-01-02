@@ -11,7 +11,7 @@ import { z, ZodError } from 'zod';
 import { BUILTIN_MODULE_VERSION, Store } from './store.js';
 import { Studio, StudioError } from './studio.js';
 import { EMOTIONS, type Job, type Asset, type Project, type StylePreset, type GuideModule, type InpaintMask } from '../shared/types.js';
-import { name, text, settingsSchema, batchSchema, exportSchema, pixelArtPreviewSchema, projectCreateSchema, agentPlanSchema, manageReferencesSchema, mcpRunAgentSchema, validateAgentTags, folderIdSchema, folderListSchema, importCharacterFilesSchema } from './validation.js';
+import { name, text, settingsSchema, batchSchema, exportSchema, pixelArtPreviewSchema, projectCreateSchema, agentPlanSchema, manageReferencesSchema, mcpRunAgentSchema, validateAgentTags, folderIdSchema, folderListSchema, importCharacterFilesSchema, refreshQueueSchema } from './validation.js';
 import { convertToPixelArt } from './pixel-art.js';
 import { mcpFolderId } from './mcp-schema.js';
 import { buildDesignBrief, DEFAULT_GUIDE_MODULES } from './design-workflow.js';
@@ -197,6 +197,7 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.post('/api/queue/resume',(_req,res)=>res.json(studio.resume()));
   app.post('/api/queue/clear',(req,res)=>{const spec=z.object({scope:z.enum(['all','active','history','project','folder']),projectId:name.optional(),folderId:folderIdSchema.optional(),activeOnly:z.boolean().optional()}).strict().parse(req.body);res.json(studio.clearJobs(spec));});
   app.post('/api/queue/prioritize',(req,res)=>{const spec=z.object({scope:z.enum(['job','project']),jobId:name.optional(),projectId:name.optional()}).strict().parse(req.body);res.json(studio.prioritizeJobs(spec));});
+  app.post('/api/queue/refresh',(req,res)=>res.json(studio.refreshQueue(req.body??{})));
   app.post('/api/queue/:id/cancel',(req,res)=>res.json(studio.cancelJob(String(req.params.id))));
   app.delete('/api/queue/:id',(req,res)=>res.json(studio.deleteJob(String(req.params.id))));
   app.post('/api/queue/:id/retry',(req,res)=>res.json(studio.retryJob(String(req.params.id))));
@@ -620,6 +621,7 @@ export async function runAutomation(studio:Studio,tool:string,args:unknown,llmAg
     case 'get_queue_status':z.object({}).strict().parse(args);return {paused:studio.store.paused,activeAccountId:studio.store.meta('activeAccountId'),jobs:studio.store.list<Job>('jobs').map(j=>({id:j.id,batchId:j.batchId,projectId:j.projectId,presetId:j.presetId,projectName:j.projectName,presetLabel:j.presetLabel,status:j.status,error:j.error,assetId:j.assetId})),accounts:studio.store.accounts().map(a=>({id:a.id,name:a.name,status:a.status,quota:a.quota}))};
     case 'pause_generation':z.object({}).strict().parse(args);return studio.pause();
     case 'resume_generation':z.object({}).strict().parse(args);return studio.resume();
+    case 'refresh_queue':return studio.refreshQueue(refreshQueueSchema.extend({folderId:mcpFolderId.optional()}).parse(args??{}));
     case 'export_assets':return studio.export(exportSchema.parse(args));
     case 'import_character_files':{
       const input=importCharacterFilesSchema.parse(args),results=[];

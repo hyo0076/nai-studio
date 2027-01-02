@@ -40,9 +40,10 @@ export const presetCharacterSlotSchema = z.object({
 
 export const emotionKey = makeEmotionKey();
 export const modelSchema = z.enum(['v4.5-full','v4.5-curated','v5-full','v5-curated']);
+export const backgroundModeSchema = z.enum(['white','transparent','custom','ai']);
 export const settingsSchema = z.object({
-  stylePrompt: makeText(), qualityPrompt: makeText(), suffixPrompt: makeText(), negativePrompt: makeText(), addQualityTags: z.boolean(), allowAiStyleEdit: z.boolean().default(false), allowAiCharacterPosition: z.boolean().default(false), preventDuplicateFolderPresetPoses: z.boolean().default(false), folderPoseGuardMode: z.enum(['off', 'moderate', 'strict']).optional(), allowMcpAgentCall: z.boolean().default(false), agentSystemPrompt: makeText().optional(), subagentProfileId: z.string().trim().max(160).nullable().optional(),
-  model: modelSchema, framing: z.enum(['full_body','cowboy_shot','upper_body']), background: z.enum(['white','transparent','custom','ai']), backgroundPrompt: makeText().optional(),
+  stylePrompt: makeText(), qualityPrompt: makeText(), suffixPrompt: makeText(), negativePrompt: makeText(), addQualityTags: z.boolean(), allowAiStyleEdit: z.boolean().default(false), allowAiCharacterPosition: z.boolean().default(false), preventDuplicateFolderPresetPoses: z.boolean().default(false), folderPoseGuardMode: z.enum(['off', 'moderate', 'strict']).optional(), allowMcpAgentCall: z.boolean().default(false), agentSystemPrompt: makeText().optional(), subagentProfileId: z.string().trim().max(160).nullable().optional(), lockQueueSettingsOnEnqueue: z.boolean().default(true),
+  model: modelSchema, framing: z.enum(['full_body','cowboy_shot','upper_body']), background: backgroundModeSchema, backgroundPrompt: makeText().optional(),
   width: makeDimension(), height: makeDimension(),
   steps: z.number().int().min(1).max(50), guidance: z.number().min(0).max(20), cfgRescale: z.number().min(0).max(1).default(0), sampler: z.enum(['k_euler','k_euler_ancestral','k_dpmpp_2m','k_dpmpp_2s_ancestral','k_dpmpp_sde','k_dpmpp_2m_sde','ddim_v3']),
   seed: makeSeed().nullable(), delayMs: z.number().int().min(1000).max(600000),
@@ -52,8 +53,16 @@ export const settingsSchema = z.object({
 }).strict();
 export const referenceSchema = z.object({ assetId: makeName(), enabled: z.boolean(), strength: z.number().min(0).max(5), fidelity: z.number().min(0).max(1), mode: z.enum(['character','style','character&style','outfit']), preferSameOutfit: z.boolean().optional() }).strict();
 export const projectCreateSchema = z.object({ name: makeName(), exportName: makeName().optional(), folderId: folderIdSchema.optional(), sheet: z.string().max(1000000).optional(), characterTags: makeText().optional(), characterNaturalLanguage: makeText().optional(), negativeTags: makeText().optional(), companionCharacters: z.array(companionCharacterSchema).max(5).optional(), includeDefaultPresets: z.boolean().optional() }).strict();
-export const projectPatchSchema = z.object({ name: makeName().optional(), exportName: makeName().optional(), stylePresetId: makeName().nullable().optional(), sheet: z.string().max(1000000).optional(), characterTags: makeText().optional(), characterNaturalLanguage: makeText().optional(), negativeTags: makeText().optional(), companionCharacters: z.array(companionCharacterSchema).max(5).optional(), references: z.array(referenceSchema).max(16).optional() }).strict();
-export const folderStyleSchema = z.object({ stylePresetId: makeName().nullable(), overwriteExisting: z.boolean().optional() }).strict();
+export const projectPatchSchema = z.object({ name: makeName().optional(), exportName: makeName().optional(), stylePresetId: makeName().nullable().optional(), backgroundOverride: backgroundModeSchema.nullable().optional(), backgroundPromptOverride: makeText().optional(), sheet: z.string().max(1000000).optional(), characterTags: makeText().optional(), characterNaturalLanguage: makeText().optional(), negativeTags: makeText().optional(), companionCharacters: z.array(companionCharacterSchema).max(5).optional(), references: z.array(referenceSchema).max(16).optional() }).strict();
+export const folderStyleSchema = z.object({
+  stylePresetId: makeName().nullable().optional(),
+  backgroundOverride: backgroundModeSchema.nullable().optional(),
+  backgroundPromptOverride: makeText().optional(),
+  overwriteExisting: z.boolean().optional(),
+}).strict().refine(
+  v => v.stylePresetId !== undefined || v.backgroundOverride !== undefined,
+  '적용할 화풍 프리셋 또는 배경 설정을 지정하세요.',
+);
 export const readModuleSchema = z.object({
   moduleId: makeName().optional(),
   moduleIds: z.array(makeName()).min(1).max(30).optional(),
@@ -326,10 +335,21 @@ export const deletePresetsSchema = z.object({
   presetKeys: z.array(z.string().trim().min(1).max(160)).min(1).max(1000).optional(),
   keepKeys: z.array(z.string().trim().min(1).max(160)).min(1).max(1000).optional(),
 }).strict();
+export const refreshQueueSchema = z.object({
+  scope: z.enum(['all', 'project', 'folder', 'job']).optional(),
+  projectId: makeName().optional(),
+  projectIds: z.array(makeName()).min(1).max(500).optional(),
+  folderId: folderIdSchema.optional(),
+  jobId: makeName().optional(),
+}).strict();
 export const manageQueueSchema = z.object({
-  action: z.enum(['queue', 'pause', 'resume']),
+  action: z.enum(['queue', 'pause', 'resume', 'refresh']),
+  scope: z.enum(['all', 'project', 'folder', 'job']).optional(),
+  projectId: makeName().optional(),
   projectIds: z.array(makeName()).max(500).optional(),
   presetIds: z.array(makeName()).max(10000).optional(),
+  folderId: folderIdSchema.optional(),
+  jobId: makeName().optional(),
   force: z.boolean().optional(),
 }).strict();
 export const clonePresetsSchema = z.object({

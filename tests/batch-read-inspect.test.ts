@@ -115,10 +115,23 @@ test('read_character and read_module support batch arrays, filtering, and strict
   const p2 = studio.createProject({ name: '루나', characterTags: 'black hair', includeDefaultPresets: true });
   await studio.saveAsset(p1.id, p1.presets[1]!.id, samplePng, 'generated', 'p1.png', true);
 
-  // Single legacy read_character remains backward compatible
+  // Single legacy read_character remains backward compatible & aligns reference fields with resolved model (V4.5 vs V5)
+  const refAsset = await studio.saveAsset(p1.id, null, samplePng, 'reference', 'ref.png', false);
+  studio.updateProject(p1.id, { references: [{ assetId: refAsset.id, enabled: true, strength: 1, fidelity: 0.85, mode: 'character' }] });
+  studio.saveSettings({ model: 'v5-full' });
+  const singleV5 = await runAutomation(studio, 'read_character', { projectId: p1.id }) as Record<string, any>;
+  assert.equal(singleV5.id, p1.id);
+  assert.equal(singleV5.presets.length, 16);
+  assert.equal(singleV5.references[0].strength, 1);
+  assert.equal('fidelity' in singleV5.references[0], false, 'V5 read_character must omit unused V4.5 fidelity field');
+  assert.equal(singleV5.references[0].preferSameOutfit, false);
+
+  studio.saveSettings({ model: 'v4.5-full' });
   const single = await runAutomation(studio, 'read_character', { projectId: p1.id }) as Record<string, any>;
   assert.equal(single.id, p1.id);
   assert.equal(single.presets.length, 16);
+  assert.equal(single.references[0].fidelity, 0.85, 'V4.5 read_character must include fidelity');
+  assert.equal('preferSameOutfit' in single.references[0], false, 'V4.5 read_character must omit V5-only preferSameOutfit');
 
   // Batch read_character with statusFilter + fields + turnCtx tracking
   const turnCtx = createAgentTurnContext(studio);
@@ -188,6 +201,7 @@ test('buildDynamicChatContextNote injects compact folder and open-folder charact
   }
   assert.ok(readOnlySubTools.some(t => t.name === 'inspect_studio'));
   assert.equal(readOnlySubTools.some(t => t.name === 'manage_queue'), false);
+  assert.equal(readOnlySubTools.some(t => t.name === 'refresh_queue'), false);
 });
 
 test('batch delete_presets (projectIds/folderId + presetKeys/keepKeys), manage_references pairs[], and clone_presets_from_character batch/pruneMissing/500-cap', async t => {

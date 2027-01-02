@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode, type ButtonHTMLAttributes } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode, type ButtonHTMLAttributes, type InputHTMLAttributes } from 'react';
 import { AlertCircle, Check, Copy, LoaderCircle, X } from 'lucide-react';
 import { errorMessage } from './api';
 
@@ -50,7 +50,79 @@ export function Field({ label, hint, children, className = '' }: { label: string
   return <label className={`field ${className}`}><span className="field-label">{label}</span>{children}{hint && <span className="field-hint">{hint}</span>}</label>;
 }
 
-export function Toggle({ checked, onChange, label, hint, disabled }: { checked: boolean; onChange: (checked: boolean) => void; label: string; hint?: string; disabled?: boolean }) {
+export function NumberInput({
+  value,
+  onChange,
+  min,
+  max,
+  step,
+  clampOnBlur = false,
+  onBlur,
+  onFocus,
+  ...props
+}: Omit<InputHTMLAttributes<HTMLInputElement>, 'type' | 'value' | 'onChange'> & {
+  value: number;
+  onChange: (value: number) => void;
+  min?: number;
+  max?: number;
+  step?: number;
+  clampOnBlur?: boolean;
+}) {
+  const [text, setText] = useState(() => (Number.isFinite(value) ? String(value) : ''));
+  const focused = useRef(false);
+
+  useEffect(() => {
+    if (!focused.current) {
+      setText(Number.isFinite(value) ? String(value) : '');
+    }
+  }, [value]);
+
+  return (
+    <input
+      {...props}
+      type="number"
+      min={min}
+      max={max}
+      step={step}
+      value={text}
+      onFocus={event => {
+        focused.current = true;
+        onFocus?.(event);
+      }}
+      onChange={event => {
+        const raw = event.target.value;
+        if (raw === '') {
+          setText('');
+          return;
+        }
+        const cleaned = raw.replace(/^(-?)0+(\d)/, '$1$2');
+        setText(cleaned);
+        const parsed = Number(cleaned);
+        if (Number.isFinite(parsed)) {
+          onChange(parsed);
+        }
+      }}
+      onBlur={event => {
+        focused.current = false;
+        const raw = event.target.value.trim();
+        if (raw === '' || !Number.isFinite(Number(raw))) {
+          setText(Number.isFinite(value) ? String(value) : '');
+        } else {
+          let next = Number(raw);
+          if (clampOnBlur) {
+            if (min !== undefined) next = Math.max(min, next);
+            if (max !== undefined) next = Math.min(max, next);
+          }
+          if (next !== value) onChange(next);
+          setText(String(next));
+        }
+        onBlur?.(event);
+      }}
+    />
+  );
+}
+
+export function Toggle({ checked, onChange, label, hint, disabled }: { checked: boolean; onChange: (checked: boolean) => void; label: ReactNode; hint?: string; disabled?: boolean }) {
   return <label className={`toggle-row ${disabled ? 'disabled' : ''}`}><span><span className="toggle-label">{label}</span>{hint && <span className="field-hint">{hint}</span>}</span><input type="checkbox" role="switch" checked={checked} disabled={disabled} onChange={event => onChange(event.target.checked)} /><span className="switch" aria-hidden="true" /></label>;
 }
 

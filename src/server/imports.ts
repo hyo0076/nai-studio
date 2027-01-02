@@ -2,7 +2,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { gunzipSync, inflateSync } from 'node:zlib';
 import tar from 'tar-stream';
-import type { StylePreset } from '../shared/types.js';
+import type { BackgroundMode, StylePreset } from '../shared/types.js';
 import { readSafeZip, validateArchiveEntryName } from './zip-safety.js';
 
 export interface ImportedPreset {
@@ -20,6 +20,7 @@ export interface ImportedProject {
   name: string; exportName?: string; sheet: string; characterTags?: string; characterNaturalLanguage?: string; negativeTags?: string;
   presets?: ImportedPreset[]; images?: ImportedImage[]; references?: unknown[];
   design?: unknown; companionCharacters?: unknown[]; originalId?: string; isNyoruBackup?: boolean;
+  backgroundOverride?: BackgroundMode | null; backgroundPromptOverride?: string;
   source?: string; raw?: unknown;
 }
 export interface ImportResult { projects: ImportedProject[]; styles: Array<Omit<StylePreset, 'id'>>; warnings: string[] }
@@ -335,6 +336,9 @@ function importNyoruCharacter(data: JsonObject, result: ImportResult, source: st
       images.push({ filename: ref.filename, buffer: ref.buffer, kind: 'reference', referenceIndex: ref.index });
     }
   }
+  const rawBgOverride = str(data.backgroundOverride);
+  const backgroundOverride = ['white', 'transparent', 'custom', 'ai'].includes(rawBgOverride) ? (rawBgOverride as BackgroundMode) : undefined;
+  const backgroundPromptOverride = backgroundOverride === 'custom' ? str(data.backgroundPromptOverride) : undefined;
   pushProject(result, {
     name,
     ...(exportName ? { exportName } : {}),
@@ -348,6 +352,8 @@ function importNyoruCharacter(data: JsonObject, result: ImportResult, source: st
     ...(object(data.design) ? { design: data.design } : {}),
     ...(Array.isArray(data.companionCharacters) ? { companionCharacters: data.companionCharacters } : {}),
     ...(str(data.id) ? { originalId: str(data.id) } : {}),
+    ...(backgroundOverride ? { backgroundOverride } : {}),
+    ...(backgroundPromptOverride ? { backgroundPromptOverride } : {}),
     isNyoruBackup: true,
     source,
     raw: data,

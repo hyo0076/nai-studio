@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDownToLine, BellOff, BookOpen, Bot, ChevronDown, ChevronRight, ExternalLink, FolderInput, FolderPlus, ImageOff, Images, Layers2, ListOrdered, LoaderCircle, Menu, MoreHorizontal, PanelRightClose, PanelRightOpen, Pause, Play, Plus, RotateCcw, Search, SlidersHorizontal, Sparkles, Trash2, Trophy, X } from 'lucide-react';
+import { AlertTriangle, ArrowDownToLine, BellOff, BookOpen, Bot, ChevronDown, ChevronRight, ExternalLink, FolderInput, FolderPlus, ImageOff, Images, Layers2, ListOrdered, LoaderCircle, Menu, MoreHorizontal, Palette, PanelRightClose, PanelRightOpen, Pause, Play, Plus, RotateCcw, Search, SlidersHorizontal, Sparkles, Trash2, Trophy, X } from 'lucide-react';
 import type { Asset, Job, Preset, Project, ProjectFolder, StudioState, UpdateCheckResult } from '../shared/types';
+import { detectStyleMismatch, type StyleMismatchReport } from '../shared/style-signature';
 import { api, errorMessage } from './api';
 import { Button, Dialog, EmptyState, ErrorNotice, Field, IconButton, useTask } from './components';
 import { ExportDialog, ImportDialog, jobLabels, NewProjectDialog, QueueDialog } from './StudioDialogs';
@@ -51,6 +52,9 @@ export function App() {
   const [pendingChangelog, setPendingChangelog] = useState<{ version: string; notes: string | null; releaseUrl?: string | null; applied?: boolean } | null>(null);
   const [modal, setModal] = useState<Modal>(null); const [editingAsset, setEditingAsset] = useState<Asset | null>(null);
   const [pendingGenerate, setPendingGenerate] = useState<{ payload: GeneratePayload; activeRefCount: number; onQueued?: (result: { queued: number; batchId: string | null }) => void } | null>(null);
+  const [pendingStyleMismatch, setPendingStyleMismatch] = useState<{ report: StyleMismatchReport; payload: GeneratePayload; onQueued?: (result: { queued: number; batchId: string | null }) => void } | null>(null);
+  const dismissedStyleMismatchesRef = useRef<Set<string>>(new Set());
+  const [dontAskStyleMismatch, setDontAskStyleMismatch] = useState(false);
   const [projectMenu, setProjectMenu] = useState<ProjectMenuPosition | null>(null);
   const [confirmDeleteProject, setConfirmDeleteProject] = useState<Project | null>(null);
   const [inpaintTargetPresetIds, setInpaintTargetPresetIds] = useState<string[] | null>(null);
@@ -304,7 +308,9 @@ export function App() {
     const map = new Map<string, Job>();
     if (!project) return map;
     for (const job of activeJobs) {
-      if (job.projectId === project.id && !map.has(job.presetId)) map.set(job.presetId, job);
+      if (job.projectId !== project.id) continue;
+      const prev = map.get(job.presetId);
+      if (!prev || (prev.status !== 'running' && job.status === 'running')) map.set(job.presetId, job);
     }
     return map;
   }, [activeJobs, project?.id]);
@@ -387,7 +393,7 @@ export function App() {
     });
   };
   const trashedCount = state?.trashedProjectCount ?? 0;
-  const requestGenerate: RequestGenerateFn = useCallback(async (payload, onQueued) => {
+  const proceedAfterStyleCheck = useCallback(async (payload: GeneratePayload, onQueued?: (result: { queued: number; batchId: string | null }) => void) => {
     const currentState = stateRef.current;
     if (!currentState) return;
     const targets = payload.projectIds ? currentState.projects.filter(p => payload.projectIds!.includes(p.id)) : currentState.projects;
@@ -408,6 +414,27 @@ export function App() {
       onQueued?.(result);
     });
   }, []);
+  const requestGenerate: RequestGenerateFn = useCallback(async (payload, onQueued) => {
+    const currentState = stateRef.current;
+    if (!currentState) return;
+    const targets = payload.projectIds ? currentState.projects.filter(p => payload.projectIds!.includes(p.id)) : currentState.projects;
+    const currentAssetMap = new Map(currentState.assets.map(a => [a.id, a]));
+    const mismatch = detectStyleMismatch({
+      targets,
+      allProjects: currentState.projects,
+      folders: currentState.folders ?? [],
+      assetMap: currentAssetMap,
+      styles: currentState.styles,
+      globalSettings: currentState.settings,
+      dismissedKeys: dismissedStyleMismatchesRef.current,
+    });
+    if (mismatch) {
+      setDontAskStyleMismatch(false);
+      setPendingStyleMismatch({ report: mismatch, payload, onQueued });
+      return;
+    }
+    await proceedAfterStyleCheck(payload, onQueued);
+  }, [proceedAfterStyleCheck]);
   const generate = (all = false) => {
     const projects = (all ? folderProjects : [project!]).filter(item => item && prepared(item).length);
     if (!projects.length) return;
@@ -421,13 +448,15 @@ export function App() {
       <div className="sidebar-intro"><span>캐릭터 작업실 <span className="count">{state.projects.length}</span></span><IconButton label="폴더 만들기" onClick={() => setFolderEditor('new')}><FolderPlus size={17} /></IconButton></div>
       <div className="sidebar-search"><Search size={15} /><input aria-label="캐릭터 검색" value={search} onChange={event => setSearch(event.target.value)} placeholder="모든 폴더에서 찾기" /></div>
       <FolderSidebar projects={state.projects} folders={state.folders ?? EMPTY_FOLDERS} paused={state.paused} assetMap={assetMap} activeJobProjectIds={activeJobProjectIds} search={search} selectedFolderId={selectedFolderId} selectedProjectId={selectedProjectId} unseenProjectIds={unseenProjectIds} projectMenuProjectId={projectMenu?.projectId ?? null} onFolder={chooseFolder} onProject={chooseProject} onManage={setFolderEditor} onProjectMenu={setProjectMenu} />
-      <Button className="add-character" onClick={() => setModal('new-project')}><Plus size={17} />캐릭터 추가</Button>
-      {trashedCount > 0 && (
-        <button type="button" className="sidebar-trash-btn" onClick={() => openRollback('trash')} title="삭제된 캐릭터를 확인하고 복구할 수 있어요">
-          <Trash2 size={14} /><span>휴지통 (복구)</span><span className="count">{trashedCount}</span>
-        </button>
-      )}
-      <div className="sidebar-bottom"><button className="account-indicator" onClick={() => setModal('accounts')}><span className={`connection-dot ${connectedAccount?.status === 'ready' ? 'ready' : ''}`} /><span><strong>{connectedAccount?.name || '계정 연결하기'}</strong><small>{connectedAccount?.quota != null ? `무료 생성량 ${connectedAccount.quota}%` : 'NovelAI API'}</small></span><ChevronRight size={14} /></button></div>
+      <div className="sidebar-footer-actions">
+        <Button className="add-character" onClick={() => setModal('new-project')}><Plus size={15} />캐릭터 추가</Button>
+        {trashedCount > 0 && (
+          <button type="button" className="sidebar-trash-btn" onClick={() => openRollback('trash')} title={`휴지통에서 삭제된 캐릭터 ${trashedCount}명 복구`}>
+            <Trash2 size={14} /><span className="count">{trashedCount}</span>
+          </button>
+        )}
+      </div>
+      <div className="sidebar-bottom"><button className="account-indicator" onClick={() => setModal('accounts')}><span className={`connection-dot ${connectedAccount?.status === 'ready' ? 'ready' : ''}`} /><span className="account-indicator-inline"><strong className="truncate">{connectedAccount?.name || '계정 연결'}</strong><small>{connectedAccount?.quota != null ? `무료 ${connectedAccount.quota}%` : 'API'}</small></span><ChevronRight size={13} /></button></div>
     </aside>
     <main className="main-workspace"><header className="topbar"><div className="topbar-left"><IconButton className="mobile-menu" label="캐릭터 목록 열기" onClick={() => setSidebarOpen(true)}><Menu size={20} /></IconButton></div><div className="topbar-actions"><button className="topbar-btn" aria-label="파일 가져오기" title="파일 가져오기" onClick={() => setModal('import')}><FolderInput size={15} /><span className="topbar-label">파일 가져오기</span></button><span className="topbar-divider" aria-hidden="true" /><button className={`topbar-btn ${unseenAssetIds.size > 0 ? 'has-alerts' : ''}`} disabled={unseenAssetIds.size === 0} aria-label={unseenAssetIds.size > 0 ? `알림 모두 끄기 (${unseenAssetIds.size}개)` : '알림 모두 끄기'} title="모든 새 이미지 알림 점을 한 번에 해제해요" onClick={markAllAssetsSeen}><BellOff size={15} /><span className="topbar-label">알림 모두 끄기</span>{unseenAssetIds.size > 0 && <span className="count">{unseenAssetIds.size}</span>}</button><button className={`topbar-btn ${activeRefCount > 0 ? 'has-refs' : ''}`} disabled={!project} aria-label="레퍼런스 관리 열기" title="레퍼런스 관리" onClick={() => setModal('references')}><Images size={15} /><span className="topbar-label">레퍼런스</span>{activeRefCount > 0 && <span className="count">{activeRefCount}</span>}</button><button className="topbar-btn agent-btn" aria-label="내장 AI 에이전트 열기" title="내장 AI 에이전트" onClick={() => setModal('agent')}><Bot size={15} /><span className="topbar-label">AI 에이전트</span></button><button className="topbar-btn" aria-label="가이드 모듈 열기" title="가이드 모듈" onClick={() => setModal('modules')}><BookOpen size={15} /><span className="topbar-label">모듈</span></button><button className="topbar-btn" aria-label="스튜디오 설정 열기" title="스튜디오 설정" onClick={() => setModal('settings')}><SlidersHorizontal size={15} /><span className="topbar-label">설정</span></button></div></header>
       <div className="workspace-scroll"><ErrorNotice message={connectionError} /><ErrorNotice message={task.error} onDismiss={() => task.setError(null)} />
@@ -609,7 +638,7 @@ export function App() {
               <IconButton className="desktop-inspector-toggle" label={inspectorOpen ? '편집 패널 닫기' : '편집 패널 열기'} onClick={() => setInspectorOpen(value => !value)}>{inspectorOpen ? <PanelRightClose size={18} /> : <PanelRightOpen size={18} />}</IconButton>
             </div>
           </div>
-          {displayedPresets.length ? <AssetBoard key={project.id} project={project} presets={displayedPresets} allAssets={state.assets} assetMap={assetMap} activeJobByPresetId={activeJobByPresetId} paused={state.paused} inspectedId={selectedPresetId} tileSize={tileSize} unseenAssetIds={unseenAssetIds} onMarkAssetSeen={markAssetSeen} syncedPresetIds={syncedPresetIds} onPresetSelectionChange={setSelectedPresetIds} onRequestGenerate={requestGenerate} onOpenInpaint={handleOpenInpaint} refresh={refresh} onInspect={handleInspectPreset} onEdit={handleEditAsset} onExport={handleExportSelectedAssets} onAssetSelectionChange={handleAssetSelectionChange} /> : <EmptyState icon={trimmedPresetSearch ? <Search size={30} /> : <Images size={30} />} title={trimmedPresetSearch ? `‘${trimmedPresetSearch}’ 검색 결과가 없어요` : filter === 'ready' ? '완성된 에셋이 아직 없어요' : filter === 'empty' ? '모든 프리셋에 이미지가 있어요' : filter === 'new' ? '확인하지 않은 새 이미지가 없어요' : '감정 프리셋을 추가하세요'} action={trimmedPresetSearch ? <div className="button-row">{filter !== 'all' && searchAllTabMatchCount > 0 && <Button variant="primary" onClick={() => setFilter('all')}>전체 탭에서 보기 ({searchAllTabMatchCount}개)</Button>}<Button onClick={() => setPresetSearch('')}>검색어 지우기</Button></div> : <Button onClick={() => filter !== 'all' ? setFilter('all') : setModal('new-preset')}>{filter !== 'all' ? '전체 보기' : '프리셋 추가'}</Button>} />}
+          {displayedPresets.length ? <AssetBoard key={project.id} project={project} presets={displayedPresets} allAssets={state.assets} assetMap={assetMap} activeJobByPresetId={activeJobByPresetId} paused={state.paused} inspectedId={selectedPresetId} inspectorOpen={inspectorOpen} tileSize={tileSize} unseenAssetIds={unseenAssetIds} onMarkAssetSeen={markAssetSeen} syncedPresetIds={syncedPresetIds} onPresetSelectionChange={setSelectedPresetIds} onRequestGenerate={requestGenerate} onOpenInpaint={handleOpenInpaint} refresh={refresh} onInspect={handleInspectPreset} onEdit={handleEditAsset} onExport={handleExportSelectedAssets} onAssetSelectionChange={handleAssetSelectionChange} /> : <EmptyState icon={trimmedPresetSearch ? <Search size={30} /> : <Images size={30} />} title={trimmedPresetSearch ? `‘${trimmedPresetSearch}’ 검색 결과가 없어요` : filter === 'ready' ? '완성된 에셋이 아직 없어요' : filter === 'empty' ? '모든 프리셋에 이미지가 있어요' : filter === 'new' ? '확인하지 않은 새 이미지가 없어요' : '감정 프리셋을 추가하세요'} action={trimmedPresetSearch ? <div className="button-row">{filter !== 'all' && searchAllTabMatchCount > 0 && <Button variant="primary" onClick={() => setFilter('all')}>전체 탭에서 보기 ({searchAllTabMatchCount}개)</Button>}<Button onClick={() => setPresetSearch('')}>검색어 지우기</Button></div> : <Button onClick={() => filter !== 'all' ? setFilter('all') : setModal('new-preset')}>{filter !== 'all' ? '전체 보기' : '프리셋 추가'}</Button>} />}
         </> : <div className="welcome folder-welcome"><div className="welcome-title"><span className="welcome-line" /><h1>{folderName}</h1><p>이 폴더에 아직 캐릭터가 없어요.<br />새 캐릭터를 만들거나 파일을 가져오세요.</p></div><div className="welcome-actions"><Button variant="primary" onClick={() => setModal('import')}><FolderInput size={17} />이 폴더로 가져오기</Button><Button onClick={() => setModal('new-project')}><Plus size={17} />캐릭터 만들기</Button></div></div>}
       </div>
       <footer className="workspace-bottom-bar">
@@ -771,7 +800,7 @@ export function App() {
           <IconButton label="알림 닫기" onClick={() => setDeletedUndoToast(null)}><X size={15} /></IconButton>
         </div>
       )}
-      {runningJob && <button className="queue-dock" onClick={() => setModal('queue')}><span className="queue-dock-icon">{state.paused ? <Pause size={17} /> : <LoaderCircle size={17} className="spin" />}</span><span className="grow"><strong>{state.paused ? '생성을 잠시 멈췄어요' : `${runningJob.projectName} · ${runningJob.presetLabel}`}</strong><small>{state.paused ? '대기열에서 이어서 생성할 수 있어요.' : `${jobLabels[runningJob.status]} · 남은 작업 ${activeJobs.length}개`}</small></span><span>대기열 보기</span><ChevronRight size={16} /></button>}
+      {runningJob && <button className="queue-dock" onClick={() => setModal('queue')}><span className="queue-dock-icon">{state.paused ? <Pause size={14} /> : <LoaderCircle size={14} className="spin" />}</span><span className="queue-dock-text grow"><strong>{state.paused ? '생성을 잠시 멈췄어요' : `${runningJob.projectName} · ${runningJob.presetLabel}`}</strong><small>{state.paused ? `일시정지 · 대기 ${activeJobs.length}개` : `${jobLabels[runningJob.status]} · 남은 ${activeJobs.length}개`}</small></span><span className="queue-dock-link hide-xs">대기열</span><ChevronRight size={14} /></button>}
     </main>
     {project && inspectorOpen && <><button className="inspector-backdrop" aria-label="편집 패널 닫기" onClick={handleCloseInspector} /><Inspector project={project} preset={preset} state={state} assetMap={assetMap} refresh={refresh} onResizeWidth={setInspectorWidth} onResetWidth={handleResetInspectorWidth} onRequestGenerate={requestGenerate} onOpenReferences={handleOpenReferences} onOpenRollback={openRollback} onOpenInpaint={handleOpenInpaint} onEdit={handleEditAsset} onPresetDeleted={handlePresetDeleted} onClose={handleCloseInspector} /></>}
     {modal === 'new-project' && <NewProjectDialog folders={state.folders ?? []} defaultFolderId={selectedFolderId ?? null} onClose={() => setModal(null)} refresh={refresh} onCreated={created => { chooseProject(created.id, created.folderId ?? null); setModal(null); }} />}
@@ -800,6 +829,74 @@ export function App() {
         }}
       />
     )}
+    {pendingStyleMismatch && (() => {
+      const { report, payload, onQueued } = pendingStyleMismatch;
+      const scopeLabel = report.scope === 'folder' ? `폴더 ‘${report.scopeName}’` : `캐릭터 ‘${report.scopeName}’`;
+      return (
+        <Dialog
+          className="style-mismatch-dialog"
+          title="기존에 만들던 화풍과 달라요"
+          subtitle={`${scopeLabel}에 이미 ${report.dominantCount}장(전체 ${report.totalGeneratedCount}장 중)이 다른 화풍으로 생성되어 있어요.`}
+          onClose={() => setPendingStyleMismatch(null)}
+          footer={<>
+            <Button disabled={task.busy} onClick={() => setPendingStyleMismatch(null)}>취소</Button>
+            {report.dominantMatchedStyleId && (
+              <Button
+                variant="primary"
+                busy={task.busy}
+                onClick={() => {
+                  const styleId = report.dominantMatchedStyleId!;
+                  const ids = report.affectedProjectIds;
+                  setPendingStyleMismatch(null);
+                  void task.run(async () => {
+                    for (const pid of ids) {
+                      await api(`/api/projects/${pid}`, 'PATCH', { stylePresetId: styleId });
+                    }
+                    await refresh();
+                    await proceedAfterStyleCheck(payload, onQueued);
+                  });
+                }}
+              >
+                <Palette size={15} />‘{report.dominantStyleName}’ 적용 후 생성
+              </Button>
+            )}
+            <Button
+              variant={report.dominantMatchedStyleId ? 'default' : 'primary'}
+              busy={task.busy}
+              onClick={() => {
+                if (dontAskStyleMismatch) dismissedStyleMismatchesRef.current.add(report.dismissKey);
+                setPendingStyleMismatch(null);
+                void proceedAfterStyleCheck(payload, onQueued);
+              }}
+            >
+              현재 화풍으로 그대로 생성
+            </Button>
+          </>}
+        >
+          <div className="stack">
+            <div className="style-mismatch-compare">
+              <div className="style-mismatch-card existing">
+                <span className="style-mismatch-label"><Palette size={13} />기존 주력 화풍 ({report.dominantCount}/{report.totalGeneratedCount}장)</span>
+                <strong>{report.dominantStyleName}</strong>
+                {report.dominantStylePrompt && <small>{report.dominantStylePrompt}</small>}
+              </div>
+              <div className="style-mismatch-card current">
+                <span className="style-mismatch-label"><AlertTriangle size={13} />지금 생성될 화풍 ({report.currentStyleSource})</span>
+                <strong>{report.currentStyleName}</strong>
+                {report.currentStylePrompt && <small>{report.currentStylePrompt}</small>}
+              </div>
+            </div>
+            {report.affectedProjectNames.length > 1 && (
+              <p className="field-hint">대상 캐릭터: {report.affectedProjectNames.slice(0, 6).join(', ')}{report.affectedProjectNames.length > 6 ? ` 외 ${report.affectedProjectNames.length - 6}명` : ''}</p>
+            )}
+            <label className="checkbox-label" style={{ minHeight: 32 }}>
+              <input type="checkbox" checked={dontAskStyleMismatch} onChange={e => setDontAskStyleMismatch(e.target.checked)} />
+              <span>이 세션에서는 이 화풍 조합으로 다시 묻지 않기</span>
+            </label>
+          </div>
+        </Dialog>
+      );
+    })()}
     {pendingGenerate && <ReferenceAnlasConfirmDialog
       activeRefCount={pendingGenerate.activeRefCount}
       busy={task.busy}
@@ -817,7 +914,7 @@ export function App() {
     {editingAsset && <ImageEditor asset={editingAsset} presetId={editingAsset.presetId || preset?.id} onClose={() => setEditingAsset(null)} onSaved={refresh} />}
     {inpaintTargetPresetIds && project && <InpaintBatchDialog project={project} presetIds={inpaintTargetPresetIds} state={state} refresh={refresh} onClose={() => setInpaintTargetPresetIds(null)} />}
     </Suspense>
-    {folderEditor && <FolderDialog folder={folderEditor === 'new' ? undefined : folderEditor} count={folderEditor === 'new' ? 0 : state.projects.filter(item => item.folderId === folderEditor.id).length} styles={state.styles} onOpenRollback={folderEditor === 'new' ? undefined : () => { setSelectedFolderId(folderEditor.id); setFolderEditor(null); openRollback('folder'); }} refresh={refresh} onClose={() => setFolderEditor(null)} onSaved={folder => { if (folderEditor === 'new') { setSelectedFolderId(folder.id); setSelectedProjectId(''); } setFolderEditor(null); }} onRemoved={id => { if (selectedFolderId === id) setSelectedFolderId(null); setFolderEditor(null); }} />}
+    {folderEditor && <FolderDialog folder={folderEditor === 'new' ? undefined : folderEditor} count={folderEditor === 'new' ? 0 : state.projects.filter(item => item.folderId === folderEditor.id).length} styles={state.styles} globalModel={state.settings.model} onOpenRollback={folderEditor === 'new' ? undefined : () => { setSelectedFolderId(folderEditor.id); setFolderEditor(null); openRollback('folder'); }} refresh={refresh} onClose={() => setFolderEditor(null)} onSaved={folder => { if (folderEditor === 'new') { setSelectedFolderId(folder.id); setSelectedProjectId(''); } setFolderEditor(null); }} onRemoved={id => { if (selectedFolderId === id) setSelectedFolderId(null); setFolderEditor(null); }} />}
     {movingProject && <MoveProjectDialog project={movingProject.project} folders={state.folders ?? []} refresh={refresh} onClose={() => setMovingProject(null)} onMoved={folderId => { if (movingProject.wasSelected) { setSelectedFolderId(folderId); setSelectedProjectId(movingProject.project.id); } setMovingProject(null); }} />}
     {confirmDeleteProject && (() => {
       const targetImages = confirmDeleteProject.presets.filter(p => Boolean(p.resultAssetId)).length;

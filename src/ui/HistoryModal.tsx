@@ -51,6 +51,11 @@ export function HistoryModal({ project, preset, assets, onClose, onEdit, refresh
             <span>{bytes(currentAsset.size)}</span>
             <span>{dateTime(currentAsset.createdAt)}</span>
           </div>
+          {(currentAsset.generationSummary?.styleName || currentAsset.generation?.styleName) && (
+            <div className="asset-style-chip" title={currentAsset.generationSummary?.stylePrompt || currentAsset.generation?.settings.stylePrompt || ''}>
+              <span>화풍: <strong>{currentAsset.generationSummary?.styleName || currentAsset.generation?.styleName}</strong></span>
+            </div>
+          )}
           <div className="button-row">
             <Button onClick={() => { onClose(); onEdit(currentAsset); }}><Paintbrush size={14} />편집</Button>
             <a className="button ghost" href={currentAsset.url} target="_blank" rel="noreferrer"><ExternalLink size={14} />원본 열기</a>
@@ -73,6 +78,11 @@ export function HistoryModal({ project, preset, assets, onClose, onEdit, refresh
               <span>{(old.generation ?? old.generationSummary) ? `Seed ${(old.generation ?? old.generationSummary)!.seed}` : old.kind}</span>
               <span>{dateTime(old.createdAt)}</span>
             </div>
+            {(old.generationSummary?.styleName || old.generation?.styleName) && (
+              <div className="asset-style-chip" title={old.generationSummary?.stylePrompt || old.generation?.settings.stylePrompt || ''}>
+                <span>화풍: <strong>{old.generationSummary?.styleName || old.generation?.styleName}</strong></span>
+              </div>
+            )}
             <div className="button-row">
               <Button variant="primary" busy={task.busy} onClick={() => void adoptAsset(old)}><Check size={14} />이 이미지로 교체</Button>
               <IconButton label="이 이미지 편집" onClick={() => { onClose(); onEdit(old); }}><Paintbrush size={15} /></IconButton>
@@ -93,7 +103,8 @@ export function LightboxModal({ project, preset, asset, onClose, onOpenHistory }
   onOpenHistory: () => void;
 }) {
   const assetSeed = (asset.generation ?? asset.generationSummary)?.seed;
-  return <Dialog className="lightbox-dialog" title={`${project.name} · ${preset.label}`} subtitle={`${preset.key} · ${asset.width} × ${asset.height}${assetSeed !== undefined ? ` · Seed ${assetSeed}` : ''}`} onClose={onClose} footer={<>
+  const assetStyle = asset.generationSummary?.styleName || asset.generation?.styleName;
+  return <Dialog className="lightbox-dialog" title={`${project.name} · ${preset.label}`} subtitle={`${preset.key} · ${asset.width} × ${asset.height}${assetSeed !== undefined ? ` · Seed ${assetSeed}` : ''}${assetStyle ? ` · 화풍: ${assetStyle}` : ''}`} onClose={onClose} footer={<>
     <Button onClick={() => { onClose(); onOpenHistory(); }}><History size={15} />이전 이미지 기록 보기</Button>
     <a className="button" href={asset.url} target="_blank" rel="noreferrer"><ExternalLink size={15} />새 탭 원본</a>
     <Button variant="primary" onClick={onClose}>닫기</Button>
