@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { BookOpen, Bot, Cable, Check, Copy, HardDrive, KeyRound, LockKeyhole, Palette, Plus, RefreshCw, ShieldCheck, SlidersHorizontal, Sparkles, Trash2 } from 'lucide-react';
 import type { Account, Settings, StorageCleanupResult, StorageCleanupTarget, StorageSummary, StudioState, UpdateCheckResult, WebpCompressJobState } from '../shared/types';
 import { api } from './api';
-import { Button, CopyButton, Dialog, EmptyState, ErrorNotice, Field, IconButton, Toggle, useTask } from './components';
+import { Button, CopyButton, Dialog, EmptyState, ErrorNotice, Field, IconButton, NumberInput, Toggle, useTask } from './components';
 import { LlmSettingsPanel } from './LlmSettingsPanel';
 import { ModulesPanel } from './ModulesPanel';
 import { isSkipReferenceAnlasConfirm, setSkipReferenceAnlasConfirm } from './ReferenceDialog';
@@ -22,21 +22,18 @@ export function SettingsDialog({ state, theme, onSelectTheme, onOpenChangelog, o
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const task = useTask(refresh);
   const change = <K extends keyof Settings>(key: K, value: Settings[K]) => { setSaved(false); setDraft(current => ({ ...current, [key]: value })); };
-  const number = (key: keyof Settings, label: string, min: number, max?: number, step = 1, hint?: string) => <Field label={label} hint={hint}><input type="number" min={min} max={max} step={step} value={draft[key] as number} onChange={event => change(key, Number(event.target.value) as never)} /></Field>;
+  const number = (key: keyof Settings, label: string, min: number, max?: number, step = 1, hint?: string) => <Field label={label} hint={hint}><NumberInput min={min} max={max} step={step} clampOnBlur value={draft[key] as number} onChange={val => change(key, val as never)} /></Field>;
   return <Dialog className="settings-dialog" title="스튜디오 설정" onClose={onClose} footer={tab === 'prompts' || tab === 'generation' ? <><span className="save-indicator">{saved && <><Check size={15} /> 저장됨</>}</span><Button onClick={onClose}>닫기</Button><Button variant="primary" busy={task.busy} onClick={() => void task.run(async () => { await api('/api/settings', 'POST', draft); setSaved(true); })}>설정 저장</Button></> : tab === 'theme' ? <Button variant="primary" onClick={onClose}>닫기</Button> : undefined}>
     <div className="settings-tabs" role="tablist" aria-label="설정 분류">{([
       ['prompts', '화풍·퀄리티', LockKeyhole], ['generation', '생성 설정', SlidersHorizontal], ['theme', '테마', Palette], ['modules', '모듈·가이드북', BookOpen], ['llm', '내장 AI API', Bot], ['accounts', 'NAI 계정', KeyRound], ['storage', '저장공간', HardDrive], ['integration', 'AI 연동', Cable],
     ] as const).map(([key, label, Icon]) => <button key={key} role="tab" aria-selected={tab === key} className={tab === key ? 'active' : ''} onClick={() => setTab(key)}><Icon size={16} />{label}</button>)}</div>
     <ErrorNotice message={task.error} onDismiss={() => task.setError(null)} />
     {tab === 'prompts' && <div className="settings-content">
-      <div className={`ai-style-permission-box ${draft.allowAiStyleEdit ? 'unlocked' : ''}`}>
-        <div className="inline-note">
-          {draft.allowAiStyleEdit ? <Sparkles size={20} /> : <ShieldCheck size={20} />}
-          <p>{draft.allowAiStyleEdit ? 'AI가 공통 화풍·퀄리티 프롬프트를 수정할 수 있도록 열려 있어요. AI 채팅창에서 원하는 그림체·작가 조합을 부탁하고 보관함에 저장해 달라고 해 보세요!' : '기본 보호 상태예요. 연결된 AI가 내 공통 화풍과 퀄리티를 임의로 바꾸지 못하도록 잠가 둡니다.'}</p>
-        </div>
+      <div className={`ai-style-permission-box compact-perm-box ${draft.allowAiStyleEdit ? 'unlocked' : ''}`}>
+        <div className="perm-box-icon">{draft.allowAiStyleEdit ? <Sparkles size={16} /> : <ShieldCheck size={16} />}</div>
         <Toggle
-          label="AI가 공통 화풍·퀄리티 수정 가능하게 허용"
-          hint="체크하고 ‘설정 저장’을 누르면 AI(MCP)가 아래 화풍·퀄리티 칸을 직접 작성·수정하고 프리셋 보관함에 저장할 수 있어요."
+          label={<span className="perm-toggle-title">AI 공통 화풍·퀄리티 수정 허용 <span className={`tag ${draft.allowAiStyleEdit ? 'accent' : ''}`}>{draft.allowAiStyleEdit ? '허용됨' : '보호 중'}</span></span>}
+          hint={draft.allowAiStyleEdit ? 'AI 채팅·MCP가 아래 화풍·퀄리티를 수정하고 보관함에 저장할 수 있어요.' : '기본 보호 상태 · AI는 화풍을 읽기 전용으로만 참고하며 임의로 수정할 수 없어요.'}
           checked={draft.allowAiStyleEdit}
           onChange={value => change('allowAiStyleEdit', value)}
         />
@@ -48,28 +45,49 @@ export function SettingsDialog({ state, theme, onSelectTheme, onOpenChangelog, o
       <Toggle label="기본 품질 태그 추가" hint="켜면 best quality, amazing quality, very aesthetic을 명시적으로 추가해요." checked={draft.addQualityTags} onChange={value => change('addQualityTags', value)} />
       <section className="form-section"><h3>화풍·생성 통합 프리셋 보관함</h3><div className="style-save-row"><Field label="현재 화풍 + 생성 설정을 함께 저장할 이름"><input value={styleName} onChange={event => setStyleName(event.target.value)} placeholder="프리셋 이름 (화풍·모델·해상도·스텝 등 함께 저장)" /></Field><Button disabled={!styleName.trim()} busy={task.busy} onClick={() => void task.run(async () => { const { stylePrompt, qualityPrompt, suffixPrompt, negativePrompt, ...generation } = draft; await api('/api/settings', 'POST', draft); await api('/api/styles', 'POST', { name: styleName.trim(), stylePrompt, qualityPrompt, suffixPrompt, negativePrompt, generation }); setStyleName(''); setSaved(true); })}><Plus size={15} />보관</Button></div>{state.styles.map(style => { const gen = style.generation; const summary = gen?.model ? `${gen.model.replace('v', 'V').replace('-', ' ')}${gen.width && gen.height ? ` · ${gen.width}×${gen.height}` : ''}${gen.steps ? ` · Steps ${gen.steps}` : ''}${gen.guidance != null ? ` · CFG ${gen.guidance}` : ''}${gen.cfgRescale ? ` · Rescale ${gen.cfgRescale}` : ''}` : (style.source || '화풍 전용 프리셋'); return <div className="compact-row" key={style.id}><span><strong>{style.name}</strong><small>{summary}</small></span><Button busy={task.busy} onClick={() => void task.run(async () => { const applied = await api<Settings>(`/api/styles/${style.id}/apply`, 'POST', {}); setDraft(applied); setSaved(true); })}>적용·저장</Button><IconButton label={`${style.name} 화풍 프리셋 삭제`} onClick={() => void task.run(() => api(`/api/styles/${style.id}`, 'DELETE'))}><Trash2 size={15} /></IconButton></div>; })}<p className="field-hint">‘보관’하면 현재 화풍 프롬프트와 생성 설정(모델·배경·추천 해상도·Steps·CFG·스케일링·Sampler 등)이 한 세트로 묶여 저장되고, ‘적용·저장’을 누르면 둘 다 즉시 반영돼요.</p></section>
     </div>}
-    {tab === 'generation' && <div className="settings-content">
-      <div className="form-grid"><Field label="생성 모델"><select value={draft.model} onChange={event => change('model', event.target.value as Settings['model'])}>{models.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></Field><Field label="배경" hint={!draft.model.startsWith('v5') && draft.background === 'transparent' ? 'V4.5에서는 투명 이외의 배경을 선택해 주세요.' : draft.background === 'ai' ? 'AI가 각 감정 프리셋의 분위기에 맞는 배경 색상·배경 태그를 개별적으로 프롬프트에 추가해요.' : draft.background === 'custom' ? '아래에 입력한 배경 태그를 모든 프리셋에 공통으로 붙여요.' : undefined}><select value={draft.background} onChange={event => change('background', event.target.value as Settings['background'])}><option value="white">하양 (흰 배경)</option><option value="transparent" disabled={!draft.model.startsWith('v5')}>투명 배경 · V5</option><option value="custom">사용자 지정 (직접 태그 입력)</option><option value="ai">AI 지정 (프리셋별 배경·색상 자동 추가)</option></select></Field></div>
-      {draft.background === 'custom' && <Field label="사용자 지정 배경 태그" hint="모든 프리셋 프롬프트에 공통으로 추가할 배경 태그를 직접 적어 주세요."><input value={draft.backgroundPrompt ?? ''} onChange={event => change('backgroundPrompt', event.target.value)} placeholder="예: simple background, gradient background, bedroom, sunlight" spellCheck={false} /></Field>}
-      <div className="form-grid">{number('width', '기본 가로 픽셀', 64, 4096, 64)}{number('height', '기본 세로 픽셀', 64, 4096, 64)}</div>
-      <p className="field-hint" style={{ marginTop: '-6px' }}>해상도를 지시하지 않았을 때 기본적으로 들어가는 크기에요.</p>
-      <Toggle
-        label="AI에게 인물 위치 조절 위임 (NAI 캐릭터 좌표)"
-        hint="켜면 AI가 각 프리셋의 구도·연출에 맞춰 NAI 인물 위치 좌표(x, y: 0.0~1.0)를 직접 지정해 생성해요. 끄면 기본 구도(좌표 미지정)로 생성해요."
-        checked={Boolean(draft.allowAiCharacterPosition)}
-        onChange={value => change('allowAiCharacterPosition', value)}
-      />
-      <Toggle
-        label="폴더 내 복장별 같은 프리셋 포즈 중복 금지 (70% 제한 · 3개마다 리셋)"
-        hint="켜면 같은 폴더의 다른 복장과 동일 프리셋 키의 프롬프트·자연어 지침이 70% 이상 일치할 때 저장을 반려하고, 3개 복장이 지나면 4번째부터 비교 기록을 리셋해 새로 시작해요. 폴더 일괄 설계는 자동으로 1명씩 순차 실행돼요."
-        checked={(draft.folderPoseGuardMode ?? (draft.preventDuplicateFolderPresetPoses ? 'moderate' : 'off')) !== 'off'}
-        onChange={enabled => {
-          setSaved(false);
-          setDraft(current => ({ ...current, folderPoseGuardMode: enabled ? 'moderate' : 'off', preventDuplicateFolderPresetPoses: enabled }));
-        }}
-      />
-      <div className="form-grid">{number('steps', 'Steps', 1, 50)}{number('guidance', 'Prompt Guidance (CFG)', 0, draft.model.startsWith('v5') ? 10 : 20, 0.1, draft.model.startsWith('v5') ? 'V5: 최대 10' : undefined)}{number('cfgRescale', 'CFG 스케일링 (Guidance Rescale)', 0, 1, 0.05, '0 ~ 1 · 색감 타는 현상 완화 (기본 0)')}</div>
-      <div className="form-grid"><Field label="Sampler" hint={draft.model.startsWith('v5') && draft.sampler === 'ddim_v3' ? 'V5에서는 DDIM 이외의 sampler를 선택해 주세요.' : undefined}><select value={draft.sampler} onChange={event => change('sampler', event.target.value)}>{['k_euler_ancestral', 'k_euler', 'k_dpmpp_2s_ancestral', 'k_dpmpp_2m', 'k_dpmpp_sde', 'k_dpmpp_2m_sde', 'ddim_v3'].map(value => <option value={value} key={value} disabled={value === 'ddim_v3' && draft.model.startsWith('v5')}>{value}</option>)}</select></Field><Field label="전체 기본 Seed" hint="프리셋별 고정 Seed가 없을 때만 사용돼요. 비워 두면 무작위예요."><input type="number" min={0} max={4294967295} value={draft.seed ?? ''} placeholder="무작위" onChange={event => change('seed', event.target.value === '' ? null : Number(event.target.value))} /></Field></div>
+    {tab === 'generation' && <div className="settings-content compact-settings">
+      <div className="form-grid">
+        <Field label="생성 모델"><select value={draft.model} onChange={event => change('model', event.target.value as Settings['model'])}>{models.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></Field>
+        <Field label="배경" hint={!draft.model.startsWith('v5') && draft.background === 'transparent' ? 'V4.5에서는 투명 이외 배경을 선택하세요.' : draft.background === 'ai' ? 'AI가 프리셋별 배경·색상 태그를 개별 추가해요.' : draft.background === 'custom' ? '아래 공통 배경 태그를 모든 프리셋에 붙여요.' : undefined}><select value={draft.background} onChange={event => change('background', event.target.value as Settings['background'])}><option value="white">하양 (흰 배경)</option><option value="transparent" disabled={!draft.model.startsWith('v5')}>투명 배경 · V5</option><option value="custom">사용자 지정 (직접 태그)</option><option value="ai">AI 지정 (프리셋별 자동)</option></select></Field>
+      </div>
+      {draft.background === 'custom' && <Field label="사용자 지정 배경 태그"><input value={draft.backgroundPrompt ?? ''} onChange={event => change('backgroundPrompt', event.target.value)} placeholder="예: simple background, gradient background, bedroom" spellCheck={false} /></Field>}
+      <div className="form-grid">
+        {number('width', '기본 가로 (px)', 64, 4096, 64)}
+        {number('height', '기본 세로 (px)', 64, 4096, 64)}
+      </div>
+      <p className="field-hint compact-hint">해상도를 따로 지정하지 않았을 때 기본으로 적용되는 크기예요.</p>
+      <div className="form-grid cols-3">
+        {number('steps', 'Steps', 1, 50)}
+        {number('guidance', 'CFG (Guidance)', 0, draft.model.startsWith('v5') ? 10 : 20, 0.1, draft.model.startsWith('v5') ? 'V5: 최대 10' : undefined)}
+        {number('cfgRescale', 'CFG 스케일링', 0, 1, 0.05, '0~1 · 색감 완화')}
+      </div>
+      <div className="form-grid">
+        <Field label="Sampler" hint={draft.model.startsWith('v5') && draft.sampler === 'ddim_v3' ? 'V5에서는 DDIM 외 샘플러를 선택하세요.' : undefined}><select value={draft.sampler} onChange={event => change('sampler', event.target.value)}>{['k_euler_ancestral', 'k_euler', 'k_dpmpp_2s_ancestral', 'k_dpmpp_2m', 'k_dpmpp_sde', 'k_dpmpp_2m_sde', 'ddim_v3'].map(value => <option value={value} key={value} disabled={value === 'ddim_v3' && draft.model.startsWith('v5')}>{value}</option>)}</select></Field>
+        <Field label="전체 기본 Seed" hint="고정 Seed 미지정 시 적용 (비우면 무작위)"><input type="number" min={0} max={4294967295} value={draft.seed ?? ''} placeholder="무작위" onChange={event => change('seed', event.target.value === '' ? null : Number(event.target.value))} /></Field>
+      </div>
+      <div className="settings-toggle-group">
+        <Toggle
+          label="대기열 예약 당시 화풍·NAI 설정 고정"
+          hint="켜면 대기열 실행 중에 화풍·배경·모델을 바꿔도 이미 예약된 작업은 원래 설정 그대로 생성하고, 다른 설정으로 같은 프리셋을 추가 예약할 수 있어요. 끄면 설정 변경 시 대기 중인 작업에 새 설정이 자동 반영돼요."
+          checked={draft.lockQueueSettingsOnEnqueue !== false}
+          onChange={value => change('lockQueueSettingsOnEnqueue', value)}
+        />
+        <Toggle
+          label="AI 인물 위치 조절 위임 (NAI 좌표)"
+          hint="켜면 AI가 프리셋별 NAI 인물 좌표(x, y)를 직접 지정해요."
+          checked={Boolean(draft.allowAiCharacterPosition)}
+          onChange={value => change('allowAiCharacterPosition', value)}
+        />
+        <Toggle
+          label="폴더 내 복장별 포즈 중복 금지 (70% · 3복장 리셋)"
+          hint="같은 폴더 다른 복장과 동일 프리셋 70%+ 중복 시 반려해요."
+          checked={(draft.folderPoseGuardMode ?? (draft.preventDuplicateFolderPresetPoses ? 'moderate' : 'off')) !== 'off'}
+          onChange={enabled => {
+            setSaved(false);
+            setDraft(current => ({ ...current, folderPoseGuardMode: enabled ? 'moderate' : 'off', preventDuplicateFolderPresetPoses: enabled }));
+          }}
+        />
+      </div>
       <section className="form-section"><h3>대량 생성 및 Anlas 허용</h3>{number('delayMs', '요청 사이 대기 시간 (ms)', 0, 120000, 100)}<Toggle label="사용 가능한 계정으로 자동 전환" checked={draft.autoSwitchAccounts} onChange={value => change('autoSwitchAccounts', value)} />{number('minQuotaPercent', '계정 전환 기준 (%)', 0, 100, 1, '남은 무료 생성량이 이 기준 이하면 다음 계정을 확인해요.')}<Toggle label="무료 범위 초과 생성 허용 (Anlas 사용)" hint="켜면 Opus 무료 범위(1,048,576px · 28 Steps)보다 큰 고해상도(예: 1024×1536)나 AI 자동 레퍼런스 생성을 허용해요." checked={draft.allowAnlas} onChange={value => change('allowAnlas', value)} /><Toggle label="레퍼런스 생성 시 Anlas 사용 확인창 띄우기" hint="끄면 ‘더 이상 묻지 않기’ 상태가 되어 레퍼런스가 켜져 있어도 바로 생성해요." checked={askRefAnlas} onChange={value => { setAskRefAnlas(value); setSkipReferenceAnlasConfirm(!value); }} /></section>
       <section className="form-section">
         <h3>내보내기 기본값</h3>
@@ -117,8 +135,55 @@ function AccountsPanel({ state, refresh }: { state: StudioState; refresh: () => 
 function AccountRow({ account, isActive, refresh }: { account: Account; isActive: boolean; refresh: () => Promise<void> }) {
   const [name, setName] = useState(account.name); const [priority, setPriority] = useState(account.priority);
   const task = useTask(refresh);
-  const statuses = { unchecked: '확인 전', ready: '사용 가능', exhausted: '할당량 소진', invalid: '토큰 확인 필요', error: '연결 오류' };
-  return <div className="account-row"><div className="account-heading"><div><strong>{account.name}</strong>{isActive && <span className="tag accent">현재 사용</span>}</div><span className={`status-dot ${account.status === 'ready' ? 'ready' : ''}`}>{statuses[account.status]}</span></div><div className="account-summary"><span>{account.tokenHint}</span><span>{account.tier === 3 ? 'Opus' : account.tier === null ? '구독 확인 전' : 'Opus 구독 필요'}</span><span>무료 잔량 {account.quota === null ? '확인 전' : `${account.quota}%`}</span><span>Anlas {account.anlas === null ? '—' : account.anlas.toLocaleString()}</span></div>{account.error && <p className="error-text">{account.error}</p>}<div className="form-grid"><Field label="이름"><input value={name} onChange={event => setName(event.target.value)} onBlur={() => { if (name !== account.name && name.trim()) void task.run(() => api(`/api/accounts/${account.id}`, 'PATCH', { name: name.trim() })); }} /></Field><Field label="사용 순서"><input type="number" value={priority} min={0} onChange={event => setPriority(Number(event.target.value))} onBlur={() => { if (priority !== account.priority) void task.run(() => api(`/api/accounts/${account.id}`, 'PATCH', { priority })); }} /></Field></div><Toggle label="자동 생성에 사용" checked={account.enabled} onChange={enabled => void task.run(() => api(`/api/accounts/${account.id}`, 'PATCH', { enabled }))} /><div className="button-row"><Button busy={task.busy} onClick={() => void task.run(() => api(`/api/accounts/${account.id}/check`, 'POST'))}><RefreshCw size={15} />연결 확인</Button><Button disabled={isActive || !account.enabled || account.tier !== 3} onClick={() => void task.run(() => api(`/api/accounts/${account.id}/activate`, 'POST'))}>현재 계정으로</Button><IconButton label={`${account.name} 계정 삭제`} onClick={() => void task.run(() => api(`/api/accounts/${account.id}`, 'DELETE'))}><Trash2 size={16} /></IconButton></div><ErrorNotice message={task.error} /></div>;
+  const statuses = { unchecked: '확인 전', ready: '사용 가능', exhausted: '소진', invalid: '토큰 확인', error: '연결 오류' };
+  return (
+    <div className="account-row compact-account-card">
+      <div className="account-compact-top">
+        <div className="account-compact-ident">
+          <input
+            aria-label="계정 이름"
+            className="account-inline-name"
+            value={name}
+            onChange={event => setName(event.target.value)}
+            onBlur={() => { if (name !== account.name && name.trim()) void task.run(() => api(`/api/accounts/${account.id}`, 'PATCH', { name: name.trim() })); }}
+          />
+          {isActive && <span className="tag accent">현재 사용</span>}
+          <span className="account-compact-meta">
+            <span>{account.tokenHint}</span>
+            <span>{account.tier === 3 ? 'Opus' : account.tier === null ? '확인 전' : '구독 필요'}</span>
+            <span>무료 {account.quota === null ? '—' : `${account.quota}%`}</span>
+            <span>Anlas {account.anlas === null ? '—' : account.anlas.toLocaleString()}</span>
+          </span>
+        </div>
+        <span className={`status-dot ${account.status === 'ready' ? 'ready' : ''}`}>{statuses[account.status]}</span>
+      </div>
+      {account.error && <p className="error-text">{account.error}</p>}
+      <div className="account-compact-bottom">
+        <label className="account-inline-order">
+          <span>순서</span>
+          <NumberInput
+            aria-label="사용 순서"
+            className="account-order-input"
+            value={priority}
+            min={0}
+            clampOnBlur
+            onChange={val => setPriority(val)}
+            onBlur={() => { if (priority !== account.priority) void task.run(() => api(`/api/accounts/${account.id}`, 'PATCH', { priority })); }}
+          />
+        </label>
+        <label className="account-inline-toggle">
+          <input type="checkbox" checked={account.enabled} onChange={e => void task.run(() => api(`/api/accounts/${account.id}`, 'PATCH', { enabled: e.target.checked }))} />
+          <span>자동 사용</span>
+        </label>
+        <div className="account-compact-actions">
+          <Button className="compact-btn" busy={task.busy} onClick={() => void task.run(() => api(`/api/accounts/${account.id}/check`, 'POST'))}><RefreshCw size={13} />연결 확인</Button>
+          <Button className="compact-btn" disabled={isActive || !account.enabled || account.tier !== 3} onClick={() => void task.run(() => api(`/api/accounts/${account.id}/activate`, 'POST'))}>현재 계정으로</Button>
+          <IconButton className="compact-icon-btn" label={`${account.name} 계정 삭제`} onClick={() => void task.run(() => api(`/api/accounts/${account.id}`, 'DELETE'))}><Trash2 size={15} /></IconButton>
+        </div>
+      </div>
+      <ErrorNotice message={task.error} />
+    </div>
+  );
 }
 
 interface IntegrationInfo { codexConfig: string; antigravityConfig: string; instructions: string; examplePrompt: string; }
@@ -360,16 +425,16 @@ function StoragePanel({ refresh }: { refresh: () => Promise<void> }) {
               </button>
             ))}
             {!webpLossless && (
-              <input
-                type="number"
+              <NumberInput
                 min={50}
                 max={100}
                 step={1}
+                clampOnBlur
                 disabled={compressing}
                 aria-label="WebP 품질 직접 입력"
                 className="llm-temp-input"
                 value={webpQuality}
-                onChange={e => setWebpQuality(Math.max(50, Math.min(100, Number(e.target.value) || 90)))}
+                onChange={val => setWebpQuality(val)}
               />
             )}
           </div>

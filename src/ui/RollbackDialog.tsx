@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { BookmarkPlus, Check, FolderSync, History, RotateCcw, Sparkles, Trash2, User } from 'lucide-react';
 import type { Preset, Project, ProjectSnapshot, SnapshotSource, StudioState, TrashedProjectSummary } from '../shared/types';
+import { BACKGROUND_MODE_LABELS } from '../shared/style-signature';
 import { api, dateTime } from './api';
 import { Button, Dialog, EmptyState, ErrorNotice, Field, Toggle, useTask } from './components';
 
@@ -133,6 +134,7 @@ export function RollbackDialog({ state, project, preset, folderId, folderName, i
                   <div className="rollback-meta">
                     <span>프리셋 {snap.project.presets.length}개</span>
                     <span>화풍: {styleNameOf(snap.project.stylePresetId)}</span>
+                    {snap.project.backgroundOverride && <span>배경: {BACKGROUND_MODE_LABELS[snap.project.backgroundOverride]}</span>}
                     <span>외형 태그: {snap.project.characterTags ? `${snap.project.characterTags.slice(0, 60)}${snap.project.characterTags.length > 60 ? '…' : ''}` : '(비어 있음)'}</span>
                   </div>
                   <details className="metadata-details">

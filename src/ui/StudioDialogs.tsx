@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Archive, ArrowUpToLine, ChevronLeft, ChevronRight, ChevronsUp, Download, FileText, FolderInput, FolderOpen, ImagePlus, Pause, Play, Plus, RotateCcw, Sparkles, Trash2, Upload, X } from 'lucide-react';
+import { Archive, ArrowUpToLine, ChevronLeft, ChevronRight, ChevronsUp, Download, FileText, FolderInput, FolderOpen, ImagePlus, LockKeyhole, Palette, Pause, Play, Plus, RefreshCw, RotateCcw, Sparkles, Trash2, Upload, X } from 'lucide-react';
 import { DEFAULT_PIXEL_ART_OPTIONS, PIXEL_ART_PRESETS, WEBP_EXPORT_PRESETS, type Asset, type ExportResult, type JobStatus, type PixelArtDitherMode, type PixelArtFormat, type PixelArtOptions, type PixelArtPaletteMode, type Project, type ProjectFolder, type StudioState } from '../shared/types';
+import { resolveProjectEffectiveSettings } from '../shared/style-signature';
 import { api, bytes, dateTime, errorMessage, uploadFormWithProgress } from './api';
 import { FolderBundleDownloadButton, FolderSelect } from './FolderDialogs';
-import { Button, Dialog, EmptyState, ErrorNotice, Field, IconButton, Toggle, useTask } from './components';
+import { Button, Dialog, EmptyState, ErrorNotice, Field, IconButton, NumberInput, Toggle, useTask } from './components';
 
 export function NewProjectDialog({ folders, defaultFolderId, onClose, onCreated, refresh }: { folders: ProjectFolder[]; defaultFolderId: string | null; onClose: () => void; onCreated: (project: Project) => void; refresh: () => Promise<void> }) {
   const [folderId, setFolderId] = useState<string | null>(defaultFolderId);
@@ -383,7 +384,7 @@ export function ExportDialog({ state, assetMap: providedAssetMap, project: initi
               <input type="range" min={1} max={100} value={quality} onChange={event => { setQuality(Number(event.target.value)); setResult(null); }} />
             </Field>
             <Field label="긴 변 최대 크기 (px)" hint="0은 원본 크기 유지">
-              <input type="number" min={0} max={8192} value={maxSide} onChange={event => { setMaxSide(Number(event.target.value)); setResult(null); }} />
+              <NumberInput min={0} max={8192} clampOnBlur value={maxSide} onChange={val => { setMaxSide(val); setResult(null); }} />
             </Field>
           </div>
         </>
@@ -553,14 +554,47 @@ export function ExportDialog({ state, assetMap: providedAssetMap, project: initi
 
 export const jobLabels: Record<JobStatus, string> = { queued: '대기', running: '생성 중', completed: '완료', failed: '실패', cancelled: '취소', uncertain: '결과 확인 필요', waiting: '계정 대기' };
 
+const queueBgLabels: Record<StudioState['settings']['background'], string> = {
+  white: '흰 배경',
+  transparent: '투명 배경',
+  custom: '지정 배경',
+  ai: 'AI 배경',
+};
+const formatQueueModel = (model: string) => model.replace(/^v/i, 'V').replace('-', ' ');
+
+interface QueueRefreshResult {
+  ok: true;
+  totalChecked: number;
+  updated: number;
+  unchanged: number;
+  cancelled: number;
+  skipped: Array<{ jobId: string; projectId: string; projectName: string; presetLabel: string; reason: string }>;
+  paused: boolean;
+}
+
 export function QueueDialog({ state, currentProjectId, currentFolderId, onClose, refresh }: { state: StudioState; currentProjectId?: string; currentFolderId?: string | null; onClose: () => void; refresh: () => Promise<void> }) {
   const [filter, setFilter] = useState<'active' | 'all' | 'errors'>('active');
   const [visibleLimit, setVisibleLimit] = useState(100);
+  const [refreshNotice, setRefreshNotice] = useState<{ message: string; skipped: QueueRefreshResult['skipped'] } | null>(null);
+  const lockQueueSettings = state.settings.lockQueueSettingsOnEnqueue !== false;
   useEffect(() => { setVisibleLimit(100); }, [filter]);
   const isActiveJob = (status: JobStatus) => status === 'queued' || status === 'running' || status === 'waiting';
-  const { activeJobs, errorJobs, allJobsOrdered, activeCountByProject, activeCountByFolder, firstQueuedId, queuedRankById } = useMemo(() => {
+  const { activeJobs, errorJobs, allJobsOrdered, activeCountByProject, activeCountByFolder, firstQueuedId, queuedRankById, outdatedJobIds, pendingCount } = useMemo(() => {
+    const projectById = new Map<string, Project>();
     const projectFolderById = new Map<string, string>();
-    for (const p of state.projects) projectFolderById.set(p.id, p.folderId ?? 'unfiled');
+    for (const p of state.projects) {
+      projectById.set(p.id, p);
+      projectFolderById.set(p.id, p.folderId ?? 'unfiled');
+    }
+    const presetMapByProject = new Map<string, Map<string, Project['presets'][number]>>();
+    const getPreset = (p: Project, presetId: string) => {
+      let map = presetMapByProject.get(p.id);
+      if (!map) {
+        map = new Map(p.presets.map(pr => [pr.id, pr]));
+        presetMapByProject.set(p.id, map);
+      }
+      return map.get(presetId);
+    };
     const activeList = state.jobs
       .filter(job => isActiveJob(job.status))
       .sort((a, b) => {
@@ -571,21 +605,47 @@ export function QueueDialog({ state, currentProjectId, currentFolderId, onClose,
     const byProject = new Map<string, number>();
     const byFolder = new Map<string, number>();
     const rankMap = new Map<string, number>();
+    const outdatedSet = new Set<string>();
     let nextId: string | null = null;
     let rank = 1;
+    let pending = 0;
     for (const job of activeList) {
       byProject.set(job.projectId, (byProject.get(job.projectId) ?? 0) + 1);
       const fKey = projectFolderById.get(job.projectId) ?? 'unfiled';
       byFolder.set(fKey, (byFolder.get(fKey) ?? 0) + 1);
       if (job.status !== 'running') {
+        pending++;
         if (!nextId && (job.status === 'queued' || job.status === 'waiting')) nextId = job.id;
         rankMap.set(job.id, rank++);
+        const proj = projectById.get(job.projectId);
+        const preset = proj ? getPreset(proj, job.presetId) : undefined;
+        if (!proj || !preset || !preset.enabled || preset.suppressed || proj.revision !== job.projectRevision || preset.revision !== job.presetRevision) {
+          outdatedSet.add(job.id);
+        } else if (!lockQueueSettings) {
+          const eff = resolveProjectEffectiveSettings(proj, state.settings, state.styles);
+          if (
+            eff.model !== job.settings.model
+            || eff.stylePrompt !== job.settings.stylePrompt
+            || eff.qualityPrompt !== job.settings.qualityPrompt
+            || eff.suffixPrompt !== job.settings.suffixPrompt
+            || eff.negativePrompt !== job.settings.negativePrompt
+            || eff.addQualityTags !== job.settings.addQualityTags
+            || eff.background !== job.settings.background
+            || (eff.background === 'custom' && (eff.backgroundPrompt ?? '') !== (job.settings.backgroundPrompt ?? ''))
+            || eff.steps !== job.settings.steps
+            || eff.guidance !== job.settings.guidance
+            || eff.cfgRescale !== job.settings.cfgRescale
+            || eff.sampler !== job.settings.sampler
+          ) {
+            outdatedSet.add(job.id);
+          }
+        }
       }
     }
     const errList = state.jobs.filter(job => job.status === 'failed' || job.status === 'uncertain').reverse();
     const allOrdered = [...activeList, ...state.jobs.filter(job => !isActiveJob(job.status)).reverse()];
-    return { activeJobs: activeList, errorJobs: errList, allJobsOrdered: allOrdered, activeCountByProject: byProject, activeCountByFolder: byFolder, firstQueuedId: nextId, queuedRankById: rankMap };
-  }, [state.jobs, state.projects]);
+    return { activeJobs: activeList, errorJobs: errList, allJobsOrdered: allOrdered, activeCountByProject: byProject, activeCountByFolder: byFolder, firstQueuedId: nextId, queuedRankById: rankMap, outdatedJobIds: outdatedSet, pendingCount: pending };
+  }, [state.jobs, state.projects, state.styles, state.settings, lockQueueSettings]);
   const activeProjects = useMemo(() => state.projects.filter(p => (activeCountByProject.get(p.id) ?? 0) > 0), [state.projects, activeCountByProject]);
   const [targetProjectId, setTargetProjectId] = useState<string>(() => {
     if (currentProjectId && (activeCountByProject.get(currentProjectId) ?? 0) > 0) return currentProjectId;
@@ -593,9 +653,23 @@ export function QueueDialog({ state, currentProjectId, currentFolderId, onClose,
   });
   const [targetFolderKey, setTargetFolderKey] = useState<string>(() => currentFolderId === null || currentFolderId === undefined ? 'unfiled' : currentFolderId);
   const task = useTask(refresh);
+  const handleRefreshQueue = (payload: Record<string, unknown>) => void task.run(async () => {
+    const res = await api<QueueRefreshResult>('/api/queue/refresh', 'POST', payload);
+    const parts: string[] = [];
+    if (res.updated > 0) parts.push(`${res.updated}개 대기 작업을 최신 프롬프트·설정으로 갱신했어요`);
+    if (res.cancelled > 0) parts.push(`삭제/비활성 ${res.cancelled}개 취소`);
+    if (res.skipped.length > 0) parts.push(`${res.skipped.length}개 건너뜀`);
+    const message = parts.length > 0
+      ? `${parts.join(' · ')}.${res.unchanged > 0 ? ` (변경 없음 ${res.unchanged}개)` : ''}`
+      : res.totalChecked > 0
+        ? `대기 작업 ${res.totalChecked}개가 이미 모두 최신 프롬프트·설정 상태예요.`
+        : '갱신할 대기 작업이 없어요.';
+    setRefreshNotice({ message, skipped: res.skipped });
+  });
   const jobs = filter === 'active' ? activeJobs : filter === 'errors' ? errorJobs : allJobsOrdered;
   const visibleJobs = jobs.slice(0, visibleLimit);
   const active = activeJobs.length;
+  const outdatedCount = outdatedJobIds.size;
   const historyCount = state.jobs.length - active;
   const activeProjectJobCount = targetProjectId ? (activeCountByProject.get(targetProjectId) ?? 0) : 0;
   const activeProjectPromotableCount = useMemo(
@@ -608,24 +682,47 @@ export function QueueDialog({ state, currentProjectId, currentFolderId, onClose,
     ...activeProjects,
     ...state.projects.filter(p => !activeCountByProject.has(p.id)),
   ], [activeProjects, state.projects, activeCountByProject]);
-  return <Dialog className="queue-dialog" title="생성 대기열" subtitle={`${active}개 작업이 대기·진행 중이에요${historyCount > 0 ? ` (완료·이전 기록 ${historyCount}개 별도)` : ''}. 완료한 결과는 각 캐릭터에 저장돼요.`} onClose={onClose} footer={<><span className="muted">{state.paused ? '일시정지 상태' : '순서대로 작업 중'}</span>{historyCount > 0 && <Button busy={task.busy} onClick={() => void task.run(() => api('/api/queue/clear', 'POST', { scope: 'history' }))}><Trash2 size={15} />완료 기록 정리 ({historyCount})</Button>}{active > 0 && <Button variant="danger" busy={task.busy} onClick={() => void task.run(() => api('/api/queue/clear', 'POST', { scope: 'active' }))}><Trash2 size={15} />대기 작업 전체 삭제 ({active})</Button>}<Button busy={task.busy} variant="primary" onClick={() => void task.run(() => api(`/api/queue/${state.paused ? 'resume' : 'pause'}`, 'POST'))}>{state.paused ? <Play size={16} /> : <Pause size={16} />}{state.paused ? '계속 생성' : '일시정지'}</Button></>}>
+  return <Dialog className="queue-dialog" title="생성 대기열" subtitle={`${active}개 작업이 대기·진행 중이에요${outdatedCount > 0 ? ` · ${outdatedCount}개 수정됨(갱신 필요)` : ''}${historyCount > 0 ? ` (완료·이전 기록 ${historyCount}개 별도)` : ''}. 완료한 결과는 각 캐릭터에 저장돼요.`} onClose={onClose} footer={<><span className="muted">{state.paused ? '일시정지 상태' : '순서대로 작업 중'}</span>{historyCount > 0 && <Button busy={task.busy} onClick={() => void task.run(() => api('/api/queue/clear', 'POST', { scope: 'history' }))}><Trash2 size={15} />완료 기록 정리 ({historyCount})</Button>}{active > 0 && <Button variant="danger" busy={task.busy} onClick={() => void task.run(() => api('/api/queue/clear', 'POST', { scope: 'active' }))}><Trash2 size={15} />대기 작업 전체 삭제 ({active})</Button>}{pendingCount > 0 && <Button busy={task.busy} className={outdatedCount > 0 ? 'queue-refresh-highlight' : ''} title="대기 중인 작업의 프롬프트·화풍·해상도·레퍼런스·인페인트 마스크를 현재 저장된 최신 내용으로 갱신해요 (순서·1순위·일시정지 유지)" onClick={() => handleRefreshQueue({ scope: 'all' })}><RefreshCw size={15} />{outdatedCount > 0 ? `대기열 갱신 (${outdatedCount})` : '대기열 갱신'}</Button>}<Button busy={task.busy} variant="primary" onClick={() => void task.run(() => api(`/api/queue/${state.paused ? 'resume' : 'pause'}`, 'POST'))}>{state.paused ? <Play size={16} /> : <Pause size={16} />}{state.paused ? '계속 생성' : '일시정지'}</Button></>}>
+    <div className={`queue-lock-bar ${lockQueueSettings ? 'locked' : 'unlocked'}`}>
+      <LockKeyhole size={14} className="queue-lock-icon" />
+      <Toggle
+        label={<span className="queue-lock-title">예약 당시 화풍·NAI 설정 고정 <span className={`tag ${lockQueueSettings ? 'accent' : ''}`}>{lockQueueSettings ? '고정 ON' : '자동 반영'}</span></span>}
+        hint={lockQueueSettings
+          ? '대기열 실행 중 화풍·배경·모델을 바꿔도 이미 예약된 작업은 원래 설정 그대로 생성해요. (다른 설정으로 같은 프리셋 추가 예약 가능)'
+          : '화풍·배경·NAI 설정을 저장하면 대기 중인 작업에도 새 설정이 자동으로 반영돼요.'}
+        checked={lockQueueSettings}
+        onChange={next => void task.run(async () => {
+          await api('/api/settings', 'POST', { lockQueueSettingsOnEnqueue: next });
+        })}
+      />
+    </div>
     <div className="filter-tabs" role="tablist" aria-label="대기열 필터">{([['active', `진행·대기 (${active})`], ['errors', `확인 필요${errorJobs.length ? ` (${errorJobs.length})` : ''}`], ['all', `전체 기록 (${state.jobs.length})`]] as const).map(([value, label]) => <button key={value} role="tab" aria-selected={filter === value} className={filter === value ? 'active' : ''} onClick={() => setFilter(value)}>{label}</button>)}</div>
     {active > 0 && <div className="queue-clear-panel">
       <div className="queue-clear-row">
         <select aria-label="대상 캐릭터 선택" value={targetProjectId} onChange={e => setTargetProjectId(e.target.value)}><option value="">캐릭터 선택</option>{orderedProjectsForSelect.map(p => <option key={p.id} value={p.id}>{p.name} (대기 {activeCountByProject.get(p.id) ?? 0}개)</option>)}</select>
+        <Button busy={task.busy} disabled={!targetProjectId || activeProjectPromotableCount === 0} title="이 캐릭터의 대기 작업을 최신 프롬프트·설정으로 갱신해요" onClick={() => handleRefreshQueue({ scope: 'project', projectId: targetProjectId })}><RefreshCw size={14} />캐릭터 갱신</Button>
         <Button busy={task.busy} disabled={!targetProjectId || activeProjectPromotableCount === 0} title="이 캐릭터의 대기 이미지를 전부 1순위로 올려요" onClick={() => void task.run(() => api('/api/queue/prioritize', 'POST', { scope: 'project', projectId: targetProjectId }))}><ChevronsUp size={14} />이 캐릭터 1순위</Button>
         <Button variant="danger" busy={task.busy} disabled={!targetProjectId || activeProjectJobCount === 0} onClick={() => void task.run(() => api('/api/queue/clear', 'POST', { scope: 'project', projectId: targetProjectId, activeOnly: true }))}><Trash2 size={14} />캐릭터 대기 삭제 ({activeProjectJobCount})</Button>
       </div>
       <div className="queue-clear-row">
         <select aria-label="삭제할 폴더 선택" value={targetFolderKey} onChange={e => setTargetFolderKey(e.target.value)}><option value="unfiled">미분류 (대기 {activeCountByFolder.get('unfiled') ?? 0}개)</option>{(state.folders ?? []).map(f => <option key={f.id} value={f.id}>{f.name} (대기 {activeCountByFolder.get(f.id) ?? 0}개)</option>)}</select>
+        <Button busy={task.busy} disabled={activeFolderJobCount === 0} title="이 폴더의 대기 작업을 최신 프롬프트·설정으로 갱신해요" onClick={() => handleRefreshQueue({ scope: 'folder', folderId: resolvedFolderId })}><RefreshCw size={14} />폴더 갱신</Button>
         <Button variant="danger" busy={task.busy} disabled={activeFolderJobCount === 0} onClick={() => void task.run(() => api('/api/queue/clear', 'POST', { scope: 'folder', folderId: resolvedFolderId, activeOnly: true }))}><Trash2 size={14} />폴더 대기 삭제 ({activeFolderJobCount})</Button>
       </div>
+    </div>}
+    {refreshNotice && <div className="queue-refresh-notice">
+      <div className="queue-refresh-notice-head">
+        <span>{refreshNotice.message}</span>
+        <button type="button" className="icon-button" aria-label="알림 닫기" onClick={() => setRefreshNotice(null)}><X size={14} /></button>
+      </div>
+      {refreshNotice.skipped.length > 0 && <ul className="queue-refresh-skipped">{refreshNotice.skipped.slice(0, 8).map(item => <li key={item.jobId}><strong>{item.projectName} / {item.presetLabel}</strong>: {item.reason}</li>)}</ul>}
     </div>}
     <ErrorNotice message={task.error} />
     {jobs.length === 0 ? <EmptyState icon={<ImagePlus size={28} />} title={filter === 'active' ? '기다리는 생성 작업이 없어요' : '해당 작업이 없어요'}>캐릭터나 프리셋의 생성 버튼으로 작업을 추가할 수 있어요.</EmptyState> : <div className="queue-list">{visibleJobs.map(job => {
       const jobRank = queuedRankById.get(job.id);
       const canPromote = job.status === 'queued' || job.status === 'waiting';
       const isNextUp = job.id === firstQueuedId;
+      const isOutdated = outdatedJobIds.has(job.id);
       return <div className="queue-row" key={job.id}>
         <div className={`job-marker ${job.status}`} />
         <div className="grow">
@@ -633,13 +730,23 @@ export function QueueDialog({ state, currentProjectId, currentFolderId, onClose,
             {job.status === 'running' && <span className="queue-rank running">실행 중</span>}
             {jobRank !== undefined && <span className={`queue-rank ${isNextUp ? 'next' : ''}`}>#{jobRank}{isNextUp ? ' 다음' : ''}</span>}
             {(job.priority ?? 0) > 0 && canPromote && <span className="queue-rank boosted">우선</span>}
+            {isOutdated && canPromote && <span className="queue-rank outdated">수정됨 · 갱신 필요</span>}
             {job.projectName}<span className="separator">/</span>{job.presetLabel}
           </strong>
           <small>{dateTime(job.createdAt)} · {jobLabels[job.status]}</small>
+          <div className="queue-job-meta-tags">
+            <span className="queue-meta-pill style" title={job.settings.stylePrompt || job.styleName || '기본 화풍'}>
+              <Palette size={10} />{job.styleName || '기본 화풍'}
+            </span>
+            <span className="queue-meta-pill">{queueBgLabels[job.settings.background] ?? job.settings.background}</span>
+            <span className="queue-meta-pill">{formatQueueModel(job.settings.model)}</span>
+            <span className="queue-meta-pill mono">{job.settings.width}×{job.settings.height}</span>
+          </div>
           {job.error && <p className="error-text">{job.error}</p>}
           {job.status === 'uncertain' && <p className="field-hint">서버에서 생성됐을 수 있어요. 다시 시도하면 추가 생성량이 사용될 수 있어요.</p>}
         </div>
         <div className="queue-row-actions">
+          {canPromote && isOutdated && <Button variant="ghost" busy={task.busy} title="이 대기 작업을 최신 프롬프트·설정으로 갱신하기" onClick={() => handleRefreshQueue({ scope: 'job', jobId: job.id })}><RefreshCw size={14} />갱신</Button>}
           {canPromote && <Button variant="ghost" busy={task.busy} disabled={isNextUp} title="이 이미지를 1순위로 올리기" onClick={() => void task.run(() => api('/api/queue/prioritize', 'POST', { scope: 'job', jobId: job.id }))}><ArrowUpToLine size={14} />1순위</Button>}
           {canPromote && <Button variant="ghost" busy={task.busy} title={`‘${job.projectName}’ 캐릭터의 대기 작업을 전부 1순위로 올리기`} onClick={() => void task.run(() => api('/api/queue/prioritize', 'POST', { scope: 'project', projectId: job.projectId }))}><ChevronsUp size={14} />캐릭터 1순위</Button>}
           {isActiveJob(job.status) && <IconButton label="작업 취소" disabled={task.busy} onClick={() => void task.run(() => api(`/api/queue/${job.id}/cancel`, 'POST'))}><X size={17} /></IconButton>}

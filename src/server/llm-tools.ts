@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { Asset, GuideModule, Job, Project, StylePreset } from '../shared/types.js';
+import type { Asset, GuideModule, Job, Project, ProjectFolder, StylePreset } from '../shared/types.js';
 import { Studio, StudioError } from './studio.js';
 import { buildDesignBrief, DESIGN_WORKFLOW } from './design-workflow.js';
 import { designSourceFingerprint, promptContextFingerprint } from './design.js';
@@ -23,6 +23,7 @@ import {
   projectCreateSchema,
   readCharacterSchema,
   readModuleSchema,
+  refreshQueueSchema,
   renamePresetsSchema,
   setPresetSeedSchema,
   updateStylePromptsSchema,
@@ -212,9 +213,20 @@ export function buildDynamicChatContextNote(studio: Studio, context: { folderId?
     if (!trimmed) return '(없음)';
     return trimmed.length > 260 ? `${trimmed.slice(0, 260)}...` : trimmed;
   };
+  const activeBgInfo = (() => {
+    if (activeProject) {
+      const resolved = studio.resolveProjectSettings(activeProject);
+      const tag = activeProject.backgroundOverride ? ' (캐릭터 강제 지정)' : '';
+      return `${resolved.background}${resolved.background === 'custom' ? ` (${resolved.backgroundPrompt ?? ''})` : ''}${tag}`;
+    }
+    if (activeFolder?.backgroundOverride) {
+      return `${activeFolder.backgroundOverride}${activeFolder.backgroundOverride === 'custom' ? ` (${activeFolder.backgroundPromptOverride ?? ''})` : ''} (폴더 강제 지정)`;
+    }
+    return `${settings.background}${settings.background === 'custom' ? ` (${settings.backgroundPrompt ?? ''})` : ''}`;
+  })();
   return `[Current Studio Context]
 - Model: ${settings.model} (${settings.model.startsWith('v5') ? 'V5: tags + separate naturalLanguage' : 'V4.5: tags-only'})
-- Background mode: ${settings.background}${settings.background === 'custom' ? ` (${settings.backgroundPrompt ?? ''})` : ''}
+- Background mode: ${activeBgInfo}
 - Recommended size: ${settings.width}x${settings.height} · Allow Anlas: ${settings.allowAnlas}
 - AI Style Edit Allowed: ${settings.allowAiStyleEdit} (${settings.allowAiStyleEdit ? 'editable via update_style_prompts only if user asks' : 'READ-ONLY — do NOT modify, and NEVER negate active style terms in character/preset negatives!'})
 - Active Style Prompts (${activeStyleInfo.label}, read-only reference): stylePrompt="${clipStyle(activeStyleInfo.stylePrompt)}" | qualityPrompt="${clipStyle(activeStyleInfo.qualityPrompt)}" | suffixPrompt="${clipStyle(activeStyleInfo.suffixPrompt)}" | globalNegative="${clipStyle(activeStyleInfo.negativePrompt)}"
@@ -277,7 +289,9 @@ export function buildAgentTools(
 ): ToolDef[] {
   const readOnly = options.readOnly === true;
   const aiBgEnabled = studio.store.settings.background === 'ai'
-    || studio.store.list<StylePreset>('styles').some(s => s.generation?.background === 'ai');
+    || studio.store.list<StylePreset>('styles').some(s => s.generation?.background === 'ai')
+    || studio.store.list<Project>('projects').some(p => p.backgroundOverride === 'ai')
+    || studio.store.list<ProjectFolder>('folders').some(f => f.backgroundOverride === 'ai');
   const tools: ToolDef[] = [
     {
       name: 'inspect_studio',
@@ -316,13 +330,18 @@ export function buildAgentTools(
     },
     {
       name: 'manage_references',
-      description: '사용자가 명시적으로 요청했을 때 캐릭터 레퍼런스(참고 이미지)를 관리. copy_from_character, add_from_preset, add_from_assets, add_from_files, update, remove 지원. projectIds/folderId 일괄 적용 외에 pairs: [{ sourceProjectId, targetProjectId, sourcePresetKey? }]로 여러 캐릭터 간 1:1 매핑 등록·복사도 1회 호출로 처리! 요청이 없으면 임의로 건드리지 말 것',
+      description: '사용자가 명시적으로 요청했을 때 캐릭터 레퍼런스(참고 이미지)를 관리. copy_from_character, add_from_preset, add_from_assets, add_from_files, update, remove 지원. projectIds/folderId 일괄 적용 외에 pairs: [{ sourceProjectId, targetProjectId, sourcePresetKey? }]로 여러 캐릭터 간 1:1 매핑 등록·복사도 1회 호출로 처리! ※ 모델별 수치: V5는 강도(strength 0~5, 기본 1)와 preferSameOutfit만 사용(fidelity 없음·무시됨), V4.5는 strength(0~1)와 fidelity(0~1) 사용 — V5에서 사용자에게 fidelity를 묻지 마세요. 요청이 없으면 임의로 건드리지 말 것',
       parameters: inlineToolSchema(manageReferencesSchema.extend({ folderId: mcpFolderId.optional() })),
     },
     {
       name: 'lookup_prompt_tags',
       description: '불확실한 NAI/Danbooru/E621 태그의 정확한 표기·뜻·별칭 조회 (로컬 오프라인 사전 ON 시 1회 최대 300개 일괄 조회 가능, 원격 폴백 시 최대 30개)',
       parameters: inlineToolSchema(tagLookupSchema),
+    },
+    {
+      name: 'refresh_queue',
+      description: '대기 중(queued/waiting)인 생성 작업들의 프롬프트·자연어·네거티브·화풍·해상도·레퍼런스·인페인트 마스크를 현재 저장된 최신 프리셋/설정으로 일괄 갱신(순서·1순위 우선순위·일시정지 상태 유지, 신규 생성 예약이나 추가 Anlas 소비 없음). 대기열을 멈춰 두고 대기 중인 프리셋을 수정한 뒤 호출하세요. scope("all"|"project"|"folder"|"job"), projectId/projectIds[], folderId, jobId 지정 가능',
+      parameters: inlineToolSchema(refreshQueueSchema.extend({ folderId: mcpFolderId.optional() })),
     },
   ];
   if (mode === 'chat') {
@@ -359,8 +378,8 @@ export function buildAgentTools(
   if (allowQueueGeneration && !readOnly) {
     tools.push({
       name: 'manage_queue',
-      description: '사용자가 자동 생성 예약을 허용한 경우 대기열 제어: action="queue"(빈 프리셋 생성 예약, projectIds/presetIds/force), "pause"(일시정지), "resume"(재개)',
-      parameters: inlineToolSchema(manageQueueSchema),
+      description: '사용자가 자동 생성 예약을 허용한 경우 대기열 제어: action="queue"(빈 프리셋 생성 예약, projectIds/presetIds/force), "pause"(일시정지), "resume"(재개), "refresh"(대기 작업 최신 프롬프트·설정으로 갱신)',
+      parameters: inlineToolSchema(manageQueueSchema.extend({ folderId: mcpFolderId.optional() })),
     });
   }
   if (readOnly) {
@@ -704,12 +723,18 @@ export async function executeAgentTool(
         return { ok: true, body: { paused: studio.store.paused, jobs: studio.store.list<Job>('jobs').slice(-30).map(j => ({ id: j.id, projectName: j.projectName, presetLabel: j.presetLabel, status: j.status, error: j.error })) } };
       case 'update_style_prompts':
         return { ok: true, body: studio.updateStylePromptsByAgent(args) };
+      case 'refresh_queue':
+        return { ok: true, body: studio.refreshQueue(refreshQueueSchema.extend({ folderId: mcpFolderId.optional() }).parse(args ?? {})) };
       case 'manage_queue': {
         if (!allowQueueGeneration) throw new StudioError('사용자가 자동 생성 제어를 허용하지 않았습니다.', 403);
-        const parsed = manageQueueSchema.parse(args);
+        const parsed = manageQueueSchema.extend({ folderId: mcpFolderId.optional() }).parse(args);
         if (parsed.action === 'pause') return { ok: true, body: studio.pause() };
         if (parsed.action === 'resume') return { ok: true, body: studio.resume() };
-        const { action: _action, ...batchArgs } = parsed;
+        if (parsed.action === 'refresh') {
+          const { action: _action, presetIds: _presetIds, force: _force, ...refreshArgs } = parsed;
+          return { ok: true, body: studio.refreshQueue(refreshArgs) };
+        }
+        const { action: _action, scope: _scope, projectId: _projectId, folderId: _folderId, jobId: _jobId, ...batchArgs } = parsed;
         return { ok: true, body: studio.enqueueAgent(batchSchema.parse(batchArgs)) };
       }
       case 'queue_generation':

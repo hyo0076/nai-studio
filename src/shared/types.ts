@@ -24,7 +24,7 @@ export interface PresetCharacterSlot {
   position?: CharacterPosition | null;
 }
 export interface Settings {
-  stylePrompt: string; qualityPrompt: string; suffixPrompt: string; negativePrompt: string; addQualityTags: boolean; allowAiStyleEdit: boolean; allowAiCharacterPosition?: boolean; preventDuplicateFolderPresetPoses?: boolean; folderPoseGuardMode?: FolderPoseGuardMode; allowMcpAgentCall?: boolean; agentSystemPrompt?: string; subagentProfileId?: string | null;
+  stylePrompt: string; qualityPrompt: string; suffixPrompt: string; negativePrompt: string; addQualityTags: boolean; allowAiStyleEdit: boolean; allowAiCharacterPosition?: boolean; preventDuplicateFolderPresetPoses?: boolean; folderPoseGuardMode?: FolderPoseGuardMode; allowMcpAgentCall?: boolean; agentSystemPrompt?: string; subagentProfileId?: string | null; lockQueueSettingsOnEnqueue?: boolean;
   model: Model; framing: Framing; background: BackgroundMode; backgroundPrompt?: string; width: number; height: number;
   steps: number; guidance: number; cfgRescale: number; sampler: string; seed: number | null;
   delayMs: number; autoSwitchAccounts: boolean; minQuotaPercent: number; allowAnlas: boolean;
@@ -90,11 +90,12 @@ export interface Preset {
 export interface Project {
   id: string; name: string; exportName: string; sheet: string; characterTags: string; negativeTags: string; characterNaturalLanguage?: string;
   folderId?: string | null; stylePresetId?: string | null;
+  backgroundOverride?: BackgroundMode | null; backgroundPromptOverride?: string;
   companionCharacters?: CompanionCharacter[];
   presets: Preset[]; references: Reference[]; revision: number; createdAt: string; updatedAt: string;
   source?: string; importWarnings?: string[]; design?: CharacterDesign;
 }
-export interface ProjectFolder { id: string; name: string; stylePresetId?: string | null; createdAt: string; updatedAt: string }
+export interface ProjectFolder { id: string; name: string; stylePresetId?: string | null; backgroundOverride?: BackgroundMode | null; backgroundPromptOverride?: string; createdAt: string; updatedAt: string }
 export type SnapshotSource = 'ai-plan' | 'manual' | 'folder-style' | 'checkpoint' | 'pre-rollback';
 export interface ProjectSnapshot {
   id: string;
@@ -258,8 +259,8 @@ export interface Asset {
   width: number; height: number; size: number; createdAt: string;
   kind: 'generated' | 'imported' | 'edited' | 'reference'; url: string; stale?: boolean;
   edit?: { sourceAssetId: string; contextToken: string; summary: string; provider: 'codex-built-in' };
-  generation?: { prompt: string; negativePrompt: string; seed: number; settings: Settings; accountId?: string };
-  generationSummary?: { seed: number; model: Model; accountId?: string };
+  generation?: { prompt: string; negativePrompt: string; seed: number; settings: Settings; accountId?: string; stylePresetId?: string | null; styleName?: string | null };
+  generationSummary?: { seed: number; model: Model; accountId?: string; styleKey?: string; styleName?: string; stylePrompt?: string; stylePresetId?: string | null };
   designOutdated?: boolean;
 }
 export type JobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'uncertain' | 'waiting';
@@ -269,6 +270,7 @@ export interface Job {
   projectRevision: number; presetRevision: number; settings: Settings; prompt: string; negativePrompt: string;
   basePrompt?: string; baseNegativePrompt?: string; characterPrompts?: CharacterPromptEntry[]; useCoords?: boolean;
   references: Reference[]; inpaint?: JobInpaintConfig; seed: number; accountId?: string; assetId?: string;
+  stylePresetId?: string | null; styleName?: string | null;
 }
 export interface Account {
   id: string; name: string; tokenHint: string; enabled: boolean; priority: number; active: boolean | null;
@@ -402,7 +404,7 @@ export const PIXEL_ART_PRESETS: ReadonlyArray<{
   },
 ];
 export const DEFAULT_SETTINGS: Settings = {
-  stylePrompt: '', qualityPrompt: '', suffixPrompt: '', negativePrompt: '', addQualityTags: false, allowAiStyleEdit: false, allowAiCharacterPosition: false, preventDuplicateFolderPresetPoses: false, folderPoseGuardMode: 'off', allowMcpAgentCall: false, subagentProfileId: null,
+  stylePrompt: '', qualityPrompt: '', suffixPrompt: '', negativePrompt: '', addQualityTags: false, allowAiStyleEdit: false, allowAiCharacterPosition: false, preventDuplicateFolderPresetPoses: false, folderPoseGuardMode: 'off', allowMcpAgentCall: false, subagentProfileId: null, lockQueueSettingsOnEnqueue: true,
   model: 'v4.5-full', framing: 'upper_body', background: 'white', backgroundPrompt: '', width: 832, height: 1216,
   steps: 28, guidance: 5, cfgRescale: 0, sampler: 'k_euler_ancestral', seed: null,
   delayMs: 2000, autoSwitchAccounts: true, minQuotaPercent: 1, allowAnlas: false,

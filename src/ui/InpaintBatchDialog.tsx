@@ -1,6 +1,7 @@
 import { useMemo, useRef, useState } from 'react';
 import { Check, Layers, Paintbrush, Search, Trash2, Upload, X } from 'lucide-react';
 import type { Asset, InpaintMask, InpaintOutputMode, InpaintSourceMode, Project, StudioState } from '../shared/types';
+import { resolveProjectEffectiveSettings } from '../shared/style-signature';
 import { api } from './api';
 import { Button, Dialog, EmptyState, ErrorNotice, Field, Toggle, useTask } from './components';
 import { InpaintMaskEditor } from './InpaintMaskEditor';
@@ -55,8 +56,9 @@ export function InpaintBatchDialog({
 
   const activeMaskCount = targetPresets.filter(p => p.inpaint?.enabled).length;
   const presetsWithOwnImage = targetPresets.filter(p => Boolean(p.resultAssetId)).length;
-  const effectiveModel = (project.stylePresetId ? state.styles.find(s => s.id === project.stylePresetId)?.generation?.model : undefined) ?? state.settings.model;
-  const effectiveBg = (project.stylePresetId ? state.styles.find(s => s.id === project.stylePresetId)?.generation?.background : undefined) ?? state.settings.background;
+  const effectiveSettings = resolveProjectEffectiveSettings(project, state.settings, state.styles);
+  const effectiveModel = effectiveSettings.model;
+  const effectiveBg = effectiveSettings.background;
 
   const uploadBaseImage = (file: File) => {
     void task.run(async () => {

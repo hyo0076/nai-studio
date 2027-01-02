@@ -7,6 +7,7 @@ import path from 'node:path';
 import { DEFAULT_SETTINGS, type Settings, type Account, type Project, type Preset, type ProjectFolder, type ProjectSnapshot, type LlmProfile, type LlmProviderKind, type VertexAuthMode, type LlmServiceTier, type LlmReasoningEffort, type GeminiSafetyThreshold, type LlmRunState, type RisuPromptPreset, type RisuPromptPresetSummary, type Asset, type Job, type StylePreset, type GuideModule, type InpaintMask, type StudioState, type StorageBucketInfo, type TrashedProject } from '../shared/types.js';
 import { DEFAULT_GUIDE_MODULES } from './design-workflow.js';
 import { BUILTIN_RISU_PRESET_ID, loadBuiltinRisuPreset } from './risup.js';
+import { buildStyleLookup, resolveStyleSummary } from '../shared/style-signature.js';
 
 export const BUILTIN_MODULE_VERSION = 7;
 
@@ -273,6 +274,8 @@ export class Store {
   state(): StudioState { return { settings: this.settings, projects: this.list<Project>('projects'), folders: this.list<ProjectFolder>('folders'), assets: this.list<Asset>('assets'), jobs: this.list<Job>('jobs'), accounts: this.accounts(), styles: this.list<StylePreset>('styles').map(({ raw: _, ...s }) => s), modules: this.list<GuideModule>('modules'), masks: this.list<InpaintMask>('masks'), paused: this.paused, activeAccountId: this.meta<string>('activeAccountId') ?? null, seenAssetIds: this.seenAssetIds(), trashedProjectCount: this.trashedProjectCount() }; }
   private buildSlimHttpState(): StudioState {
     const projects = this.list<Project>('projects');
+    const styles = this.list<StylePreset>('styles').map(({ raw: _, ...s }) => s);
+    const styleLookup = buildStyleLookup(styles);
     const selectedByAssetId = new Map<string, { project: Project; preset: Preset }>();
     for (const project of projects) {
       for (const preset of project.presets) {
@@ -294,25 +297,38 @@ export class Store {
           || (generation.settings.model.startsWith('v5') && [detached ? '' : project.characterNaturalLanguage, preset.naturalLanguage].some(value => Boolean(value?.trim()) && !generation.prompt.includes(value!))),
         );
       }
+      const styleInfo = resolveStyleSummary(generation.settings, styles, {
+        preferredStyleId: generation.stylePresetId,
+        preferredStyleName: generation.styleName,
+        lookup: styleLookup,
+      });
       return {
         ...rest,
         generationSummary: {
           seed: generation.seed,
           model: generation.settings.model,
           ...(generation.accountId ? { accountId: generation.accountId } : {}),
+          styleKey: styleInfo.styleKey,
+          styleName: styleInfo.styleName,
+          ...(styleInfo.stylePrompt ? { stylePrompt: styleInfo.stylePrompt } : {}),
+          ...(styleInfo.matchedStyleId ? { stylePresetId: styleInfo.matchedStyleId } : {}),
         },
         ...(designOutdated ? { designOutdated: true } : {}),
       };
     });
-    const jobs: Job[] = this.list<Job>('jobs').map(job => ({
-      ...job,
-      prompt: '',
-      negativePrompt: '',
-      basePrompt: undefined,
-      baseNegativePrompt: undefined,
-      characterPrompts: undefined,
-      references: [],
-    }));
+    const jobs: Job[] = this.list<Job>('jobs').map(job => {
+      const styleName = job.styleName ?? resolveStyleSummary(job.settings, styles, { preferredStyleId: job.stylePresetId, lookup: styleLookup }).styleName;
+      return {
+        ...job,
+        styleName,
+        prompt: '',
+        negativePrompt: '',
+        basePrompt: undefined,
+        baseNegativePrompt: undefined,
+        characterPrompts: undefined,
+        references: [],
+      };
+    });
     return {
       settings: this.settings,
       projects,
@@ -320,7 +336,7 @@ export class Store {
       assets,
       jobs,
       accounts: this.accounts(),
-      styles: this.list<StylePreset>('styles').map(({ raw: _, ...s }) => s),
+      styles,
       modules: this.list<GuideModule>('modules'),
       masks: this.list<InpaintMask>('masks'),
       paused: this.paused,

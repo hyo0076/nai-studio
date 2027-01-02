@@ -454,58 +454,60 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
       </EmptyState>
     )}
 
-    {profiles.length > 0 && <div className="accounts-list">
+    {profiles.length > 0 && <div className="accounts-list compact-profile-list">
       {profiles.map(profile => {
         const result = testResults[profile.id];
-        return <div className="account-row" key={profile.id}>
+        return <div className="account-row compact-profile-card" key={profile.id}>
           <div className="account-heading">
             <div>
               <strong>{profile.name}</strong>
-              {profile.isDefault && <span className="tag accent">기본 사용</span>}
-              {state.settings.subagentProfileId === profile.id && <span className="tag accent">보조 모델</span>}
+              {profile.isDefault && <span className="tag accent">기본</span>}
+              {state.settings.subagentProfileId === profile.id && <span className="tag accent">보조</span>}
               <span className="tag">{PROVIDER_LABELS[profile.provider]}</span>
             </div>
             <span className="llm-model-badge">{profile.model}</span>
           </div>
-          <div className="account-summary">
-            <span>{profile.provider === 'github-copilot' ? '인증' : '키'}: {profile.keyHint}</span>
-            {profile.provider === 'vertex' && (
-              <>
-                <span className="tag">{profile.vertexAuthMode === 'service-account' ? 'JSON 인증' : 'API 키'}</span>
-                {profile.vertexLocation && <span>리전: {profile.vertexLocation}</span>}
-                {profile.vertexProjectId && <span>프로젝트: {profile.vertexProjectId}</span>}
-              </>
-            )}
-            {profile.serviceTier === 'flex' && <span className="tag accent">Flex</span>}
-            <span>스트리밍: {profile.streaming === false ? 'OFF' : 'ON'}</span>
-            {profile.reasoningEffort && profile.reasoningEffort !== 'default' && <span>추론: {profile.reasoningEffort}</span>}
-            {profile.provider !== 'github-copilot' && profile.temperature != null && <span>온도: {profile.temperature}</span>}
-            {profile.baseUrl && <span title={profile.baseUrl}>{profile.baseUrl}</span>}
-          </div>
-          {result && <p className={result.ok ? 'llm-test-ok' : 'error-text'}>{result.text}</p>}
-          <div className="button-row">
-            <Button busy={testingId === profile.id} onClick={() => void testProfile(profile.id)}>
-              <PlugZap size={15} />연결 테스트
-            </Button>
-            {!profile.isDefault && (
-              <Button disabled={task.busy} onClick={() => void task.run(async () => {
-                await api(`/api/llm/profiles/${profile.id}`, 'PATCH', { isDefault: true });
+          <div className="profile-card-foot">
+            <div className="account-summary compact-meta">
+              <span>{profile.provider === 'github-copilot' ? '인증' : '키'}: {profile.keyHint}</span>
+              {profile.provider === 'vertex' && (
+                <>
+                  <span className="tag">{profile.vertexAuthMode === 'service-account' ? 'JSON' : 'API 키'}</span>
+                  {profile.vertexLocation && <span>{profile.vertexLocation}</span>}
+                  {profile.vertexProjectId && <span>{profile.vertexProjectId}</span>}
+                </>
+              )}
+              {profile.serviceTier === 'flex' && <span className="tag accent">Flex</span>}
+              <span>스트림 {profile.streaming === false ? 'OFF' : 'ON'}</span>
+              {profile.reasoningEffort && profile.reasoningEffort !== 'default' && <span>추론 {profile.reasoningEffort}</span>}
+              {profile.provider !== 'github-copilot' && profile.temperature != null && <span>온도 {profile.temperature}</span>}
+              {profile.baseUrl && <span className="truncate" title={profile.baseUrl}>{profile.baseUrl}</span>}
+            </div>
+            <div className="profile-card-actions">
+              <Button className="compact-btn" busy={testingId === profile.id} onClick={() => void testProfile(profile.id)}>
+                <PlugZap size={13} />테스트
+              </Button>
+              {!profile.isDefault && (
+                <Button className="compact-btn" disabled={task.busy} onClick={() => void task.run(async () => {
+                  await api(`/api/llm/profiles/${profile.id}`, 'PATCH', { isDefault: true });
+                  await loadProfiles();
+                })}>
+                  <Star size={13} />기본
+                </Button>
+              )}
+              <Button className="compact-btn" disabled={task.busy} onClick={() => startEdit(profile)}>
+                <Pencil size={13} />수정
+              </Button>
+              <IconButton className="compact-icon-btn" label={`${profile.name} API 프로필 삭제`} onClick={() => void task.run(async () => {
+                await api(`/api/llm/profiles/${profile.id}`, 'DELETE');
+                if (editingId === profile.id) resetForm();
                 await loadProfiles();
               })}>
-                <Star size={15} />기본으로
-              </Button>
-            )}
-            <Button disabled={task.busy} onClick={() => startEdit(profile)}>
-              <Pencil size={15} />수정
-            </Button>
-            <IconButton label={`${profile.name} API 프로필 삭제`} onClick={() => void task.run(async () => {
-              await api(`/api/llm/profiles/${profile.id}`, 'DELETE');
-              if (editingId === profile.id) resetForm();
-              await loadProfiles();
-            })}>
-              <Trash2 size={16} />
-            </IconButton>
+                <Trash2 size={14} />
+              </IconButton>
+            </div>
           </div>
+          {result && <p className={result.ok ? 'llm-test-ok' : 'error-text'}>{result.text}</p>}
         </div>;
       })}
     </div>}
@@ -739,11 +741,11 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
         </Field>
       ) : (
         <div className="form-grid">
-          <Field label="API Base URL" hint={provider === 'vertex' ? '기본값 https://aiplatform.googleapis.com/v1 (커스텀 프록시 주소도 가능)' : '예: https://api.openai.com/v1'}>
+          <Field label="API Base URL">
             <input value={baseUrl} onChange={event => setBaseUrl(event.target.value)} placeholder={provider === 'vertex' ? 'https://aiplatform.googleapis.com/v1' : 'https://api.openai.com/v1'} required={provider !== 'vertex'} spellCheck={false} />
           </Field>
-          <Field label="모델 ID" hint="예: gpt-4.1, gemini-2.5-pro, gemini-2.5-flash, claude-sonnet-4-20250514">
-            <input value={model} onChange={event => setModel(event.target.value)} placeholder="사용할 모델 이름" required spellCheck={false} />
+          <Field label="모델 ID">
+            <input value={model} onChange={event => setModel(event.target.value)} placeholder="예: gpt-4.1, gemini-2.5-pro, claude-sonnet-4" required spellCheck={false} />
           </Field>
         </div>
       )}
@@ -823,26 +825,27 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
         </Field>
       )}
 
-      <div className="field">
-        <span className="field-label">처리 모드 (Flex / 기본)</span>
-        <div className="llm-preset-chips" role="group" aria-label="처리 모드">
-          {SERVICE_TIER_OPTIONS.map(([val, lbl]) => (
-            <button type="button" key={val} className={`llm-preset-chip ${serviceTier === val ? 'active' : ''}`} onClick={() => setServiceTier(val)}>
-              {lbl}
-            </button>
-          ))}
+      <div className="form-grid compact-tuning-grid">
+        <div className="field">
+          <span className="field-label">처리 모드 <small className="muted">(Flex: ~50% 할인·저속)</small></span>
+          <div className="llm-preset-chips" role="group" aria-label="처리 모드">
+            {SERVICE_TIER_OPTIONS.map(([val, lbl]) => (
+              <button type="button" key={val} className={`llm-preset-chip ${serviceTier === val ? 'active' : ''}`} onClick={() => setServiceTier(val)}>
+                {lbl}
+              </button>
+            ))}
+          </div>
         </div>
-        <span className="field-hint">OpenAI 지원 모델에서 Flex를 켜면 속도는 느려지는 대신 요금이 약 50% 할인돼요.</span>
-      </div>
 
-      <div className="field">
-        <span className="field-label">추론 설정 (Reasoning Effort)</span>
-        <div className="llm-preset-chips" role="group" aria-label="추론 강도">
-          {REASONING_EFFORT_OPTIONS.map(([val, lbl]) => (
-            <button type="button" key={val} className={`llm-preset-chip ${reasoningEffort === val ? 'active' : ''}`} onClick={() => setReasoningEffort(val)}>
-              {lbl}
-            </button>
-          ))}
+        <div className="field">
+          <span className="field-label">추론 설정 (Reasoning)</span>
+          <div className="llm-preset-chips" role="group" aria-label="추론 강도">
+            {REASONING_EFFORT_OPTIONS.map(([val, lbl]) => (
+              <button type="button" key={val} className={`llm-preset-chip ${reasoningEffort === val ? 'active' : ''}`} onClick={() => setReasoningEffort(val)}>
+                {lbl}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -870,8 +873,8 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
             </div>
           </div>
 
-          <details className="risu-group">
-            <summary>고급 API 공식 파라미터 (Top-P · 최대 출력 토큰 · 패널티 · Gemini Safety 설정)</summary>
+          <details className="risu-group compact-details">
+            <summary>고급 API 파라미터 (Top-P · 최대 토큰 · 패널티 · Gemini Safety)</summary>
             <div className="risu-controls-grid">
               <Field label="Top-P (0 ~ 1)" hint="비워 두면 모델 기본값 사용">
                 <input type="number" min={0} max={1} step={0.05} placeholder="모델 기본" value={topP ?? ''} onChange={e => setTopP(e.target.value === '' ? null : Number(e.target.value))} />
@@ -901,14 +904,15 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
         </>
       )}
 
-      <Toggle
-        label="스트리밍 응답 사용 (긴 추론·타임아웃 방지)"
-        hint="켜면 OpenRouter·OpenAI·Gemini·Vertex·Claude에서 SSE 스트리밍으로 응답을 받아 긴 추론이나 대량 프리셋 설계 중 5분 타임아웃을 방지해요. 스트리밍을 지원하지 않는 특수 프록시를 쓸 때만 끄세요."
-        checked={streaming}
-        onChange={setStreaming}
-      />
-
-      <Toggle label="기본 AI API 프로필로 사용" checked={isDefault} onChange={setIsDefault} />
+      <div className="form-grid compact-toggle-grid">
+        <Toggle
+          label="스트리밍 응답 (SSE)"
+          hint="긴 추론·대량 설계 타임아웃 방지"
+          checked={streaming}
+          onChange={setStreaming}
+        />
+        <Toggle label="기본 AI API 프로필로 사용" checked={isDefault} onChange={setIsDefault} />
+      </div>
 
       <div className="button-row">
         <Button type="submit" variant="primary" busy={task.busy}>

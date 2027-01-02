@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, Check, ImagePlus, Images, Save, Trash2, Upload, X } from 'lucide-react';
 import type { Asset, Model, Project, Reference, StudioState } from '../shared/types';
 import { api } from './api';
-import { Button, Dialog, ErrorNotice, Field, IconButton, Toggle, useTask } from './components';
+import { Button, Dialog, ErrorNotice, Field, IconButton, NumberInput, Toggle, useTask } from './components';
 
 const SKIP_REF_ANLAS_KEY = 'nai-studio-skip-ref-anlas-confirm';
 
@@ -89,7 +89,7 @@ export function ReferenceItemControls({ draft, model, asset, onChange, onRemove 
         <Field label={`강도 (0 ~ 5 · 현재 ${draft.strength})`} hint="기본 1이 중간점이에요. 화풍이나 의상이 약하면 1.5 ~ 3 이상으로 높여 보세요.">
           <div className="ref-slider-row">
             <input type="range" min={0} max={5} step={0.05} value={Math.min(5, Math.max(0, draft.strength))} onChange={e => onChange({ ...draft, strength: Number(e.target.value) })} />
-            <input type="number" min={0} max={5} step={0.05} value={draft.strength} onChange={e => onChange({ ...draft, strength: Number(e.target.value) })} />
+            <NumberInput min={0} max={5} step={0.05} clampOnBlur value={draft.strength} onChange={strength => onChange({ ...draft, strength })} />
           </div>
         </Field>
         {(draft.mode === 'character' || draft.mode === 'character&style') && (
@@ -103,10 +103,10 @@ export function ReferenceItemControls({ draft, model, asset, onChange, onRemove 
       </> : <>
         <div className="form-grid compact">
           <Field label="강도 (0 ~ 1)">
-            <input type="number" min={0} max={1} step={0.05} value={draft.strength} onChange={e => onChange({ ...draft, strength: Number(e.target.value) })} />
+            <NumberInput min={0} max={1} step={0.05} clampOnBlur value={draft.strength} onChange={strength => onChange({ ...draft, strength })} />
           </Field>
           <Field label="충실도 (0 ~ 1)">
-            <input type="number" min={0} max={1} step={0.05} value={draft.fidelity} onChange={e => onChange({ ...draft, fidelity: Number(e.target.value) })} />
+            <NumberInput min={0} max={1} step={0.05} clampOnBlur value={draft.fidelity} onChange={fidelity => onChange({ ...draft, fidelity })} />
           </Field>
         </div>
         {(draft.mode === 'outfit' || draft.strength > 1) && (
