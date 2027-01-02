@@ -6,6 +6,7 @@ import AdmZip from 'adm-zip';
 import sharp from 'sharp';
 import type { Asset, ExportOptions, ExportResult, Preset, Project } from '../shared/types.js';
 import { convertToPixelArt } from './pixel-art.js';
+import { resolveInsideDir } from './path-safety.js';
 
 export interface ExportItem { asset: Asset; project: Project; preset: Preset | null; filePath: string }
 
@@ -106,7 +107,7 @@ export async function createExport(items: ExportItem[], options: ExportOptions, 
     for (let i = 0; i < planned.length; i++) {
       const item = planned[i]!;
       const buffer = encoded[i]!;
-      const target = path.join(folderPath, ...item.name.split('/'));
+      const target = resolveInsideDir(folderPath, ...item.name.split('/'));
       const parentDir = path.dirname(target);
       if (!createdDirs.has(parentDir)) {
         await mkdir(parentDir, { recursive: true });

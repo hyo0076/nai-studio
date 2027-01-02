@@ -1,8 +1,8 @@
-import { open } from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
 import { z } from 'zod';
 import { Studio, StudioError } from './studio.js';
+import { readBoundedLocalFile } from './path-safety.js';
 
 const MAX_FILE_BYTES = 32 * 1024 * 1024;
 const MAX_INLINE_BYTES = 8 * 1024 * 1024;
@@ -20,24 +20,27 @@ export const importPresetImageSchema = z.object({
 }).strict();
 
 async function readLocalImage(filename: string, maxBytes = MAX_FILE_BYTES) {
-  if (!path.isAbsolute(filename) || /^(?:\\\\|\/\/)/.test(filename)) throw new StudioError('이미지는 이 PC의 절대 파일 경로로 지정하세요.');
-  if (!/\.(png|jpe?g|webp)$/i.test(filename)) throw new StudioError('PNG, JPEG, WebP 이미지 파일만 가져올 수 있습니다.');
-  const file = await open(filename, 'r');
   try {
-    const info = await file.stat();
-    if (!info.isFile() || info.size === 0 || info.size > maxBytes) throw new StudioError('32MB 이하의 일반 이미지 파일만 가져올 수 있습니다.');
-    // Read a bounded amount even if the file grows after stat().
-    const buffer = Buffer.alloc(info.size);
-    let offset = 0;
-    while (offset < buffer.length) {
-      const { bytesRead } = await file.read(buffer, offset, buffer.length - offset, offset);
-      if (!bytesRead) throw new StudioError('이미지 파일이 읽는 도중 변경되었습니다. 다시 시도하세요.', 409);
-      offset += bytesRead;
-    }
-    const tail = await file.read(Buffer.alloc(1), 0, 1, offset);
-    if (tail.bytesRead) throw new StudioError('이미지 파일이 읽는 도중 변경되었습니다. 다시 시도하세요.', 409);
+    const { buffer } = await readBoundedLocalFile(filename, {
+      allowedExtRe: /\.(png|jpe?g|webp)$/i,
+      maxBytes,
+      messages: {
+        invalidPath: '이미지는 이 PC의 절대 파일 경로로 지정하세요.',
+        invalidExt: 'PNG, JPEG, WebP 이미지 파일만 가져올 수 있습니다.',
+        notFound: '이미지 파일을 찾을 수 없습니다.',
+        invalidTarget: 'PNG, JPEG, WebP 이미지 파일만 가져올 수 있습니다.',
+        tooLarge: '32MB 이하의 일반 이미지 파일만 가져올 수 있습니다.',
+        changed: '이미지 파일이 읽는 도중 변경되었습니다. 다시 시도하세요.',
+      },
+    });
+    if (!buffer.length) throw new StudioError('32MB 이하의 일반 이미지 파일만 가져올 수 있습니다.');
     return buffer;
-  } finally { await file.close(); }
+  } catch (error) {
+    if (error instanceof StudioError) throw error;
+    const status = (error as { status?: number }).status;
+    if (status) throw new StudioError(error instanceof Error ? error.message : '이미지 파일을 읽을 수 없습니다.', status);
+    throw error;
+  }
 }
 
 function decodeInlineImage(input: string) {

@@ -1,10 +1,190 @@
 import { createSign } from 'node:crypto';
 import type { GeminiSafetyThreshold, LlmProviderKind, LlmReasoningEffort, LlmServiceTier, VertexAuthMode } from '../shared/types.js';
 import { StudioError } from './studio.js';
+import { redactSecrets } from './security.js';
 
-export const isValidHttpUrl = (v: string) => {
-  try { const u = new URL(v); return u.protocol === 'https:' || u.protocol === 'http:'; } catch { return false; }
-};
+export const BLOCKED_LLM_METADATA_HOSTS = new Set([
+  '169.254.169.254',
+  'fd00:ec2::254',
+  'metadata.google.internal',
+  'metadata.goog',
+  'metadata.azure.com',
+]);
+
+const BLOCKED_LLM_METADATA_DOMAINS = [
+  'metadata.google.internal',
+  'metadata.goog',
+  'metadata.azure.com',
+] as const;
+
+function getSelfStudioPort(): number {
+  const parsed = Number(process.env.NAI_STUDIO_PORT ?? 3210);
+  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 ? parsed : 3210;
+}
+
+function parseIpv4Octets(host: string): [number, number, number, number] | null {
+  const parts = host.split('.');
+  if (parts.length !== 4) return null;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^(?:0|[1-9]\d{0,2})$/.test(part)) return null;
+    const n = Number(part);
+    if (n < 0 || n > 255) return null;
+    octets.push(n);
+  }
+  return [octets[0]!, octets[1]!, octets[2]!, octets[3]!];
+}
+
+function parseIpv6Hextets(host: string): number[] | null {
+  if (!host.includes(':')) return null;
+  let normalized = host;
+  const lastColon = normalized.lastIndexOf(':');
+  const tail = normalized.slice(lastColon + 1);
+  if (tail.includes('.')) {
+    const octets = parseIpv4Octets(tail);
+    if (!octets) return null;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    normalized = `${normalized.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = normalized.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
+  const parseGroup = (group: string): number | null => {
+    if (!/^[0-9a-f]{1,4}$/.test(group)) return null;
+    return Number.parseInt(group, 16);
+  };
+  const out: number[] = [];
+  for (const group of left) {
+    const n = parseGroup(group);
+    if (n === null) return null;
+    out.push(n);
+  }
+  if (halves.length === 2) {
+    for (let i = 0; i < missing; i++) out.push(0);
+  }
+  for (const group of right) {
+    const n = parseGroup(group);
+    if (n === null) return null;
+    out.push(n);
+  }
+  return out.length === 8 ? out : null;
+}
+
+function extractMappedIpv4(hextets: readonly number[]): [number, number, number, number] | null {
+  if (
+    hextets[0] === 0 && hextets[1] === 0 && hextets[2] === 0 &&
+    hextets[3] === 0 && hextets[4] === 0 && hextets[5] === 0xffff
+  ) {
+    const hi = hextets[6]!;
+    const lo = hextets[7]!;
+    return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+  }
+  return null;
+}
+
+export function validateLlmBaseUrlError(rawUrl: string, selfPort = getSelfStudioPort()): string | null {
+  let u: URL;
+  try {
+    u = new URL(rawUrl.trim());
+  } catch {
+    return '올바른 http:// 또는 https:// API 주소를 입력해 주세요.';
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    return '올바른 http:// 또는 https:// API 주소를 입력해 주세요.';
+  }
+  if (u.username || u.password) {
+    return 'API 주소에 사용자 이름이나 비밀번호를 포함할 수 없습니다.';
+  }
+
+  const rawHost = u.hostname.toLowerCase();
+  let bare = rawHost.replace(/^\[(.*)\]$/, '$1').replace(/\.+$/, '');
+  if (!bare) {
+    return '올바른 http:// 또는 https:// API 주소를 입력해 주세요.';
+  }
+  // Re-canonicalize hosts that had trailing dots stripped (e.g. 0177.0.0.1.. or 0xa9fea9fe..)
+  if (rawHost.endsWith('.') && !bare.includes(':')) {
+    try {
+      bare = new URL(`http://${bare}`).hostname.toLowerCase().replace(/^\[(.*)\]$/, '$1').replace(/\.+$/, '');
+    } catch {
+      return '올바른 http:// 또는 https:// API 주소를 입력해 주세요.';
+    }
+  }
+
+  if (
+    BLOCKED_LLM_METADATA_HOSTS.has(bare) ||
+    BLOCKED_LLM_METADATA_DOMAINS.some(domain => bare.endsWith(`.${domain}`))
+  ) {
+    return '클라우드 메타데이터 주소는 API 주소로 사용할 수 없습니다.';
+  }
+
+  const effectivePort = u.port ? Number(u.port) : (u.protocol === 'https:' ? 443 : 80);
+
+  const checkIpv4 = (octets: readonly [number, number, number, number]): string | null => {
+    const [a, b] = octets;
+    if (a === 0) {
+      return '지정되지 않은 네트워크 주소(0.0.0.0)는 API 주소로 사용할 수 없습니다.';
+    }
+    if (a === 169 && b === 254) {
+      return '링크-로컬 및 클라우드 메타데이터 대역(169.254.0.0/16)은 API 주소로 사용할 수 없습니다.';
+    }
+    if (a === 127 && effectivePort === selfPort) {
+      return `Nyoru Studio 자체 서버 포트(${selfPort})는 API 주소로 사용할 수 없습니다.`;
+    }
+    return null;
+  };
+
+  const ipv4 = parseIpv4Octets(bare);
+  if (ipv4) return checkIpv4(ipv4);
+
+  const ipv6 = parseIpv6Hextets(bare);
+  if (ipv6) {
+    if (ipv6.every(h => h === 0)) {
+      return '지정되지 않은 네트워크 주소(::)는 API 주소로 사용할 수 없습니다.';
+    }
+    if (ipv6[0] === 0xfd00 && ipv6[1] === 0x0ec2) {
+      return '클라우드 메타데이터 주소는 API 주소로 사용할 수 없습니다.';
+    }
+    if ((ipv6[0]! & 0xffc0) === 0xfe80) {
+      return 'IPv6 링크-로컬 대역(fe80::/10)은 API 주소로 사용할 수 없습니다.';
+    }
+    const mappedIpv4 = extractMappedIpv4(ipv6);
+    if (mappedIpv4) return checkIpv4(mappedIpv4);
+    const isIpv6Loopback = ipv6.slice(0, 7).every(h => h === 0) && ipv6[7] === 1;
+    if (isIpv6Loopback && effectivePort === selfPort) {
+      return `Nyoru Studio 자체 서버 포트(${selfPort})는 API 주소로 사용할 수 없습니다.`;
+    }
+    return null;
+  }
+
+  if (bare === 'localhost' || bare.endsWith('.localhost')) {
+    if (effectivePort === selfPort) {
+      return `Nyoru Studio 자체 서버 포트(${selfPort})는 API 주소로 사용할 수 없습니다.`;
+    }
+  }
+
+  return null;
+}
+
+export function assertSafeLlmBaseUrl(rawUrl: string, selfPort?: number): void {
+  const err = validateLlmBaseUrlError(rawUrl, selfPort);
+  if (err) throw new StudioError(err, 400);
+}
+
+export async function fetchProvider(endpoint: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(endpoint, { ...init, redirect: 'error' });
+  } catch (error) {
+    const msg = error instanceof Error ? `${error.message} ${String((error as { cause?: unknown }).cause ?? '')}` : '';
+    if (/unexpected redirect/i.test(msg)) {
+      throw new StudioError('보안을 위해 LLM API 리다이렉트는 허용되지 않습니다.', 400);
+    }
+    throw error;
+  }
+}
 
 export function validateServiceAccountJsonText(raw: string): { client_email: string; private_key: string; project_id?: string; token_uri?: string; private_key_id?: string } {
   let parsed: Record<string, unknown>;
@@ -16,7 +196,15 @@ export function validateServiceAccountJsonText(raw: string): { client_email: str
   const client_email = typeof parsed.client_email === 'string' ? parsed.client_email.trim() : '';
   const private_key = typeof parsed.private_key === 'string' ? parsed.private_key.replace(/\\n/g, '\n').trim() : '';
   const project_id = typeof parsed.project_id === 'string' ? parsed.project_id.trim() : undefined;
-  const token_uri = typeof parsed.token_uri === 'string' && isValidHttpUrl(parsed.token_uri.trim()) ? parsed.token_uri.trim() : undefined;
+  let token_uri: string | undefined;
+  if (typeof parsed.token_uri === 'string' && parsed.token_uri.trim()) {
+    const candidate = parsed.token_uri.trim();
+    const err = validateLlmBaseUrlError(candidate);
+    if (err || !candidate.toLowerCase().startsWith('https://')) {
+      throw new StudioError('Vertex 서비스 계정 JSON의 token_uri가 안전하지 않은 https:// 주소입니다.');
+    }
+    token_uri = candidate;
+  }
   const private_key_id = typeof parsed.private_key_id === 'string' ? parsed.private_key_id.trim() : undefined;
   if (!client_email || !private_key || !private_key.includes('PRIVATE KEY')) {
     throw new StudioError('Vertex 서비스 계정 JSON에 client_email 또는 private_key가 누락되어 있습니다.');
@@ -71,8 +259,7 @@ export interface ProviderTurnResult {
 export const isGeminiFamily = (provider: LlmProviderKind) => provider === 'gemini' || provider === 'vertex';
 
 export function sanitizeMessage(msg: string, secret: string): string {
-  let out = msg;
-  if (secret && secret.length >= 4) out = out.split(secret).join('[REDACTED]');
+  let out = redactSecrets(msg, [secret]);
   out = out.replace(/-----BEGIN [A-Z ]+-----[\s\S]*?-----END [A-Z ]+-----/g, '[REDACTED_PRIVATE_KEY]');
   return out.length > 500 ? `${out.slice(0, 500)}…` : out;
 }
@@ -86,6 +273,7 @@ function base64UrlEncode(input: string | Buffer): string {
 export async function getVertexAccessToken(
   sa: { client_email: string; private_key: string; token_uri?: string; private_key_id?: string },
   signal: AbortSignal,
+  selfPort?: number,
 ): Promise<string> {
   const cacheKey = `${sa.client_email}:${sa.private_key_id ?? ''}`;
   const cached = vertexTokenCache.get(cacheKey);
@@ -93,6 +281,10 @@ export async function getVertexAccessToken(
     return cached.token;
   }
   const tokenUri = sa.token_uri || 'https://oauth2.googleapis.com/token';
+  assertSafeLlmBaseUrl(tokenUri, selfPort);
+  if (!tokenUri.toLowerCase().startsWith('https://')) {
+    throw new StudioError('Vertex OAuth token_uri는 https:// 주소여야 합니다.', 400);
+  }
   const iat = Math.floor(Date.now() / 1000);
   const exp = iat + 3600;
   const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT', ...(sa.private_key_id ? { kid: sa.private_key_id } : {}) }));
@@ -114,7 +306,7 @@ export async function getVertexAccessToken(
     grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
     assertion,
   });
-  const res = await fetch(tokenUri, {
+  const res = await fetchProvider(tokenUri, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: body.toString(),
@@ -151,6 +343,7 @@ export function resolveVertexEndpoint(
 
   if (options.useServiceAccount || projectId) {
     if (!projectId) throw new StudioError('Vertex 서비스 계정 모드에는 GCP 프로젝트 ID가 필요합니다.');
+    if (!/^[a-z0-9-]+$/i.test(location)) throw new StudioError('Vertex 리전(location) 형식이 올바르지 않습니다.', 400);
     const host = location === 'global' ? 'aiplatform.googleapis.com' : `${location}-aiplatform.googleapis.com`;
     return `https://${host}/v1/projects/${encodeURIComponent(projectId)}/locations/${encodeURIComponent(location)}/publishers/google/models/${encodedModel}:generateContent`;
   }
@@ -286,10 +479,12 @@ const RETRYABLE_HTTP_STATUS = new Set([408, 425, 429, 500, 502, 503, 504, 520, 5
 
 export function isRetryableProviderError(error: unknown, userSignal: AbortSignal): boolean {
   if (userSignal.aborted) return false;
+  if (error instanceof StudioError) return false;
   if (error instanceof ProviderHttpError) return RETRYABLE_HTTP_STATUS.has(error.status);
   if (error instanceof Error) {
     const name = error.name || '';
     const msg = `${error.message} ${String((error as { cause?: unknown }).cause ?? '')}`.toLowerCase();
+    if (/unexpected redirect/i.test(msg)) return false;
     if (name === 'TimeoutError' || name === 'AbortError' || name === 'TypeError') return true;
     if (/fetch failed|econnreset|etimedout|enotfound|eai_again|econnrefused|enetunreach|ehostunreach|epipe|socket|network|timeout|aborted|terminated|premature close|other side closed/i.test(msg)) {
       return true;
@@ -475,7 +670,7 @@ async function fetchWithInitialTimeout(
   useStreaming: boolean,
 ): Promise<Response> {
   if (!useStreaming) {
-    return fetch(endpoint, {
+    return fetchProvider(endpoint, {
       method: 'POST',
       headers,
       body,
@@ -492,7 +687,7 @@ async function fetchWithInitialTimeout(
     headerCtrl.abort(err);
   }, headerTimeoutMs);
   try {
-    const response = await fetch(endpoint, { method: 'POST', headers, body, signal: headerCtrl.signal });
+    const response = await fetchProvider(endpoint, { method: 'POST', headers, body, signal: headerCtrl.signal });
     clearTimeout(headerTimer);
     return response;
   } catch (err) {
@@ -581,7 +776,11 @@ export async function callProviderTurn(
   signal: AbortSignal,
   tuning: TurnTuningOptions = {},
   onProgress?: (status: string) => void,
+  selfPort?: number,
 ): Promise<ProviderTurnResult> {
+  if (provider !== 'vertex' || baseUrl.trim()) {
+    assertSafeLlmBaseUrl(baseUrl, selfPort);
+  }
   const useStreaming = tuning.streaming === true;
   const headerTimeoutMs = (useStreaming || tuning.serviceTier === 'flex') ? 300_000 : 240_000;
   const streamIdleTimeoutMs = 300_000;
@@ -596,7 +795,7 @@ export async function callProviderTurn(
   };
   reportProgress(useStreaming ? '서버 응답 대기 중… (스트리밍 연결)' : '서버 응답 대기 중… (일반 모드)', true);
 
-  const root = baseUrl.replace(/\/+$/, '');
+  const root = baseUrl.trim().replace(/\/+$/, '');
   const temp = tuning.temperature !== undefined && tuning.temperature !== null ? tuning.temperature : undefined;
   const topP = tuning.topP !== undefined && tuning.topP !== null ? tuning.topP : undefined;
   const maxTokens = tuning.maxTokens !== undefined && tuning.maxTokens !== null ? tuning.maxTokens : undefined;
@@ -607,6 +806,7 @@ export async function callProviderTurn(
 
   if (provider === 'openai-compatible') {
     const endpoint = root.endsWith('/chat/completions') ? root : `${root}/chat/completions`;
+    assertSafeLlmBaseUrl(endpoint, selfPort);
     const useOpenRouterCache = shouldAttachOpenRouterCacheControl(baseUrl, model);
     const outgoingMessages = buildOpenAiMessagesWithOptionalCaching(systemPrompt, messages, useOpenRouterCache);
     const baseBody: Record<string, unknown> = {
@@ -879,7 +1079,7 @@ export async function callProviderTurn(
     if (isVertex) {
       if (useServiceAccount) {
         const sa = validateServiceAccountJsonText(trimmedKey);
-        const accessToken = await getVertexAccessToken(sa, AbortSignal.any([signal, AbortSignal.timeout(headerTimeoutMs)]));
+        const accessToken = await getVertexAccessToken(sa, AbortSignal.any([signal, AbortSignal.timeout(headerTimeoutMs)]), selfPort);
         endpoint = resolveVertexEndpoint(baseUrl, model, {
           useServiceAccount: true,
           projectId: tuning.vertexProjectId || sa.project_id,
@@ -902,6 +1102,7 @@ export async function callProviderTurn(
       endpoint = endpoint.replace(/:generateContent$/i, ':streamGenerateContent?alt=sse');
       reqHeaders.Accept = 'text/event-stream, application/json';
     }
+    assertSafeLlmBaseUrl(endpoint, selfPort);
 
     const buildThinkingConfig = (): Record<string, unknown> | undefined => {
       if (!effort) return undefined;
@@ -1080,6 +1281,7 @@ export async function callProviderTurn(
 
   // anthropic (with explicit ephemeral prompt caching breakpoints on system + tools + latest user turn)
   const endpoint = root.endsWith('/messages') ? root : `${root}/messages`;
+  assertSafeLlmBaseUrl(endpoint, selfPort);
   const useClaudeThinking = effort && effort !== 'none';
   const anthropicTools = tools.map((t, idx) => ({
     name: t.name,
